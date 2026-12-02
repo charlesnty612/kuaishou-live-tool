@@ -1,5 +1,5 @@
 {
-  "domain": 1839,
+  "domain": 1680,
   "client": 2437,
   "services": {
     "backlog-service.mjs": 132,
@@ -13,6 +13,7 @@
     "services/cart.mjs": 403,
     "services/catalog.mjs": 392,
     "services/collection.mjs": 567,
+    "services/danmaku.mjs": 198,
     "services/follow.mjs": 317,
     "services/rebatch.mjs": 443,
     "services/rotation.mjs": 375,

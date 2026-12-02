@@ -76,7 +76,6 @@ import { runStockStep } from './stock-service.mjs';
 import { ReplyStore } from './reply-store.mjs';
 import { buildSelfProfile, isSelfMessage } from './reply.mjs';
 import { createCommentSender } from './comment-service.mjs';
-import { createDanmakuPoller } from './danmaku.mjs';
 import { FIELD_CONTROL_DEFAULTS } from './field-control.mjs';
 import { createClock } from './ports/clock.mjs';
 import { createEvents } from './ports/events.mjs';
@@ -89,6 +88,7 @@ import { createBacklogService } from './services/backlog.mjs';
 import { createRebatchService } from './services/rebatch.mjs';
 import { createStockService } from './services/stock.mjs';
 import { createFollowService } from './services/follow.mjs';
+import { createDanmakuService } from './services/danmaku.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -114,6 +114,7 @@ export class LiveAssistantDomain {
   #rebatchService = null;
   #stockService = null;
   #followService = null;
+  #danmakuService = null;
 
   constructor({
     dataDir, logger = null, emit = () => {}, now = () => Date.now(),
@@ -366,6 +367,16 @@ export class LiveAssistantDomain {
       ensureLiveId: (id, client) => self.#ensureLiveId(id, client),
       followSchedule: (entry, tick, waitMs) => self.#followSchedule(entry, tick, waitMs),
       danmakuEntry: (id) => self.danmakuPollers.get(id),
+    });
+    this.#danmakuService = createDanmakuService({
+      requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
+      clientFactory: (...args) => self.clientFactory(...args), ensureLiveId: (id, client) => self.#ensureLiveId(id, client),
+      selfProfile: (id) => self.#selfProfile(id), commentSenderFor: (id) => self.#commentSenderFor(id),
+      followSleep: self.followSleep, danmakuPollers: self.danmakuPollers, replyStore: self.replyStore,
+      emit: (...args) => self.emit(...args), log: (...args) => self.#log(...args),
+      jobView: (k, id) => self.jobView(k, id), jobs: self.jobs, jobsRuntime: self.jobsRuntime,
+      followSchedule: (entry, tick, waitMs) => self.#followSchedule(entry, tick, waitMs),
+      now: (...args) => self.now(...args),
     });
   }
 
@@ -1483,128 +1494,6 @@ export class LiveAssistantDomain {
 
 
 
-  danmakuView(accountId) {
-    const id = String(accountId ?? '');
-    const entry = this.danmakuPollers.get(id);
-    const rec = this.jobs.view(JOB_KINDS.danmaku.kind, id);
-    if (!entry && !rec) return null;
-    const base = rec || {};
-    return {
-      kind: JOB_KINDS.danmaku.kind,
-      accountId: id,
-      status: base.status || (entry && entry.poller && entry.poller.stopped ? 'paused' : 'idle'),
-      statusText: base.statusText || '',
-      running: Boolean(base.running),
-      paused: Boolean(base.paused),
-      pauseReason: String(base.pauseReason || ''),
-      pauseReasonText: String(base.pauseReasonText || ''),
-      resumeHint: String(base.resumeHint || ''),
-      seenCount: entry ? entry.poller.seenSize : 0,
-      streak: entry ? entry.poller.streak : 0,
-      newCount: entry ? entry.newCount : 0,
-      selfSkipped: entry ? entry.selfSkipped : 0,
-      autoReplies: entry ? entry.autoReplies.slice(-20) : [],
-      lastComments: entry ? entry.lastComments.slice(-30) : [],
-      liveStreamIdMasked: base.cursor && base.cursor.liveStreamId
-        ? maskLiveStreamId(base.cursor.liveStreamId) : '—',
-      message: String(base.message || ''),
-    };
-  }
-
-  async startDanmaku({ accountId, pollIntervalMs = undefined } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const existing = this.danmakuPollers.get(id);
-    if (existing && existing.running) {
-      return fail(new AppError('DANMAKU_RUNNING', '该账号的弹幕监听已在运行：先停止再重新开始'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-    const live = await this.#ensureLiveId(id, client);
-    if (!live.id) return fail(new AppError('NO_LIVE_STREAM', live.reason || '没有读到当前直播间，请先开播并点「探测直播间」'));
-    const profile = await this.#selfProfile(id);
-    const claim = this.jobsRuntime.claim(id, '弹幕监听', 'f');
-    if (claim.error) return fail(claim.error);
-    try {
-      const job = createJob({ kind: JOB_KINDS.danmaku.kind, accountId: id, now: this.now });
-      job.start();
-      job.setCursor({ liveStreamId: live.id, seenCount: 0, streak: 0, selfSkipped: 0, newCount: 0 });
-      const entry = {
-        job, client, taskId: claim.taskId, record: claim.record, released: false,
-        running: true, poller: null, newCount: 0, selfSkipped: 0, liveId: live.id,
-        lastComments: [], autoReplies: [], timer: null, hasTimer: false,
-      };
-      const sender = this.#commentSenderFor(id);
-      const poller = createDanmakuPoller({
-        liveId: live.id, accountId: id, profile,
-        getKeywords: () => this.replyStore.listKeywordReplies(id).filter((r) => Number(r.enabled) === 1),
-        emitDanmaku: (c) => {
-          entry.lastComments.push(c);
-          if (entry.lastComments.length > 200) entry.lastComments.shift();
-          this.emit('danmaku', { accountId: id, kind: 'comment', comment: c });
-        },
-        emitAutoReply: (e) => {
-          entry.autoReplies.push(e);
-          if (entry.autoReplies.length > 100) entry.autoReplies.shift();
-          this.emit('danmaku', { accountId: id, kind: 'autoReply', ...e });
-        },
-        emitLog: (m) => { void this.#log(id, 'info', 'danmaku', String(m)); },
-        emitError: (m) => { void this.#log(id, 'warn', 'danmaku_error', String(m)); },
-        emitLiveStopped: (m) => {
-          void this.pauseDanmaku({ accountId: id, reason: String(m), reasonCode: JOB_PAUSE_REASON.RECONCILE });
-        },
-        sendReply: async (p) => sender.send({ liveId: p.liveId, content: p.content }),
-        now: this.now, sleep: this.followSleep || undefined,
-        ...(pollIntervalMs === undefined ? {} : { pollIntervalMs }),
-      });
-      entry.poller = poller;
-      this.danmakuPollers.set(id, entry);
-      await this.jobs.upsert({
-        kind: JOB_KINDS.danmaku.kind, accountId: id, status: JOB_STATUS.RUNNING,
-        windowBound: true, cursor: { liveStreamId: live.id, seenCount: 0, streak: 0, selfSkipped: 0, newCount: 0 },
-      });
-      // 每轮拉取作为一拍：用定时器串起来，停止/暂停时确切摘掉，不留后台请求。
-      const fetchOnce = async () => {
-        if (!entry.running || poller.stopped) return;
-        let comments = null;
-        let lastErr = null;
-        for (let attempt = 0; attempt <= 2; attempt += 1) {
-          try {
-            const r = await client.fetchLatestComments({ liveStreamId: live.id });
-            if (!isOk(r)) { lastErr = r.error?.message || '拉取失败'; break; }
-            comments = r.value;
-            break;
-          } catch (e) { lastErr = String(e?.message || e); }
-        }
-        if (!entry.running || poller.stopped) return;
-        const out = await poller.processComments(comments === null ? [] : comments, null);
-        entry.newCount = poller.seenSize;
-        entry.selfSkipped = 0;
-        if (out.newCount) await this.#log(id, 'info', 'danmaku_new', '新增 ' + out.newCount + ' 条弹幕');
-        if (comments === null) await this.#log(id, 'warn', 'danmaku_error', '弹幕拉取失败：' + lastErr);
-        try {
-          await this.jobsRuntime.syncCursor(JOB_KINDS.danmaku.kind, id, {
-            liveStreamId: live.id, seenCount: poller.seenSize, streak: poller.streak,
-            selfSkipped: out.selfSkipped, newCount: entry.newCount,
-          });
-        } catch { /* 台账写入失败不阻断监听 */ }
-        if (out.shouldStop) {
-          await this.pauseDanmaku({ accountId: id, reason: '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE });
-          return;
-        }
-        if (entry.running && !poller.stopped) this.#followSchedule(entry, fetchOnce, 3000);
-      };
-      this.#followSchedule(entry, fetchOnce, 0);
-      await this.#log(id, 'info', 'danmaku_start', '弹幕监听已启动（直播间 ' + maskLiveStreamId(live.id) + '）');
-      this.emit('danmaku', { accountId: id, view: this.danmakuView(id) });
-      return ok(this.danmakuView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('DANMAKU_ERROR', '启动弹幕监听失败：' + String(e?.message || e)));
-    }
-  }
-
   #followSchedule(entry, tick, waitMs) {
     // 业务差异：跟播要求 entry.running 才排、不写 scheduledAt，且回调返回 tick 的 promise。
     return this.jobsRuntime.schedule(entry, waitMs, tick, {
@@ -1612,59 +1501,11 @@ export class LiveAssistantDomain {
     });
   }
 
-  async pauseDanmaku({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.danmakuPollers.get(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.danmaku.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(view);
-      return fail(new AppError('DANMAKU_NOT_RUNNING', '当前没有在跑的弹幕监听'));
-    }
-    entry.running = false;
-    if (entry.poller) entry.poller.stop();
-    this.jobsRuntime.clear(entry);
-    entry.job.pause({ reason: reasonCode, message: String(reason) });
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
-    await this.jobsRuntime.pause(JOB_KINDS.danmaku.kind, id, {
-      reason: reasonCode, message: String(reason), cursor: entry.job.cursor,
-    });
-    await this.#log(id, 'info', 'danmaku_pause', '弹幕监听已暂停：' + String(reason), { reason: reasonCode });
-    this.emit('danmaku', { accountId: id, view: this.danmakuView(id) });
-    return ok(this.danmakuView(id));
-  }
-
-  async resumeDanmaku({ accountId } = {}) {
-    const id = String(accountId ?? '');
-    const view = this.jobView(JOB_KINDS.danmaku.kind, id);
-    if (!view || view.status !== JOB_STATUS.PAUSED) {
-      return fail(new AppError('DANMAKU_NOT_PAUSED', '当前没有暂停中的弹幕监听，不能继续'));
-    }
-    const entry = this.danmakuPollers.get(id);
-    if (entry) { entry.running = false; if (entry.poller) entry.poller.stop(); this.jobsRuntime.clear(entry); this.danmakuPollers.delete(id); }
-    return this.startDanmaku({ accountId: id });
-  }
-
-  async stopDanmaku({ accountId, reason = '用户停止' } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.danmakuPollers.get(id);
-    if (!entry) return fail(new AppError('DANMAKU_NOT_RUNNING', '当前没有在跑的弹幕监听'));
-    entry.running = false;
-    if (entry.poller) entry.poller.stop();
-    this.jobsRuntime.clear(entry);
-    entry.job.stop({ message: String(reason) });
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
-      entry.released = true;
-    }
-    await this.jobs.stop(JOB_KINDS.danmaku.kind, id, { message: String(reason), cursor: entry.job.cursor });
-    this.danmakuPollers.delete(id);
-    await this.#log(id, 'info', 'danmaku_stop', '弹幕监听已停止：' + String(reason));
-    this.emit('danmaku', { accountId: id, view: this.danmakuView(id) });
-    return ok(this.danmakuView(id));
-  }
+  danmakuView(accountId) { return this.#danmakuService.danmakuView(accountId); }
+  async startDanmaku({ accountId, pollIntervalMs = undefined } = {}) { return this.#danmakuService.startDanmaku({ accountId, pollIntervalMs }); }
+  async pauseDanmaku({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#danmakuService.pauseDanmaku({ accountId, reason, reasonCode }); }
+  async resumeDanmaku({ accountId } = {}) { return this.#danmakuService.resumeDanmaku({ accountId }); }
+  async stopDanmaku({ accountId, reason = '用户停止' } = {}) { return this.#danmakuService.stopDanmaku({ accountId, reason }); }
 
   // ---------- F4：定时场控（长驻任务，接公共层四态） ----------
   fieldControlView(accountId) { return this.#followService.fieldControlView(accountId); }
