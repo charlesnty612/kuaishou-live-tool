@@ -81,6 +81,9 @@ import {
 import { createCommentSender } from './comment-service.mjs';
 import { createDanmakuPoller } from './danmaku.mjs';
 import { createFieldController, normalizeFieldIntervalMs, FIELD_CONTROL_DEFAULTS } from './field-control.mjs';
+import { createClock } from './ports/clock.mjs';
+import { createEvents } from './ports/events.mjs';
+import { createJobsRuntime } from './jobs-runtime.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -233,6 +236,48 @@ export class LiveAssistantDomain {
       store: jobStore || new JobStore({ file: this.paths.jobs, now }),
       now,
       runtimeId: this.runtimeId,
+    });
+
+    // 共享基座：占位/定时器/游标/暂停原因的唯一收口点。业务差异以钩子注入，
+    // 基座只守两条不变量（同账号单长驻任务、暂停原因与游标一起落盘）。
+    this.clock = createClock({ now, timers: rotationTimers });
+    this.events = createEvents({ emit });
+    this.jobsRuntime = createJobsRuntime({
+      clock: this.clock,
+      events: this.events,
+      locks: this.locks,
+      getState: () => this.state,
+      jobs: this.jobs,
+      persist: () => { void this.#persist(); },
+      snapshotTasks: () => this.snapshot().tasks,
+      maskAccount: maskAccountLabel,
+      maxTasks: MAX_TASKS,
+      resolveEntry: {
+        [JOB_KINDS.rotation.kind]: (id) => this.#rotationEntry(id),
+        [JOB_KINDS.collection.kind]: (id) => this.#collectionEntry(id),
+        [JOB_KINDS.backlog.kind]: (id) => this.#backlogEntry(id),
+        [JOB_KINDS.rebatch.kind]: (id) => this.#rebatchEntry(id),
+        [JOB_KINDS.stock.kind]: (id) => this.#stockEntry(id),
+        [JOB_KINDS.danmaku.kind]: (id) => this.danmakuPollers.get(String(id)) || null,
+        [JOB_KINDS.field_control.kind]: (id) => this.fieldControls.get(String(id)) || null,
+      },
+      resolveCursor: {
+        // 轮换：状态机游标；恢复靠 job-reconcile 的只读对账重建队列。
+        [JOB_KINDS.rotation.kind]: (entry) => (entry ? entry.rotation.cursor() : undefined),
+        // 采集：游标带本次运行的参数（恢复时按同一组参数重建计划）。
+        [JOB_KINDS.collection.kind]: (entry) => (entry
+          ? { ...entry.run.cursor(), preset: entry.meta.preset, hours: entry.meta.hours } : undefined),
+        // 补上架：没有顺序性，按当前积压重算 pendingCount（这是它相对其他家的特殊分支）。
+        [JOB_KINDS.backlog.kind]: (entry, id) => {
+          if (!entry) return undefined;
+          const buckets = backlogBuckets(this.catalog.listLocal(id), { maxRetries: this.backlogMaxRetries });
+          return { pendingCount: buckets.pending, ...entry.counters };
+        },
+        [JOB_KINDS.rebatch.kind]: (entry) => (entry ? entry.cursor : undefined),
+        [JOB_KINDS.stock.kind]: (entry) => (entry ? entry.cursor : undefined),
+        [JOB_KINDS.danmaku.kind]: (entry) => (entry ? entry.job.cursor : undefined),
+        [JOB_KINDS.field_control.kind]: (entry) => (entry ? entry.ctrl.cursor : undefined),
+      },
     });
 
     this.fetchImpl = fetchImpl;
@@ -752,9 +797,9 @@ export class LiveAssistantDomain {
     const rot = this.#rotationEntry(id);
     if (rot) {
       rot.rotation.stop(STOP_REASON.SESSION_INVALID, '登录态已失效，讲解轮换已停止');
-      this.#rotationUnschedule(rot);
+      this.jobsRuntime.clear(rot);
       if (!rot.released) {
-        this.#rotationRelease({ taskId: rot.taskId, record: rot.record }, {
+        this.jobsRuntime.release({ taskId: rot.taskId, record: rot.record }, {
           accountId: id, status: 'failed', error: '登录态已失效',
         });
         rot.released = true;
@@ -1749,32 +1794,12 @@ export class LiveAssistantDomain {
         continue;
       }
       // 未接执行体的种类（目前没有）：只落台账，并明确不做假的停止动作。
-      await this.jobs.pause(rec.kind, rec.accountId, { reason, message });
+      await this.jobsRuntime.pause(rec.kind, rec.accountId, { reason, message });
       paused.push({ kind: rec.kind, accountId: rec.accountId });
     }
     return { paused: paused.length, jobs: this.jobViews() };
   }
 
-  /**
-   * 把「内存里的轮换」同步进台账。
-   *
-   * cursor 每次整体替换：只写一半的游标比不写更危险——恢复时会按半截数据接着跑。
-   * 没有内存对象（例如刚重启）时要求显式传 cursor，否则不猜。
-   */
-  async #rotationJobSync(id, patch = {}) {
-    const entry = this.#rotationEntry(id);
-    const cursor = patch.cursor || (entry ? entry.rotation.cursor() : undefined);
-    if (!cursor) return null;
-    return this.jobs.upsert({
-      kind: JOB_KINDS.rotation.kind,
-      accountId: id,
-      status: patch.status,
-      pauseReason: patch.pauseReason,
-      message: patch.message,
-      cursor,
-      windowBound: patch.windowBound === undefined ? undefined : patch.windowBound,
-    });
-  }
 
   /** 状态的中文说法：错误信息与日志都用它，不把英文枚举丢给用户。 */
   static #rotationStatusText(status) {
@@ -1786,62 +1811,16 @@ export class LiveAssistantDomain {
     })[status] || String(status);
   }
 
-  /** 占用账号单例并登记一条任务记录（与 runExclusive 同形，但生命周期由停止动作决定）。 */
-  #rotationAcquire(accountId, label) {
-    const id = String(accountId);
-    const taskId = 'r' + (++this.seq) + '-' + this.now();
-    const got = this.locks.acquire(id, { label, taskId });
-    if (!isOk(got)) return { taskId: null, record: null, error: got.error };
-    const record = {
-      id: taskId, accountId: id, account: maskAccountLabel(id), label: String(label),
-      status: 'running', startedAt: this.now(), endedAt: 0, error: '',
-    };
-    this.state.tasks.push(record);
-    if (this.state.tasks.length > MAX_TASKS) this.state.tasks = this.state.tasks.slice(-MAX_TASKS);
-    void this.#persist();
-    this.emit('tasks', this.snapshot().tasks);
-    return { taskId, record, error: null };
-  }
 
-  /** 收尾：释放锁 + 落定任务状态。重复调用安全（锁只释放一次）。 */
-  #rotationRelease(claim, { accountId, status = 'done', error = '' } = {}) {
-    if (!claim || !claim.taskId) return false;
-    const released = this.locks.release(String(accountId ?? claim.record?.accountId ?? ''), claim.taskId);
-    if (claim.record) {
-      claim.record.status = status;
-      claim.record.error = String(error || '').slice(0, 200);
-      claim.record.endedAt = this.now();
-      void this.#persist();
-      this.emit('tasks', this.snapshot().tasks);
-    }
-    return released;
-  }
 
-  #rotationUnschedule(entry) {
-    if (!entry || !entry.hasTimer) return false;
-    try { this.rotationTimers.clearTimeout(entry.timer); } catch { /* 定时器已失效则无事可做 */ }
-    entry.timer = null;
-    entry.hasTimer = false;
-    entry.scheduledAt = 0;
-    return true;
-  }
 
   #rotationSchedule(accountId, waitMs) {
     const entry = this.#rotationEntry(accountId);
     if (!entry) return false;
-    this.#rotationUnschedule(entry);
-    if (entry.rotation.status !== ROTATION_STATUS.RUNNING) return false;
-    const delay = Math.max(0, Number(waitMs) || 0);
-    const handle = this.rotationTimers.setTimeout(() => {
-      entry.timer = null;
-      entry.hasTimer = false;
-      void this.rotationTick({ accountId }).catch(() => {});
-    }, delay);
-    try { handle?.unref?.(); } catch { /* 无 unref 的定时器实现（如测试替身）照常工作 */ }
-    entry.timer = handle ?? null;
-    entry.hasTimer = true;
-    entry.scheduledAt = this.now() + delay;
-    return true;
+    // 业务差异：只有 RUNNING 才排下一拍；旧定时器已在基座内先摘掉。
+    return this.jobsRuntime.schedule(entry, waitMs, () => this.rotationTick({ accountId }), {
+      isAllowed: () => entry.rotation.status === ROTATION_STATUS.RUNNING,
+    });
   }
 
   /** 轮换日志的级别由事件种类决定：停线与失败必须 warn，正常推进用 info。 */
@@ -1880,19 +1859,19 @@ export class LiveAssistantDomain {
     }
     const cookies = await this.#cookiesFor(id);
     if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const claim = this.#rotationAcquire(id, '讲解轮换');
+    const claim = this.jobsRuntime.claim(id, '讲解轮换');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
       const live = await this.#ensureLiveId(id, client);
       if (!live.id) {
-        this.#rotationRelease(claim, { accountId: id, status: 'failed', error: '没有直播间' });
+        this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: '没有直播间' });
         await this.#log(id, 'warn', 'rotation_no_live', live.reason || '没有直播间 ID，未开始轮换');
         return fail(new AppError('NO_LIVE_STREAM', live.reason || '没有读到当前直播间：请先开播并点「探测直播间」'));
       }
       const fresh = await readCart(client);
       if (!fresh.ok) {
-        this.#rotationRelease(claim, { accountId: id, status: 'failed', error: fresh.reason });
+        this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: fresh.reason });
         await this.#log(id, 'warn', 'rotation_start_read_failed', '读小黄车失败，未开始轮换：' + String(fresh.reason || ''));
         return fail(new AppError('CART_UNREADABLE',
           '读不到小黄车，不能开始轮换（读不到车就不知道车上有什么）：' + String(fresh.reason || '')));
@@ -1903,7 +1882,7 @@ export class LiveAssistantDomain {
       rotation.attachLive(live.id);
       const built = rotation.beginRound({ curIds: fresh.ids });
       if (built.reason === 'empty') {
-        this.#rotationRelease(claim, { accountId: id, status: 'failed', error: '车上没有商品' });
+        this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: '车上没有商品' });
         await this.#log(id, 'warn', 'rotation_empty_cart', '车上没有可讲解的商品，未开始轮换');
         return fail(new AppError('EMPTY_CART', '车上没有可讲解的商品：先「上车」再开始轮换'));
       }
@@ -1916,7 +1895,7 @@ export class LiveAssistantDomain {
         '开始讲解轮换：队列 ' + built.queue.length + ' 个，从第 ' + (built.idx + 1) + ' 个开始',
         { queue: built.queue.length, idx: built.idx, live: maskLiveStreamId(live.id) });
       // 台账写入必须发生在排下一拍之前：否则「已开始」只存在于内存，进程一退就丢了。
-      await this.#rotationJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
         status: JOB_STATUS.RUNNING,
         pauseReason: '',
         message: '',
@@ -1926,7 +1905,7 @@ export class LiveAssistantDomain {
       this.emit('rotation', { accountId: id, view: this.rotationView(id) });
       return ok(this.rotationView(id));
     } catch (e) {
-      this.#rotationRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('ROTATION_ERROR', '开始轮换失败：' + String(e?.message || e)));
     }
   }
@@ -1946,14 +1925,14 @@ export class LiveAssistantDomain {
       return fail(new AppError('ROTATION_NOT_RUNNING',
         '当前轮换状态是「' + LiveAssistantDomain.#rotationStatusText(entry.rotation.status) + '」，不能暂停；只有运行中才能暂停'));
     }
-    this.#rotationUnschedule(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#rotationRelease({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
       entry.released = true;
     }
     // 台账先落盘再回话：界面看到「已暂停」时，磁盘上也必须已经是暂停，
     // 否则进程恰好在这一瞬间退出，重开就会变成「运行中」（幽灵）。
-    await this.#rotationJobSync(id, {
+    await this.jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
       status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
     });
     await this.#log(id, 'info', 'rotation_pause', '讲解轮换已暂停：' + String(reason),
@@ -1996,7 +1975,7 @@ export class LiveAssistantDomain {
 
     const cookies = await this.#cookiesFor(id);
     if (!cookies) {
-      await this.jobs.pause(JOB_KINDS.rotation.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
         reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
         message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
         cursor: cursor || {},
@@ -2020,7 +1999,7 @@ export class LiveAssistantDomain {
       });
     } catch (e) {
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobs.pause(JOB_KINDS.rotation.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'rotation_resume_reconcile_error', message);
@@ -2028,7 +2007,7 @@ export class LiveAssistantDomain {
     }
 
     if (plan.action === RESUME_ACTION.BLOCK) {
-      await this.jobs.pause(JOB_KINDS.rotation.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: plan.message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'rotation_resume_blocked', plan.message, { verdict: plan.verdict });
@@ -2039,9 +2018,9 @@ export class LiveAssistantDomain {
     if (plan.action === RESUME_ACTION.STOP) {
       if (entry) {
         entry.rotation.stop(STOP_REASON.EMPTY_CART, plan.message);
-        this.#rotationUnschedule(entry);
+        this.jobsRuntime.clear(entry);
         if (!entry.released) {
-          this.#rotationRelease({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: plan.message });
+          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: plan.message });
           entry.released = true;
         }
       }
@@ -2051,7 +2030,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('EMPTY_CART', plan.message));
     }
 
-    const claim = this.#rotationAcquire(id, '讲解轮换');
+    const claim = this.jobsRuntime.claim(id, '讲解轮换');
     if (claim.error) return fail(claim.error);
     try {
       // 用对账后的队列/游标新建一份状态机：旧的（若有）可能带着上一场的计数，
@@ -2069,12 +2048,12 @@ export class LiveAssistantDomain {
         failed: cursor.failed,
       });
       rotation.start(plan.liveStreamId);
-      this.#rotationUnschedule(entry);
+      this.jobsRuntime.clear(entry);
       this.rotations.set(id, {
         rotation, client, taskId: claim.taskId, record: claim.record,
         timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
       });
-      await this.#rotationJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: plan.note || '',
         cursor: rotation.cursor(), windowBound: Boolean(JOB_KINDS.rotation.windowBound),
       });
@@ -2086,7 +2065,7 @@ export class LiveAssistantDomain {
       this.emit('rotation', { accountId: id, view: this.rotationView(id) });
       return ok(this.rotationView(id));
     } catch (e) {
-      this.#rotationRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('ROTATION_ERROR', '恢复轮换失败：' + String(e?.message || e)));
     }
   }
@@ -2108,9 +2087,9 @@ export class LiveAssistantDomain {
       return ok(this.jobView(JOB_KINDS.rotation.kind, id));
     }
     entry.rotation.stop(STOP_REASON.MANUAL, reason);
-    this.#rotationUnschedule(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#rotationRelease({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
       entry.released = true;
     }
     await this.jobs.stop(JOB_KINDS.rotation.kind, id, { message: String(reason) });
@@ -2139,10 +2118,10 @@ export class LiveAssistantDomain {
         log: (kind, message, fields) => this.#rotationLog(id, kind, message, fields),
       });
       if (out.stop) {
-        this.#rotationUnschedule(entry);
+        this.jobsRuntime.clear(entry);
         if (!entry.released) {
           const failed = entry.rotation.status === ROTATION_STATUS.STOPPED;
-          this.#rotationRelease({ taskId: entry.taskId, record: entry.record }, {
+          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
             status: failed ? 'failed' : 'done', error: String(out.message || ''),
           });
           entry.released = true;
@@ -2150,14 +2129,14 @@ export class LiveAssistantDomain {
         // 每拍停下都要把「为什么停」写进台账：限频是暂停（可恢复），
         // 流消失/读不到车是停止（不可恢复），两者在界面上必须长得不一样。
         const stopped = entry.rotation.status === ROTATION_STATUS.STOPPED;
-        await this.#rotationJobSync(id, {
+        await this.jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
           status: stopped ? JOB_STATUS.STOPPED : JOB_STATUS.PAUSED,
           pauseReason: stopped ? '' : JOB_PAUSE_REASON.RATE_LIMIT,
           message: String(out.message || ''),
         });
       } else {
         // 游标每拍落一次：崩溃时最多丢掉「正在飞的那一拍」，不会丢掉整轮进度。
-        await this.#rotationJobSync(id, { status: JOB_STATUS.RUNNING, cursor: entry.rotation.cursor() });
+        await this.jobsRuntime.sync(JOB_KINDS.rotation.kind, id, { status: JOB_STATUS.RUNNING, cursor: entry.rotation.cursor() });
         this.#rotationSchedule(id, out.waitMs);
       }
       this.emit('rotation', { accountId: id, view: this.rotationView(id) });
@@ -2165,10 +2144,10 @@ export class LiveAssistantDomain {
     } catch (e) {
       const message = '轮换执行出错，已停止：' + String(e?.message || e);
       entry.rotation.stop(STOP_REASON.ERROR, message);
-      this.#rotationUnschedule(entry);
+      this.jobsRuntime.clear(entry);
       this.#rotationLog(id, 'rotation_error', message, {});
       if (!entry.released) {
-        this.#rotationRelease({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: message });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: message });
         entry.released = true;
       }
       this.emit('rotation', { accountId: id, view: this.rotationView(id) });
@@ -2348,78 +2327,12 @@ export class LiveAssistantDomain {
     return list.map((keyword) => ({ keyword, groups: kept.map((gr) => ({ ...gr })) }));
   }
 
-  /** 采集游标：运行态游标 + 本次运行的参数（恢复时要按同一组参数重建计划）。 */
-  #collectionCursor(id) {
-    const entry = this.#collectionEntry(id);
-    if (!entry) return undefined;
-    return { ...entry.run.cursor(), preset: entry.meta.preset, hours: entry.meta.hours };
-  }
 
-  #collectionJobSync(id, patch = {}) {
-    const cursor = patch.cursor || this.#collectionCursor(id);
-    if (!cursor) return null;
-    return this.jobs.upsert({
-      kind: JOB_KINDS.collection.kind,
-      accountId: id,
-      status: patch.status,
-      pauseReason: patch.pauseReason,
-      message: patch.message,
-      cursor,
-      windowBound: patch.windowBound === undefined ? undefined : patch.windowBound,
-    });
-  }
 
-  #backlogJobSync(id, patch = {}) {
-    const cursor = patch.cursor || this.#backlogCursor(id);
-    if (!cursor) return null;
-    return this.jobs.upsert({
-      kind: JOB_KINDS.backlog.kind,
-      accountId: id,
-      status: patch.status,
-      pauseReason: patch.pauseReason,
-      message: patch.message,
-      cursor,
-      windowBound: patch.windowBound === undefined ? undefined : patch.windowBound,
-    });
-  }
 
-  #backlogCursor(id) {
-    const entry = this.#backlogEntry(id);
-    if (!entry) return undefined;
-    const buckets = backlogBuckets(this.catalog.listLocal(id), { maxRetries: this.backlogMaxRetries });
-    return { pendingCount: buckets.pending, ...entry.counters };
-  }
 
-  /** 定时器：与轮换同一套「摘掉才叫停」的口径，避免假停。 */
-  #jobTimerClear(entry) {
-    if (!entry || !entry.hasTimer) return false;
-    try { this.rotationTimers.clearTimeout(entry.timer); } catch { /* 定时器已失效则无事可做 */ }
-    entry.timer = null;
-    entry.hasTimer = false;
-    entry.scheduledAt = 0;
-    return true;
-  }
 
-  #jobTimerSet(entry, waitMs, tick) {
-    if (!entry) return false;
-    this.#jobTimerClear(entry);
-    const delay = Math.max(0, Number(waitMs) || 0);
-    const handle = this.rotationTimers.setTimeout(() => {
-      entry.timer = null;
-      entry.hasTimer = false;
-      void tick().catch(() => {});
-    }, delay);
-    try { handle?.unref?.(); } catch { /* 无 unref 的定时器实现（如测试替身）照常工作 */ }
-    entry.timer = handle ?? null;
-    entry.hasTimer = true;
-    entry.scheduledAt = this.now() + delay;
-    return true;
-  }
 
-  // 账号锁与任务记录的登记/收尾只有一处实现（#rotationAcquire / #rotationRelease）：
-  // 采集与补上架直接复用，不另写一份「占锁」，否则两条链的释放语义会漂移。
-  #jobClaim(accountId, label) { return this.#rotationAcquire(accountId, label); }
-  #jobRelease(claim, patch = {}) { return this.#rotationRelease(claim, patch); }
 
   /**
    * 开始采集。
@@ -2447,7 +2360,7 @@ export class LiveAssistantDomain {
     const plan = this.#collectionPlan(id, keywords, preset, hours);
     if (!plan.length) return fail(new AppError('NO_KEYWORDS', '关键词库里没有可用关键词'));
 
-    const claim = this.#jobClaim(id, '自动采集');
+    const claim = this.jobsRuntime.claim(id, '自动采集');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
@@ -2473,15 +2386,15 @@ export class LiveAssistantDomain {
         '开始自动采集：关键词 ' + plan.length + ' 个，每词上限 ' + entry.meta.hours + ' 小时，'
         + '每组最多 ' + this.collectionPagesPerGroup + ' 页（翻页间隔 ' + this.collectionRhythm.searchIntervalMs + 'ms）',
         { keywords: plan.length, hours: entry.meta.hours, preset: entry.meta.preset, groups: plan[0].groups.length });
-      await this.#collectionJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: '',
         windowBound: Boolean(JOB_KINDS.collection.windowBound),
       });
-      this.#jobTimerSet(entry, 0, () => this.collectionTick({ accountId: id }));
+      this.jobsRuntime.schedule(entry, 0, () => this.collectionTick({ accountId: id }));
       this.emit('collection', { accountId: id, view: this.collectionView(id) });
       return ok(this.collectionView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('COLLECTION_ERROR', '开始采集失败：' + String(e?.message || e)));
     }
   }
@@ -2499,12 +2412,12 @@ export class LiveAssistantDomain {
       return fail(new AppError('COLLECTION_NOT_RUNNING',
         '当前采集状态是「' + entry.run.view().status + '」，不能暂停；只有运行中才能暂停'));
     }
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await this.#collectionJobSync(id, {
+    await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, {
       status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
     });
     await this.#log(id, 'info', 'collection_pause', '自动采集已暂停：' + String(reason), { reason: reasonCode });
@@ -2528,7 +2441,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('COLLECTION_NOT_RUNNING', '当前采集已停止（停止是终态）：要再跑请重新点「开始采集」'));
     }
     const saved = this.jobView(JOB_KINDS.collection.kind, id);
-    const cursor = entry ? this.#collectionCursor(id) : (saved && saved.cursor);
+    const cursor = entry ? this.jobsRuntime.cursor(JOB_KINDS.collection.kind, id) : (saved && saved.cursor);
     const canRehydrate = !entry && saved && saved.status === JOB_STATUS.PAUSED
       && cursor && Array.isArray(cursor.plan) && cursor.plan.length > 0;
     if (!entry && !canRehydrate) {
@@ -2537,7 +2450,7 @@ export class LiveAssistantDomain {
 
     const cookies = await this.#cookiesFor(id);
     if (!cookies) {
-      await this.jobs.pause(JOB_KINDS.collection.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
         reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
         message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
         cursor: cursor || {},
@@ -2562,7 +2475,7 @@ export class LiveAssistantDomain {
       decision = planCollectionResume({ cursor: cursor || {}, platform: probe, plan });
     } catch (e) {
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobs.pause(JOB_KINDS.collection.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'collection_resume_reconcile_error', message);
@@ -2570,7 +2483,7 @@ export class LiveAssistantDomain {
     }
 
     if (decision.action === RESUME_ACTION.BLOCK) {
-      await this.jobs.pause(JOB_KINDS.collection.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'collection_resume_blocked', decision.message, { verdict: decision.verdict });
@@ -2584,7 +2497,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('NO_KEYWORDS', decision.message));
     }
 
-    const claim = this.#jobClaim(id, '自动采集');
+    const claim = this.jobsRuntime.claim(id, '自动采集');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
@@ -2604,7 +2517,7 @@ export class LiveAssistantDomain {
         groupIdx: decision.groupIdx,
       });
       run.start();
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       const next = {
         run, client, taskId: claim.taskId, record: claim.record,
         timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
@@ -2612,7 +2525,7 @@ export class LiveAssistantDomain {
         meta,
       };
       this.collections.set(id, next);
-      await this.#collectionJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: decision.note || '',
         windowBound: Boolean(JOB_KINDS.collection.windowBound),
       });
@@ -2620,11 +2533,11 @@ export class LiveAssistantDomain {
         decision.action === RESUME_ACTION.REBUILD ? 'collection_resume_rebuilt' : 'collection_resume',
         (decision.note || '自动采集已继续') + '（对账结论：' + decision.verdict + '）',
         { verdict: decision.verdict, keyword: run.keyword });
-      this.#jobTimerSet(next, 0, () => this.collectionTick({ accountId: id }));
+      this.jobsRuntime.schedule(next, 0, () => this.collectionTick({ accountId: id }));
       this.emit('collection', { accountId: id, view: this.collectionView(id) });
       return ok(this.collectionView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('COLLECTION_ERROR', '恢复采集失败：' + String(e?.message || e)));
     }
   }
@@ -2645,9 +2558,9 @@ export class LiveAssistantDomain {
     if (!entry.run.stop(COLLECTION_STOP.MANUAL, String(reason))) {
       return fail(new AppError('COLLECTION_NOT_RUNNING', '当前采集状态不能停止'));
     }
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, {
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
         accountId: id, status: 'done', error: String(reason),
       });
       entry.released = true;
@@ -2663,9 +2576,9 @@ export class LiveAssistantDomain {
     const entry = this.#collectionEntry(id);
     if (entry) {
       entry.run.stop(COLLECTION_STOP.SESSION_INVALID, message);
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, {
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
           accountId: id, status: 'failed', error: message,
         });
         entry.released = true;
@@ -2688,9 +2601,9 @@ export class LiveAssistantDomain {
     entry.done = true;
     entry.stopRequested = true;
     entry.message = String(message);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
       entry.released = true;
     }
     entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'session', stopText: String(message) };
@@ -2710,9 +2623,9 @@ export class LiveAssistantDomain {
     }
     entry.status = COLLECTION_STATUS.STOPPED;
     entry.message = String(message);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
       entry.released = true;
     }
     entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'session', stopText: String(message) };
@@ -2725,9 +2638,9 @@ export class LiveAssistantDomain {
     if (entry) {
       entry.status = COLLECTION_STATUS.STOPPED;
       entry.message = message;
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, {
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
           accountId: id, status: 'failed', error: message,
         });
         entry.released = true;
@@ -2770,8 +2683,8 @@ export class LiveAssistantDomain {
               { rounds, waitMs: wait });
           }
         }
-        await this.#collectionJobSync(id, { status: JOB_STATUS.RUNNING });
-        this.#jobTimerSet(entry, wait, () => this.collectionTick({ accountId: id }));
+        await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
+        this.jobsRuntime.schedule(entry, wait, () => this.collectionTick({ accountId: id }));
         await this.#log(id, 'info', 'collection_keyword_switch',
           '换词：' + (before ? '「' + before + '」' : '') + ' → 「' + run.keyword + '」', { waitMs: wait });
         this.emit('collection', { accountId: id, view: this.collectionView(id) });
@@ -2783,9 +2696,9 @@ export class LiveAssistantDomain {
       if (!target) {
         const message = '没有可用的采集组（关键词库可能被清空），采集已停止';
         run.stop(COLLECTION_STOP.NO_KEYWORDS, message);
-        this.#jobTimerClear(entry);
+        this.jobsRuntime.clear(entry);
         if (!entry.released) {
-          this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
           entry.released = true;
         }
         await this.jobs.stop(JOB_KINDS.collection.kind, id, { message });
@@ -2830,23 +2743,23 @@ export class LiveAssistantDomain {
           const message = '连续 ' + streak + ' 次请求失败（最近：' + String(err.detail || '') + '），已暂停自动采集：'
             + '请检查网络或账号状态后再点「继续」';
           run.pause(message);
-          this.#jobTimerClear(entry);
+          this.jobsRuntime.clear(entry);
           if (!entry.released) {
-            this.#jobRelease({ taskId: entry.taskId, record: entry.record }, {
+            this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
               accountId: id, status: 'failed', error: message,
             });
             entry.released = true;
           }
-          await this.jobs.pause(JOB_KINDS.collection.kind, id, {
-            reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.#collectionCursor(id),
+          await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
+            reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.collection.kind, id),
           });
           await this.#log(id, 'warn', 'collection_pause_errors', message, { streak, kind: err.kind });
           this.emit('collection', { accountId: id, view: this.collectionView(id) });
           return { action: 'paused', stop: true, message, waitMs: 0 };
         }
         const wait = run.nextWaitMs();
-        await this.#collectionJobSync(id, { status: JOB_STATUS.RUNNING });
-        this.#jobTimerSet(entry, wait, () => this.collectionTick({ accountId: id }));
+        await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
+        this.jobsRuntime.schedule(entry, wait, () => this.collectionTick({ accountId: id }));
         await this.#log(id, 'warn', 'collection_error',
           '采集请求失败（第 ' + streak + ' 次连续失败，' + err.kind + '）：' + String(err.detail || '')
           + '；' + Math.round(wait / 1000) + ' 秒后重试', { streak, kind: err.kind, waitMs: wait });
@@ -2916,16 +2829,16 @@ export class LiveAssistantDomain {
         wait = run.nextWaitMs();
       }
 
-      await this.#collectionJobSync(id, { status: JOB_STATUS.RUNNING });
-      this.#jobTimerSet(entry, wait, () => this.collectionTick({ accountId: id }));
+      await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
+      this.jobsRuntime.schedule(entry, wait, () => this.collectionTick({ accountId: id }));
       this.emit('collection', { accountId: id, view: this.collectionView(id) });
       return { action, stop: false, waitMs: wait, ...counts, status: groupOut.status };
     } catch (e) {
       const message = '采集执行出错，已停止：' + String(e?.message || e);
       entry.run.stop(COLLECTION_STOP.ERROR, message);
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
         entry.released = true;
       }
       await this.jobs.stop(JOB_KINDS.collection.kind, id, { message });
@@ -2960,7 +2873,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('NO_BACKLOG', '当前没有待上架的积压（' + buckets.total + ' 件已全部处理或需人工），先采集或导入商品再试'));
     }
     const interval = normalizeInterval(intervalMs === undefined ? this.backlogIntervalMs : intervalMs);
-    const claim = this.#jobClaim(id, '自动补上架');
+    const claim = this.jobsRuntime.claim(id, '自动补上架');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
@@ -2976,15 +2889,15 @@ export class LiveAssistantDomain {
       await this.#log(id, 'info', 'backlog_start',
         '开始自动补上架：待上架 ' + buckets.pending + ' 件，每条间隔 ' + Math.round(interval / 1000) + ' 秒',
         { pending: buckets.pending, intervalMs: interval });
-      await this.#backlogJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: '',
         windowBound: Boolean(JOB_KINDS.backlog.windowBound),
       });
-      this.#jobTimerSet(entry, 0, () => this.backlogTick({ accountId: id }));
+      this.jobsRuntime.schedule(entry, 0, () => this.backlogTick({ accountId: id }));
       this.emit('backlog', { accountId: id, view: this.backlogView(id) });
       return ok(this.backlogView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('BACKLOG_ERROR', '开始自动补上架失败：' + String(e?.message || e)));
     }
   }
@@ -2999,12 +2912,12 @@ export class LiveAssistantDomain {
     }
     if (entry.status === COLLECTION_STATUS.RUNNING) entry.status = COLLECTION_STATUS.PAUSED;
     entry.message = String(reason);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await this.#backlogJobSync(id, {
+    await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, {
       status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
     });
     await this.#log(id, 'info', 'backlog_pause', '自动补上架已暂停：' + String(reason), { reason: reasonCode });
@@ -3030,7 +2943,7 @@ export class LiveAssistantDomain {
     }
     const cookies = await this.#cookiesFor(id);
     if (!cookies) {
-      await this.jobs.pause(JOB_KINDS.backlog.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
         reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
         message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
         cursor,
@@ -3053,7 +2966,7 @@ export class LiveAssistantDomain {
       });
     } catch (e) {
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobs.pause(JOB_KINDS.backlog.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor,
       });
       await this.#log(id, 'warn', 'backlog_resume_reconcile_error', message);
@@ -3061,7 +2974,7 @@ export class LiveAssistantDomain {
     }
 
     if (decision.action === RESUME_ACTION.BLOCK) {
-      await this.jobs.pause(JOB_KINDS.backlog.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor,
       });
       await this.#log(id, 'warn', 'backlog_resume_blocked', decision.message, { verdict: decision.verdict });
@@ -3075,7 +2988,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('NO_BACKLOG', decision.message));
     }
 
-    const claim = this.#jobClaim(id, '自动补上架');
+    const claim = this.jobsRuntime.claim(id, '自动补上架');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
@@ -3088,7 +3001,7 @@ export class LiveAssistantDomain {
         intervalMs: entry ? entry.intervalMs : this.backlogIntervalMs,
       };
       this.backlogs.set(id, next);
-      await this.#backlogJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: decision.note || '',
         windowBound: Boolean(JOB_KINDS.backlog.windowBound),
       });
@@ -3096,11 +3009,11 @@ export class LiveAssistantDomain {
         decision.action === RESUME_ACTION.REBUILD ? 'backlog_resume_rebuilt' : 'backlog_resume',
         (decision.note || '自动补上架已继续') + '（对账结论：' + decision.verdict + '）',
         { verdict: decision.verdict, pending: decision.pendingCount });
-      this.#jobTimerSet(next, 0, () => this.backlogTick({ accountId: id }));
+      this.jobsRuntime.schedule(next, 0, () => this.backlogTick({ accountId: id }));
       this.emit('backlog', { accountId: id, view: this.backlogView(id) });
       return ok(this.backlogView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('BACKLOG_ERROR', '恢复补上架失败：' + String(e?.message || e)));
     }
   }
@@ -3120,9 +3033,9 @@ export class LiveAssistantDomain {
     }
     entry.status = COLLECTION_STATUS.STOPPED;
     entry.message = String(reason);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, {
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
         accountId: id, status: 'done', error: String(reason),
       });
       entry.released = true;
@@ -3171,8 +3084,8 @@ export class LiveAssistantDomain {
           await this.#log(id, 'info', 'backlog_idle',
             '积压已清空，进入低速轮询（每 ' + Math.round(this.backlogIdlePollMs / 1000) + ' 秒检查一次新积压）');
         }
-        await this.#backlogJobSync(id, { status: JOB_STATUS.RUNNING });
-        this.#jobTimerSet(entry, this.backlogIdlePollMs, () => this.backlogTick({ accountId: id }));
+        await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
+        this.jobsRuntime.schedule(entry, this.backlogIdlePollMs, () => this.backlogTick({ accountId: id }));
         this.emit('backlog', { accountId: id, view: this.backlogView(id) });
         return { action: 'empty', stop: false, waitMs: this.backlogIdlePollMs };
       }
@@ -3185,21 +3098,21 @@ export class LiveAssistantDomain {
             + '已暂停自动补上架：请检查网络后点「继续」';
           entry.status = COLLECTION_STATUS.PAUSED;
           entry.message = message;
-          this.#jobTimerClear(entry);
+          this.jobsRuntime.clear(entry);
           if (!entry.released) {
-            this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+            this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
             entry.released = true;
           }
-          await this.jobs.pause(JOB_KINDS.backlog.kind, id, {
-            reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.#backlogCursor(id),
+          await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
+            reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.backlog.kind, id),
           });
           await this.#log(id, 'warn', 'backlog_pause_errors', message);
           this.emit('backlog', { accountId: id, view: this.backlogView(id) });
           return { action: 'paused', stop: true, message, waitMs: 0 };
         }
         const wait = errorBackoffMs({ streak: entry.errorStreak, baseMs: this.collectionRhythm.errorBackoffMs });
-        await this.#backlogJobSync(id, { status: JOB_STATUS.RUNNING });
-        this.#jobTimerSet(entry, wait, () => this.backlogTick({ accountId: id }));
+        await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
+        this.jobsRuntime.schedule(entry, wait, () => this.backlogTick({ accountId: id }));
         await this.#log(id, 'warn', 'backlog_error',
           '加货架异常（第 ' + entry.errorStreak + ' 次连续失败）：' + String(out.detail || '')
           + '；' + Math.round(wait / 1000) + ' 秒后重试', { streak: entry.errorStreak, waitMs: wait });
@@ -3230,13 +3143,13 @@ export class LiveAssistantDomain {
           + '请确认货架状态或稍后再继续（同一条不会被无限重试）';
         entry.status = COLLECTION_STATUS.PAUSED;
         entry.message = message;
-        this.#jobTimerClear(entry);
+        this.jobsRuntime.clear(entry);
         if (!entry.released) {
-          this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
           entry.released = true;
         }
-        await this.jobs.pause(JOB_KINDS.backlog.kind, id, {
-          reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.#backlogCursor(id),
+        await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
+          reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.backlog.kind, id),
         });
         await this.#log(id, 'warn', 'backlog_pause_rejected', message);
         this.emit('backlog', { accountId: id, view: this.backlogView(id) });
@@ -3248,8 +3161,8 @@ export class LiveAssistantDomain {
         (BACKLOG_KIND_TEXT[out.kind] || String(out.status)) + '：' + String(out.title || out.relItemId || '').slice(0, 60)
         + (out.detail ? '（' + out.detail + '）' : '') + '；剩余待上架 ' + buckets.pending + ' 件',
         { item: out.relItemId, kind: out.kind, writes: out.writeCalls, pending: buckets.pending });
-      await this.#backlogJobSync(id, { status: JOB_STATUS.RUNNING });
-      this.#jobTimerSet(entry, entry.intervalMs, () => this.backlogTick({ accountId: id }));
+      await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
+      this.jobsRuntime.schedule(entry, entry.intervalMs, () => this.backlogTick({ accountId: id }));
       this.emit('backlog', { accountId: id, view: this.backlogView(id) });
       return {
         action: out.status, stop: false, waitMs: entry.intervalMs,
@@ -3259,13 +3172,13 @@ export class LiveAssistantDomain {
       const message = '自动补上架执行出错，已暂停：' + String(e?.message || e);
       entry.status = COLLECTION_STATUS.PAUSED;
       entry.message = message;
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
         entry.released = true;
       }
-      await this.jobs.pause(JOB_KINDS.backlog.kind, id, {
-        reason: JOB_PAUSE_REASON.USER, message, cursor: this.#backlogCursor(id),
+      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
+        reason: JOB_PAUSE_REASON.USER, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.backlog.kind, id),
       });
       await this.#log(id, 'error', 'backlog_error_fatal', message);
       this.emit('backlog', { accountId: id, view: this.backlogView(id) });
@@ -3431,38 +3344,8 @@ export class LiveAssistantDomain {
     };
   }
 
-  #rebatchCursorLocal(id) {
-    const entry = this.#rebatchEntry(id);
-    return entry ? entry.cursor : undefined;
-  }
 
-  #rebatchJobSync(id, patch = {}) {
-    const cursor = patch.cursor || this.#rebatchCursorLocal(id);
-    if (!cursor) return null;
-    return this.jobs.upsert({
-      kind: JOB_KINDS.rebatch.kind,
-      accountId: id,
-      status: patch.status,
-      pauseReason: patch.pauseReason,
-      message: patch.message,
-      cursor,
-      windowBound: patch.windowBound === undefined ? undefined : patch.windowBound,
-    });
-  }
 
-  #stockJobSync(id, patch = {}) {
-    const cursor = patch.cursor || (this.#stockEntry(id) ? this.#stockEntry(id).cursor : undefined);
-    if (!cursor) return null;
-    return this.jobs.upsert({
-      kind: JOB_KINDS.stock.kind,
-      accountId: id,
-      status: patch.status,
-      pauseReason: patch.pauseReason,
-      message: patch.message,
-      cursor,
-      windowBound: patch.windowBound === undefined ? undefined : patch.windowBound,
-    });
-  }
 
   #rebatchLog(accountId, kind, message, fields) {
     const level = /(failed|stopped|unknown|blocked|no_live|unreadable|error|capacity|not_on_shelf)/.test(String(kind))
@@ -3493,19 +3376,19 @@ export class LiveAssistantDomain {
     }
     const cookies = await this.#cookiesFor(id);
     if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const claim = this.#jobClaim(id, '整批换车');
+    const claim = this.jobsRuntime.claim(id, '整批换车');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
       const live = await this.#ensureLiveId(id, client);
       if (!live.id) {
-        this.#jobRelease(claim, { accountId: id, status: 'failed', error: '没有直播间' });
+        this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: '没有直播间' });
         await this.#log(id, 'warn', 'rebatch_no_live', live.reason || '没有直播间 ID，未开始换车');
         return fail(new AppError('NO_LIVE_STREAM', live.reason || '没有读到当前直播间：请先开播并点「探测直播间」'));
       }
       const fresh = await readCartForRebatch(client);
       if (!fresh.ok) {
-        this.#jobRelease(claim, { accountId: id, status: 'failed', error: fresh.reason });
+        this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: fresh.reason });
         await this.#log(id, 'warn', 'rebatch_cart_unreadable', '读小黄车失败，未开始换车：' + String(fresh.reason || ''));
         return fail(new AppError('CART_UNREADABLE',
           '读不到小黄车，不能开始换车（读不到车就不知道车上有什么）：' + String(fresh.reason || '')));
@@ -3521,7 +3404,7 @@ export class LiveAssistantDomain {
         batchSize: cfg.batchSize, maxCount: cfg.maxCount,
       });
       if (plan.reason !== REBATCH_REASON.OK) {
-        this.#jobRelease(claim, { accountId: id, status: 'failed', error: plan.reason });
+        this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: plan.reason });
         await this.#log(id, 'warn', 'rebatch_no_plan', plan.note || REBATCH_REASON_TEXT[plan.reason] || '没有可换的商品',
           { reason: plan.reason, onCar: fresh.ids.length, evictable: plan.evictableCount, addable: plan.addableCount });
         const code = plan.reason === REBATCH_REASON.NO_ADDABLE ? 'NO_ADDABLE'
@@ -3548,15 +3431,15 @@ export class LiveAssistantDomain {
         '开始整批换车：本批 ' + plan.planned + ' 件（下车 ' + plan.evict.length + ' / 上车 ' + plan.add.length
         + '），车上 ' + fresh.ids.length + ' 件，每批最多 ' + cfg.batchSize + ' 件、批间隔 ' + cfg.batchIntervalMs + 'ms',
         { planned: plan.planned, onCar: fresh.ids.length, live: maskLiveStreamId(live.id) });
-      await this.#rebatchJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.rebatch.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: '',
         cursor, windowBound: Boolean(JOB_KINDS.rebatch.windowBound),
       });
-      this.#jobTimerSet(entry, 0, () => this.rebatchTick({ accountId: id }));
+      this.jobsRuntime.schedule(entry, 0, () => this.rebatchTick({ accountId: id }));
       this.emit('rebatch', { accountId: id, view: this.rebatchView(id) });
       return ok(this.rebatchView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('REBATCH_ERROR', '发起整批换车失败：' + String(e?.message || e)));
     }
   }
@@ -3576,12 +3459,12 @@ export class LiveAssistantDomain {
     entry.stopRequested = true;
     entry.paused = true;
     entry.message = String(reason);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await this.#rebatchJobSync(id, {
+    await this.jobsRuntime.sync(JOB_KINDS.rebatch.kind, id, {
       status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
       cursor: entry.cursor,
     });
@@ -3615,7 +3498,7 @@ export class LiveAssistantDomain {
     }
     const cookies = await this.#cookiesFor(id);
     if (!cookies) {
-      await this.jobs.pause(JOB_KINDS.rebatch.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.rebatch.kind, id, {
         reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
         message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
         cursor: cursor || {},
@@ -3640,7 +3523,7 @@ export class LiveAssistantDomain {
       });
     } catch (e) {
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobs.pause(JOB_KINDS.rebatch.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.rebatch.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'rebatch_resume_reconcile_error', message);
@@ -3648,7 +3531,7 @@ export class LiveAssistantDomain {
     }
 
     if (decision.action === RESUME_ACTION.BLOCK) {
-      await this.jobs.pause(JOB_KINDS.rebatch.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.rebatch.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'rebatch_resume_blocked', decision.message, { verdict: decision.verdict });
@@ -3659,9 +3542,9 @@ export class LiveAssistantDomain {
       if (entry) {
         entry.done = true;
         entry.message = decision.message;
-        this.#jobTimerClear(entry);
+        this.jobsRuntime.clear(entry);
         if (!entry.released) {
-          this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: decision.message });
+          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: decision.message });
           entry.released = true;
         }
       }
@@ -3671,7 +3554,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('REBATCH_DONE', decision.message, { verdict: decision.verdict }));
     }
 
-    const claim = this.#jobClaim(id, '整批换车');
+    const claim = this.jobsRuntime.claim(id, '整批换车');
     if (claim.error) return fail(claim.error);
     try {
       const rebuilt = withRebatchPlan({
@@ -3690,9 +3573,9 @@ export class LiveAssistantDomain {
         timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
         paused: false, done: false, stopRequested: false, message: decision.note || '',
       };
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       this.rebatches.set(id, next);
-      await this.#rebatchJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.rebatch.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: decision.note || '',
         cursor: rebuilt, windowBound: Boolean(JOB_KINDS.rebatch.windowBound),
       });
@@ -3700,11 +3583,11 @@ export class LiveAssistantDomain {
         decision.action === RESUME_ACTION.REBUILD ? 'rebatch_resume_rebuilt' : 'rebatch_resume',
         (decision.note || '整批换车已继续') + '（对账结论：' + decision.verdict + '）',
         { verdict: decision.verdict, evict: rebuilt.plan.evict.length, add: rebuilt.plan.add.length });
-      this.#jobTimerSet(next, 0, () => this.rebatchTick({ accountId: id }));
+      this.jobsRuntime.schedule(next, 0, () => this.rebatchTick({ accountId: id }));
       this.emit('rebatch', { accountId: id, view: this.rebatchView(id) });
       return ok(this.rebatchView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('REBATCH_ERROR', '恢复换车失败：' + String(e?.message || e)));
     }
   }
@@ -3725,9 +3608,9 @@ export class LiveAssistantDomain {
     entry.done = true;
     entry.stopRequested = true;
     entry.message = String(reason);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(reason) });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(reason) });
       entry.released = true;
     }
     const progress = rebatchProgress(entry.cursor);
@@ -3778,16 +3661,16 @@ export class LiveAssistantDomain {
 
       if (entry.paused) {
         // 暂停指令已经落台账：这一拍只把游标补上，不改状态（否则会把「已暂停」覆盖成「运行中」）。
-        await this.jobs.syncCursor(JOB_KINDS.rebatch.kind, id, entry.cursor, { message: entry.message });
+        await this.jobsRuntime.syncCursor(JOB_KINDS.rebatch.kind, id, entry.cursor, { message: entry.message });
         return { action: out.action, stop: false, waitMs: 0, message: out.message };
       }
 
       if (out.stop) {
         entry.done = true;
-        this.#jobTimerClear(entry);
+        this.jobsRuntime.clear(entry);
         if (!entry.released) {
           const failed = Boolean(out.stopReason);
-          this.#jobRelease({ taskId: entry.taskId, record: entry.record }, {
+          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
             accountId: id, status: failed ? 'failed' : 'done', error: String(out.message || ''),
           });
           entry.released = true;
@@ -3799,20 +3682,20 @@ export class LiveAssistantDomain {
           out.stopReason ? 'rebatch_stopped' : 'rebatch_done', String(out.message || ''),
           { stopReason: out.stopReason, evicted: out.cursor.evicted.length, added: out.cursor.added.length });
       } else {
-        await this.#rebatchJobSync(id, {
+        await this.jobsRuntime.sync(JOB_KINDS.rebatch.kind, id, {
           status: JOB_STATUS.RUNNING, cursor: entry.cursor, message: entry.message,
         });
-        this.#jobTimerSet(entry, out.waitMs, () => this.rebatchTick({ accountId: id }));
+        this.jobsRuntime.schedule(entry, out.waitMs, () => this.rebatchTick({ accountId: id }));
       }
       this.emit('rebatch', { accountId: id, view: this.rebatchView(id) });
       return out;
     } catch (e) {
       const message = '整批换车执行出错，已停止：' + String(e?.message || e);
       entry.done = true;
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       this.#rebatchLog(id, 'rebatch_error', message, {});
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
         entry.released = true;
       }
       entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'error', stopText: message };
@@ -3873,7 +3756,7 @@ export class LiveAssistantDomain {
     });
     const rows = this.catalog.listLocal(id);
     const pending = backlogBuckets(rows, { maxRetries: this.backlogMaxRetries }).pending;
-    const claim = this.#jobClaim(id, '备货');
+    const claim = this.jobsRuntime.claim(id, '备货');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
@@ -3893,15 +3776,15 @@ export class LiveAssistantDomain {
         '开始备货：本批 ' + cfg.need + ' 件，关键词「' + kw + '」，加货架间隔 ' + cfg.intervalMs + 'ms'
         + '（积压 ' + pending + ' 件优先消化）',
         { need: cfg.need, keyword: kw, pending, intervalMs: cfg.intervalMs });
-      await this.#stockJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: '',
         cursor, windowBound: Boolean(JOB_KINDS.stock.windowBound),
       });
-      this.#jobTimerSet(entry, 0, () => this.stockTick({ accountId: id }));
+      this.jobsRuntime.schedule(entry, 0, () => this.stockTick({ accountId: id }));
       this.emit('stock', { accountId: id, view: this.stockView(id) });
       return ok(this.stockView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('STOCK_ERROR', '开始备货失败：' + String(e?.message || e)));
     }
   }
@@ -3916,12 +3799,12 @@ export class LiveAssistantDomain {
     }
     if (entry.status === COLLECTION_STATUS.RUNNING) entry.status = COLLECTION_STATUS.PAUSED;
     entry.message = String(reason);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await this.#stockJobSync(id, {
+    await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, {
       status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
       cursor: entry.cursor,
     });
@@ -3947,7 +3830,7 @@ export class LiveAssistantDomain {
     }
     const cookies = await this.#cookiesFor(id);
     if (!cookies) {
-      await this.jobs.pause(JOB_KINDS.stock.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
         reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
         message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
         cursor: cursor || {},
@@ -3978,14 +3861,14 @@ export class LiveAssistantDomain {
       });
     } catch (e) {
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobs.pause(JOB_KINDS.stock.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'stock_resume_reconcile_error', message);
       return fail(new AppError('RECONCILE_BLOCKED', message));
     }
     if (decision.action === RESUME_ACTION.BLOCK) {
-      await this.jobs.pause(JOB_KINDS.stock.kind, id, {
+      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor: cursor || {},
       });
       await this.#log(id, 'warn', 'stock_resume_blocked', decision.message, { verdict: decision.verdict });
@@ -3999,7 +3882,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('STOCK_DONE', decision.message));
     }
 
-    const claim = this.#jobClaim(id, '备货');
+    const claim = this.jobsRuntime.claim(id, '备货');
     if (claim.error) return fail(claim.error);
     try {
       const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
@@ -4015,9 +3898,9 @@ export class LiveAssistantDomain {
         status: COLLECTION_STATUS.RUNNING, message: decision.note || '',
         pageSize: this.stockPageSize,
       };
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       this.stocks.set(id, next);
-      await this.#stockJobSync(id, {
+      await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, {
         status: JOB_STATUS.RUNNING, pauseReason: '', message: decision.note || '',
         cursor: nextCursor, windowBound: Boolean(JOB_KINDS.stock.windowBound),
       });
@@ -4025,11 +3908,11 @@ export class LiveAssistantDomain {
         decision.action === RESUME_ACTION.REBUILD ? 'stock_resume_rebuilt' : 'stock_resume',
         (decision.note || '备货已继续') + '（对账结论：' + decision.verdict + '）',
         { verdict: decision.verdict, pending, keyword: decision.keyword });
-      this.#jobTimerSet(next, 0, () => this.stockTick({ accountId: id }));
+      this.jobsRuntime.schedule(next, 0, () => this.stockTick({ accountId: id }));
       this.emit('stock', { accountId: id, view: this.stockView(id) });
       return ok(this.stockView(id));
     } catch (e) {
-      this.#jobRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('STOCK_ERROR', '恢复备货失败：' + String(e?.message || e)));
     }
   }
@@ -4049,9 +3932,9 @@ export class LiveAssistantDomain {
     }
     entry.status = COLLECTION_STATUS.STOPPED;
     entry.message = String(reason);
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     if (!entry.released) {
-      this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(reason) });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(reason) });
       entry.released = true;
     }
     const progress = stockProgress({ ...entry.cursor, phase: 'stopped', stopText: String(reason) });
@@ -4093,15 +3976,15 @@ export class LiveAssistantDomain {
       entry.cursor.pending = backlogBuckets(this.catalog.listLocal(id), { maxRetries: this.backlogMaxRetries }).pending;
 
       if (entry.status !== COLLECTION_STATUS.RUNNING) {
-        await this.jobs.syncCursor(JOB_KINDS.stock.kind, id, entry.cursor, { message: entry.message });
+        await this.jobsRuntime.syncCursor(JOB_KINDS.stock.kind, id, entry.cursor, { message: entry.message });
         return { action: out.action, stop: false, waitMs: 0, message: out.message };
       }
 
       if (out.stop) {
         entry.status = COLLECTION_STATUS.STOPPED;
-        this.#jobTimerClear(entry);
+        this.jobsRuntime.clear(entry);
         if (!entry.released) {
-          this.#jobRelease({ taskId: entry.taskId, record: entry.record }, {
+          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
             accountId: id, status: out.stopReason ? 'failed' : 'done', error: String(out.message || ''),
           });
           entry.released = true;
@@ -4113,8 +3996,8 @@ export class LiveAssistantDomain {
           out.stopReason ? 'stock_stopped' : 'stock_done', String(out.message || ''),
           { stopReason: out.stopReason, shelved: entry.cursor.shelved });
       } else {
-        await this.#stockJobSync(id, { status: JOB_STATUS.RUNNING, cursor: entry.cursor, message: entry.message });
-        this.#jobTimerSet(entry, out.waitMs, () => this.stockTick({ accountId: id }));
+        await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, { status: JOB_STATUS.RUNNING, cursor: entry.cursor, message: entry.message });
+        this.jobsRuntime.schedule(entry, out.waitMs, () => this.stockTick({ accountId: id }));
       }
       await this.#log(id, out.action === 'failed' || out.action === 'error' || out.action === 'unknown' ? 'warn' : 'info',
         'stock_' + out.action, String(out.message || ''), {
@@ -4126,12 +4009,12 @@ export class LiveAssistantDomain {
       const message = '备货执行出错，已暂停：' + String(e?.message || e);
       entry.status = COLLECTION_STATUS.PAUSED;
       entry.message = message;
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
         entry.released = true;
       }
-      await this.jobs.pause(JOB_KINDS.stock.kind, id, { reason: JOB_PAUSE_REASON.USER, message, cursor: entry.cursor });
+      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, { reason: JOB_PAUSE_REASON.USER, message, cursor: entry.cursor });
       await this.#log(id, 'error', 'stock_error_fatal', message);
       this.emit('stock', { accountId: id, view: this.stockView(id) });
       return { action: 'paused', stop: true, message, waitMs: 0 };
@@ -4349,34 +4232,7 @@ export class LiveAssistantDomain {
 
   // ---------- F1/F2/F5：弹幕监听（长驻任务，接公共层四态） ----------
 
-  #followAcquire(accountId, label) {
-    const id = String(accountId);
-    const taskId = 'f' + (++this.seq) + '-' + this.now();
-    const got = this.locks.acquire(id, { label, taskId });
-    if (isOk(got) === false) return { taskId: null, record: null, error: got.error };
-    const record = {
-      id: taskId, accountId: id, account: maskAccountLabel(id), label: String(label),
-      status: 'running', startedAt: this.now(), endedAt: 0, error: '',
-    };
-    this.state.tasks.push(record);
-    if (this.state.tasks.length > MAX_TASKS) this.state.tasks = this.state.tasks.slice(-MAX_TASKS);
-    void this.#persist();
-    this.emit('tasks', this.snapshot().tasks);
-    return { taskId, record, error: null };
-  }
 
-  #followRelease(claim, { accountId, status = 'done', error = '' } = {}) {
-    if (!claim || !claim.taskId) return false;
-    const released = this.locks.release(String(accountId ?? claim.record?.accountId ?? ''), claim.taskId);
-    if (claim.record) {
-      claim.record.status = status;
-      claim.record.error = String(error || '').slice(0, 200);
-      claim.record.endedAt = this.now();
-      void this.#persist();
-      this.emit('tasks', this.snapshot().tasks);
-    }
-    return released;
-  }
 
   danmakuView(accountId) {
     const id = String(accountId ?? '');
@@ -4419,7 +4275,7 @@ export class LiveAssistantDomain {
     const live = await this.#ensureLiveId(id, client);
     if (!live.id) return fail(new AppError('NO_LIVE_STREAM', live.reason || '没有读到当前直播间，请先开播并点「探测直播间」'));
     const profile = await this.#selfProfile(id);
-    const claim = this.#followAcquire(id, '弹幕监听');
+    const claim = this.jobsRuntime.claim(id, '弹幕监听', 'f');
     if (claim.error) return fail(claim.error);
     try {
       const job = createJob({ kind: JOB_KINDS.danmaku.kind, accountId: id, now: this.now });
@@ -4479,7 +4335,7 @@ export class LiveAssistantDomain {
         if (out.newCount) await this.#log(id, 'info', 'danmaku_new', '新增 ' + out.newCount + ' 条弹幕');
         if (comments === null) await this.#log(id, 'warn', 'danmaku_error', '弹幕拉取失败：' + lastErr);
         try {
-          await this.jobs.syncCursor(JOB_KINDS.danmaku.kind, id, {
+          await this.jobsRuntime.syncCursor(JOB_KINDS.danmaku.kind, id, {
             liveStreamId: live.id, seenCount: poller.seenSize, streak: poller.streak,
             selfSkipped: out.selfSkipped, newCount: entry.newCount,
           });
@@ -4495,24 +4351,16 @@ export class LiveAssistantDomain {
       this.emit('danmaku', { accountId: id, view: this.danmakuView(id) });
       return ok(this.danmakuView(id));
     } catch (e) {
-      this.#followRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('DANMAKU_ERROR', '启动弹幕监听失败：' + String(e?.message || e)));
     }
   }
 
   #followSchedule(entry, tick, waitMs) {
-    if (!entry || !entry.running) return false;
-    this.#jobTimerClear(entry);
-    const delay = Math.max(0, Number(waitMs) || 0);
-    const handle = this.rotationTimers.setTimeout(() => {
-      entry.timer = null;
-      entry.hasTimer = false;
-      return tick().catch(() => {});
-    }, delay);
-    try { handle?.unref?.(); } catch {}
-    entry.timer = handle ?? null;
-    entry.hasTimer = true;
-    return true;
+    // 业务差异：跟播要求 entry.running 才排、不写 scheduledAt，且回调返回 tick 的 promise。
+    return this.jobsRuntime.schedule(entry, waitMs, tick, {
+      requireRunning: true, trackScheduledAt: false, returnTick: true,
+    });
   }
 
   async pauseDanmaku({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
@@ -4525,13 +4373,13 @@ export class LiveAssistantDomain {
     }
     entry.running = false;
     if (entry.poller) entry.poller.stop();
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     entry.job.pause({ reason: reasonCode, message: String(reason) });
     if (!entry.released) {
-      this.#followRelease({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await this.jobs.pause(JOB_KINDS.danmaku.kind, id, {
+    await this.jobsRuntime.pause(JOB_KINDS.danmaku.kind, id, {
       reason: reasonCode, message: String(reason), cursor: entry.job.cursor,
     });
     await this.#log(id, 'info', 'danmaku_pause', '弹幕监听已暂停：' + String(reason), { reason: reasonCode });
@@ -4546,7 +4394,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('DANMAKU_NOT_PAUSED', '当前没有暂停中的弹幕监听，不能继续'));
     }
     const entry = this.danmakuPollers.get(id);
-    if (entry) { entry.running = false; if (entry.poller) entry.poller.stop(); this.#jobTimerClear(entry); this.danmakuPollers.delete(id); }
+    if (entry) { entry.running = false; if (entry.poller) entry.poller.stop(); this.jobsRuntime.clear(entry); this.danmakuPollers.delete(id); }
     return this.startDanmaku({ accountId: id });
   }
 
@@ -4556,10 +4404,10 @@ export class LiveAssistantDomain {
     if (!entry) return fail(new AppError('DANMAKU_NOT_RUNNING', '当前没有在跑的弹幕监听'));
     entry.running = false;
     if (entry.poller) entry.poller.stop();
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     entry.job.stop({ message: String(reason) });
     if (!entry.released) {
-      this.#followRelease({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
       entry.released = true;
     }
     await this.jobs.stop(JOB_KINDS.danmaku.kind, id, { message: String(reason), cursor: entry.job.cursor });
@@ -4619,7 +4467,7 @@ export class LiveAssistantDomain {
     // 恢复优先用台账游标（暂停时记下的 idx/round），让「从上次位置继续」成立。
     const prior = this.jobs.view(JOB_KINDS.field_control.kind, id);
     const resumeCursor = prior && prior.status === JOB_STATUS.PAUSED ? prior.cursor : null;
-    const claim = this.#followAcquire(id, '定时场控');
+    const claim = this.jobsRuntime.claim(id, '定时场控', 'f');
     if (claim.error) return fail(claim.error);
     try {
       const job = createJob({ kind: JOB_KINDS.field_control.kind, accountId: id, now: this.now });
@@ -4655,7 +4503,7 @@ export class LiveAssistantDomain {
       const loop = async () => {
         if (!entry.running) return;
         await ctrl.tick();
-        try { await this.jobs.syncCursor(JOB_KINDS.field_control.kind, id, ctrl.cursor); } catch {}
+        try { await this.jobsRuntime.syncCursor(JOB_KINDS.field_control.kind, id, ctrl.cursor); } catch {}
         if (entry.running) this.#followSchedule(entry, loop, entry.intervalMs);
       };
       this.#followSchedule(entry, loop, 0);
@@ -4665,7 +4513,7 @@ export class LiveAssistantDomain {
       this.emit('fieldControl', { accountId: id, view: this.fieldControlView(id) });
       return ok(this.fieldControlView(id));
     } catch (e) {
-      this.#followRelease(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('FIELD_CONTROL_ERROR', '启动定时场控失败：' + String(e?.message || e)));
     }
   }
@@ -4679,13 +4527,13 @@ export class LiveAssistantDomain {
       return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
     }
     entry.running = false;
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     entry.job.pause({ reason: reasonCode, message: String(reason) });
     if (!entry.released) {
-      this.#followRelease({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await this.jobs.pause(JOB_KINDS.field_control.kind, id, {
+    await this.jobsRuntime.pause(JOB_KINDS.field_control.kind, id, {
       reason: reasonCode, message: String(reason), cursor: entry.ctrl.cursor,
     });
     await this.#log(id, 'info', 'field_control_pause', '定时场控已暂停：' + String(reason), { reason: reasonCode });
@@ -4700,7 +4548,7 @@ export class LiveAssistantDomain {
       return fail(new AppError('FIELD_CONTROL_NOT_PAUSED', '当前没有暂停中的定时场控，不能继续'));
     }
     const entry = this.fieldControls.get(id);
-    if (entry) { entry.running = false; this.#jobTimerClear(entry); this.fieldControls.delete(id); }
+    if (entry) { entry.running = false; this.jobsRuntime.clear(entry); this.fieldControls.delete(id); }
     return this.startFieldControl({ accountId: id });
   }
 
@@ -4709,10 +4557,10 @@ export class LiveAssistantDomain {
     const entry = this.fieldControls.get(id);
     if (!entry) return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
     entry.running = false;
-    this.#jobTimerClear(entry);
+    this.jobsRuntime.clear(entry);
     entry.job.stop({ message: String(reason) });
     if (!entry.released) {
-      this.#followRelease({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
+      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
       entry.released = true;
     }
     await this.jobs.stop(JOB_KINDS.field_control.kind, id, { message: String(reason), cursor: entry.ctrl.cursor });
@@ -4729,7 +4577,7 @@ export class LiveAssistantDomain {
     const entry = this.fieldControls.get(id);
     if (!entry) return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
     const out = await entry.ctrl.tick();
-    try { await this.jobs.syncCursor(JOB_KINDS.field_control.kind, id, entry.ctrl.cursor); } catch {}
+    try { await this.jobsRuntime.syncCursor(JOB_KINDS.field_control.kind, id, entry.ctrl.cursor); } catch {}
     this.emit('fieldControl', { accountId: id, view: this.fieldControlView(id) });
     return ok({ ...out, view: this.fieldControlView(id) });
   }
@@ -4739,10 +4587,10 @@ export class LiveAssistantDomain {
     try { this.authorizer.cancel(); } catch {}
     // 定时器必须在退出前摘掉：否则进程被 dispose 之后还会有一拍在后台发讲解请求。
     for (const [id, entry] of this.rotations) {
-      this.#rotationUnschedule(entry);
+      this.jobsRuntime.clear(entry);
       entry.rotation.stop(STOP_REASON.MANUAL, '服务已停止');
       if (!entry.released) {
-        this.#rotationRelease({ taskId: entry.taskId, record: entry.record }, {
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
           accountId: id, status: 'done', error: '服务已停止',
         });
         entry.released = true;
@@ -4750,7 +4598,7 @@ export class LiveAssistantDomain {
       // 退出时写成「已暂停（进程退出）」而不是「运行中」：这是界面重开时看到的事实，
       // 也是唯一能让用户判断「要不要接着跑」的信息。停止（终态）会丢掉这个选择。
       try {
-        await this.jobs.pause(JOB_KINDS.rotation.kind, id, {
+        await this.jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），任务已暂停；重新打开后可从断点继续',
           cursor: entry.rotation.cursor(),
@@ -4764,14 +4612,14 @@ export class LiveAssistantDomain {
     // 采集与补上架：同样先摘定时器再落「已暂停（进程退出）」。
     // 顺序不能反：先写台账再摘定时器，进程恰好在中间退出就会留下一拍没摘掉的请求。
     for (const [id, entry] of this.collections) {
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       entry.run.stop(COLLECTION_STOP.MANUAL, '服务已停止');
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
         entry.released = true;
       }
       try {
-        await this.jobs.pause(JOB_KINDS.collection.kind, id, {
+        await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），自动采集已暂停；重新打开后可从断点继续',
           cursor: { ...entry.run.cursor(), preset: entry.meta.preset, hours: entry.meta.hours },
@@ -4783,14 +4631,14 @@ export class LiveAssistantDomain {
     this.collections.clear();
 
     for (const [id, entry] of this.backlogs) {
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       entry.status = COLLECTION_STATUS.PAUSED;
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
         entry.released = true;
       }
       try {
-        await this.jobs.pause(JOB_KINDS.backlog.kind, id, {
+        await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），自动补上架已暂停；重新打开后可从断点继续',
         });
@@ -4804,14 +4652,14 @@ export class LiveAssistantDomain {
     // 换车的游标里带着「已下几件 / 已上几件」，暂停时必须原样留下来 ——
     // 那是用户重开界面后判断「要不要继续」的唯一依据。
     for (const [id, entry] of this.rebatches) {
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       entry.done = true;
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
         entry.released = true;
       }
       try {
-        await this.jobs.pause(JOB_KINDS.rebatch.kind, id, {
+        await this.jobsRuntime.pause(JOB_KINDS.rebatch.kind, id, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），整批换车已暂停；重新打开后可先对账再继续',
           cursor: entry.cursor,
@@ -4823,14 +4671,14 @@ export class LiveAssistantDomain {
     this.rebatches.clear();
 
     for (const [id, entry] of this.stocks) {
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       entry.status = COLLECTION_STATUS.PAUSED;
       if (!entry.released) {
-        this.#jobRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
         entry.released = true;
       }
       try {
-        await this.jobs.pause(JOB_KINDS.stock.kind, id, {
+        await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），备货已暂停；重新打开后可先对账再继续',
           cursor: entry.cursor,
@@ -4845,13 +4693,13 @@ export class LiveAssistantDomain {
     for (const [id, entry] of this.danmakuPollers) {
       entry.running = false;
       if (entry.poller) entry.poller.stop();
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       if (!entry.released) {
-        this.#followRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
         entry.released = true;
       }
       try {
-        await this.jobs.pause(JOB_KINDS.danmaku.kind, id, {
+        await this.jobsRuntime.pause(JOB_KINDS.danmaku.kind, id, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），弹幕监听已暂停；重新打开后可从断点继续',
           cursor: { liveStreamId: String(entry.liveId || ''), seenCount: entry.newCount, streak: entry.poller ? entry.poller.streak : 0 },
@@ -4862,13 +4710,13 @@ export class LiveAssistantDomain {
 
     for (const [id, entry] of this.fieldControls) {
       entry.running = false;
-      this.#jobTimerClear(entry);
+      this.jobsRuntime.clear(entry);
       if (!entry.released) {
-        this.#followRelease({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
+        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '服务已停止' });
         entry.released = true;
       }
       try {
-        await this.jobs.pause(JOB_KINDS.field_control.kind, id, {
+        await this.jobsRuntime.pause(JOB_KINDS.field_control.kind, id, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），定时场控已暂停；重新打开后可从断点继续',
           cursor: entry.ctrl.cursor,
@@ -4883,7 +4731,7 @@ export class LiveAssistantDomain {
     for (const rec of this.jobs.list()) {
       if (rec.status !== JOB_STATUS.RUNNING) continue;
       try {
-        await this.jobs.pause(rec.kind, rec.accountId, {
+        await this.jobsRuntime.pause(rec.kind, rec.accountId, {
           reason: JOB_PAUSE_REASON.PROCESS_EXIT,
           message: '服务已停止（进程退出），任务已暂停；重新打开后可从断点继续',
         });
