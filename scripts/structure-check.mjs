@@ -3,8 +3,9 @@
 //
 // 基线模式：登记时的实测行数就是基线，只准降不准升；目标上限写在 TARGET 里，
 // 等行数降下来再逐步收紧，不在一开始就让 CI 变红。
-// 新增服务文件必须在这里显式登记基线，否则门禁会报「未登记基线」——
-// 这是故意的：不登记就绕过了「只准降」的约束。
+// 基线外置在 structure-baseline.json：新增服务文件必须显式登记基线，
+// 否则门禁会报「未登记基线」——这是故意的：不登记就绕过了「只准降」的约束。
+// 改基线必须是仓库里看得见的 diff，不许在脚本里偷偷改常量。
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,23 +15,7 @@ const ROOT = path.resolve(HERE, '..');
 const LIB = path.join(ROOT, 'miniapp', 'node', 'lib');
 const SERVICES = path.join(LIB, 'services');
 
-const BASELINE = {
-  domain: 4747,
-  client: 2437,
-  services: Object.freeze({
-    'services/cart.mjs': 403,
-    'services/catalog.mjs': 392,
-    'backlog-service.mjs': 132,
-    'cart-service.mjs': 449,
-    'catalog-service.mjs': 256,
-    'collection-service.mjs': 176,
-    'comment-service.mjs': 109,
-    'rebatch-service.mjs': 302,
-    'rotation-service.mjs': 148,
-    'shelf-service.mjs': 129,
-    'stock-service.mjs': 351,
-  }),
-};
+const BASELINE = JSON.parse(readFileSync(path.join(HERE, 'structure-baseline.json'), 'utf8'));
 const TARGET = Object.freeze({ domain: 600, service: 700 });
 
 function lineCount(file) {

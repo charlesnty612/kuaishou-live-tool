@@ -70,7 +70,12 @@ export function summary() {
   process.exitCode = failures.length === 0 ? 0 : 1;
 }
 
-/** 固定时钟：让去重窗口/节流这类时间敏感逻辑可确定地断言。 */
+/**
+ * 固定时钟：让去重窗口/节流这类时间敏感逻辑可确定地断言。
+ * 用法：把 now 注入被测对象后，**必须**用 advance(ms) 推进时钟来模拟 sleep 过去，
+ * 不要只注入 now 而让真实定时器空转——真实 Date.now 跨过余量后 wait 会跌破阈值，
+ * 导致「连点两次补足 2.5 秒间隔」这类用例偶发红（见 tests/cart-domain.test.mjs）。
+ */
 export function fakeClock(start = 1_700_000_000_000) {
   let t = start;
   return {
