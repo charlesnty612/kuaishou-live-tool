@@ -18,6 +18,8 @@ const BASELINE = {
   domain: 4747,
   client: 2437,
   services: Object.freeze({
+    'services/cart.mjs': 403,
+    'services/catalog.mjs': 392,
     'backlog-service.mjs': 132,
     'cart-service.mjs': 449,
     'catalog-service.mjs': 256,
