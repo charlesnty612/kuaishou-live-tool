@@ -42,5 +42,13 @@ for (const file of files) {
   console.log(file.padEnd(34) + ' ' + line);
 }
 
+// 结构门禁与功能回归同一张报表：结构退化也算失败。
+const structRes = spawnSync(process.execPath, [path.join(HERE, 'structure-check.mjs')], { encoding: 'utf8' });
+const structOut = (structRes.stdout || '') + (structRes.stderr || '');
+process.stdout.write('\n=== 结构门禁 ===\n' + structOut);
+const structLine = structOut.split(/\r?\n/).find((l) => l.startsWith('SUMMARY'));
+const structFailed = structRes.status !== 0 || !structLine || !/^SUMMARY \d+ passed, 0 failed/.test(structLine.trim());
+
 console.log('FILES ' + files.length + ' TOTAL ' + totalPassed + ' CRASH ' + crashed.length + ' FAILSET ' + failures.length);
-process.exit(crashed.length === 0 && failures.length === 0 ? 0 : 1);
+console.log('STRUCTURE ' + (structFailed ? 'FAIL' : 'OK'));
+process.exit(crashed.length === 0 && failures.length === 0 && !structFailed ? 0 : 1);

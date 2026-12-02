@@ -7,7 +7,7 @@ import { LiveAssistantDomain } from '../miniapp/node/lib/domain.mjs';
 import { Authorizer } from '../miniapp/node/lib/auth.mjs';
 import { dirs } from '../miniapp/node/lib/paths.mjs';
 import { ok, fail, AppError } from '../miniapp/node/lib/result.mjs';
-import { testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
+import { testAsync, assert, equal, tempDir, summary, fakeClock } from './_harness.mjs';
 
 const t = tempDir('ks-cart-domain-');
 
@@ -433,10 +433,12 @@ await testAsync('C10 讲解：连点两次不同商品，第二次前会补足 2
   const authorizer = new Authorizer({
     dataDir: dirs(dir).authProfiles, launcherFactory: fakeLauncher(), timeoutMs: 5000, pollMs: 10,
   });
+  const clock = fakeClock();
   const d = new LiveAssistantDomain({
     dataDir: dir, authorizer, clientFactory: () => client, checkTimeoutMs: 3000,
+    now: clock.now,
     importThrottleMs: 0, importSleep: async () => {},
-    explainSleep: async (ms) => { waits.push(ms); },
+    explainSleep: async (ms) => { waits.push(ms); clock.advance(ms); },
   });
   await d.init();
   const acc = await seedAccount(d);
