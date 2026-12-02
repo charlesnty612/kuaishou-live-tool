@@ -56,6 +56,59 @@ const call = ({ port, method = 'GET', path: p = '/', headers = {}, body = null, 
   req.end();
 });
 
+// 确定性 413 用例专用：小步慢写请求体，每块之间让出事件循环，
+// 让服务端在客户端写完之前读到超限并回 413；不依赖 resetAs 容错。
+const callSlowOverlimit = ({ port, path: p = '/api/check', chunkBytes = 16 * 1024, totalBytes = 1024 * 1024 + 64 }) => new Promise((resolve, reject) => {
+  let req = null;
+  let responded = false;
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    try { req?.destroy(); } catch {}
+    reject(new Error('慢写 413 用例超时'));
+  }, 5000);
+  const settle = (fn, v) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    fn(v);
+  };
+  req = httpRequest({
+    host: '127.0.0.1', port, method: 'POST', path: p,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'x-miniapp-request': '1' },
+  }, (res) => {
+    responded = true;
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let json = null;
+      try { json = JSON.parse(raw); } catch { json = null; }
+      settle(resolve, { status: res.statusCode, headers: res.headers, raw, json });
+    });
+    res.on('error', (e) => settle(reject, e));
+  });
+  req.on('error', (e) => { if (!responded) settle(reject, e); });
+  let offset = 0;
+  const chunk = Buffer.alloc(chunkBytes, 0x78);
+  const writeNext = async () => {
+    while (offset < totalBytes && !responded && !settled) {
+      const remaining = totalBytes - offset;
+      const buf = remaining >= chunkBytes ? chunk : Buffer.alloc(remaining, 0x78);
+      let canContinue = true;
+      try { canContinue = req.write(buf); } catch (e) { if (!responded) throw e; break; }
+      offset += buf.length;
+      if (!canContinue) await new Promise((r) => req.once('drain', r));
+      // 每块之间让出事件循环 20ms：给服务端足够时间读完超限的请求体并先回 413，
+      // 客户端在定时器回调里读到响应后停止写后续块（setImmediate 太紧会被 RST 冲掉）。
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    if (!responded && !settled) req.end();
+  };
+  writeNext().catch((e) => { if (!responded) settle(reject, e); });
+});
+
 const postJson = (port, p, data = {}, extra = {}) => call({
   port, method: 'POST', path: p,
   headers: { 'content-type': 'application/json; charset=utf-8', 'x-miniapp-request': '1', ...extra },
@@ -134,6 +187,13 @@ await testAsync('请求体超过 1 MB：413 并断开', async () => {
   });
   equal(r.status, 413);
   equal(r.json.code, 'payload_too_large');
+});
+
+await testAsync('请求体超过 1 MB（慢写分块）：客户端确实收到 413 与 payload_too_large', async () => {
+  const r = await callSlowOverlimit({ port });
+  equal(r.status, 413);
+  assert(r.json && r.json.code === 'payload_too_large', '响应体没有 payload_too_large：' + r.raw);
+  assert(r.raw.includes('payload_too_large'), '响应体文本没有 payload_too_large');
 });
 
 await testAsync('未知路由：404', async () => {
