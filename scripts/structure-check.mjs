@@ -68,13 +68,14 @@ function check(ok, text) {
   const problems = [];
   if (existsSync(SERVICES)) {
     const names = readdirSync(SERVICES).filter((f) => f.endsWith('.mjs'));
-    const own = new Set(names);
     const re = /(?:from\s+|import\s*\(\s*|^\s*import\s+)['"](\.[^'"]+)['"]/gm;
     for (const f of names) {
       const text = readFileSync(path.join(SERVICES, f), 'utf8');
       for (const m of text.matchAll(re)) {
-        const target = path.basename(path.resolve(SERVICES, m[1]));
-        if (own.has(target) && target !== f) problems.push(`${f} → ${m[1]}`);
+        // 按解析后的真实路径判断，不能用 basename：lib/cart.mjs（纯工具）与
+        // services/cart.mjs（服务）同名，basename 会把 ../cart.mjs 误报成互相 import。
+        const target = path.resolve(SERVICES, m[1]);
+        if (target.startsWith(SERVICES + path.sep) && path.basename(target) !== f) problems.push(`${f} → ${m[1]}`);
       }
     }
   }

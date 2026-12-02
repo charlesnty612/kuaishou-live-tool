@@ -1,0 +1,375 @@
+// 讲解轮换服务：从 domain.mjs 纯搬迁，无行为变更。
+// 只依赖 ports / store / jobs-runtime / 纯工具；共享助手以 deps 注入。
+import { ok, fail, AppError } from '../result.mjs';
+import { readCart, detectLiveStreamId } from '../cart-service.mjs';
+import { maskLiveStreamId } from '../cart.mjs';
+import { createRotation, ROTATION_STATUS, STOP_REASON } from '../rotation.mjs';
+import { rotationStep } from '../rotation-service.mjs';
+import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
+import { planRotationResume, RESUME_ACTION } from '../job-reconcile.mjs';
+
+export function createRotationService(deps) {
+  const { requireAccount, cookiesFor, ensureLiveId, explainThrottleFor, log, jobView, emit, clientFactory, now, rotationEntry, catalog, jobs, jobsRuntime, rotations, explainHoldMs, explainBackoffMaxMs, explainTooFastLimit } = deps;
+
+  function svc_rotationSchedule(accountId, waitMs) {
+    const entry = rotationEntry(accountId);
+    if (!entry) return false;
+    // 业务差异：只有 RUNNING 才排下一拍；旧定时器已在基座内先摘掉。
+    return jobsRuntime.schedule(entry, waitMs, () => svc_rotationTick({ accountId }), {
+      isAllowed: () => entry.rotation.status === ROTATION_STATUS.RUNNING,
+    });
+  }
+
+  /** 轮换日志的级别由事件种类决定：停线与失败必须 warn，正常推进用 info。 */
+  function svc_rotationLog(accountId, kind, message, fields) {
+    const level = /(no_live|unreadable|too_fast|empty_cart|error|_failed)/.test(String(kind)) ? 'warn' : 'info';
+    void log(accountId, level, kind, message, fields);
+  }
+
+  /** 状态的中文说法：错误信息与日志都用它，不把英文枚举丢给用户。 */
+  function svc_rotationStatusText(status) {
+    return ({
+      [ROTATION_STATUS.IDLE]: '未开始',
+      [ROTATION_STATUS.RUNNING]: '运行中',
+      [ROTATION_STATUS.PAUSED]: '已暂停',
+      [ROTATION_STATUS.STOPPED]: '已停止',
+    })[status] || String(status);
+  }
+
+  /** 轮换状态视图（界面唯一来源）。没有轮换对象时返回 null，界面据此显示"未开始"。 */
+  function svc_rotationView(accountId) {
+    const id = String(accountId ?? '');
+    const entry = rotationEntry(id);
+    if (!entry) return null;
+    const titles = {};
+    for (const row of catalog.listLocal(id)) titles[String(row.relItemId)] = row.title;
+    const view = entry.rotation.view(titles);
+    return {
+      ...view,
+      accountId: id,
+      liveStreamIdMasked: view.liveStreamId ? maskLiveStreamId(view.liveStreamId) : '—',
+      holdMs: explainHoldMs,
+      backoffMaxMs: explainBackoffMaxMs,
+    };
+  }
+
+  /** E1/E3：开始轮换。队列与游标由状态机按「本地顺序 + 锚点续讲」算，不采信平台车序。 */
+  async function svc_startRotation({ accountId } = {}) {
+    const { id, error } = requireAccount(accountId);
+    if (error) return fail(error);
+    const existing = rotationEntry(id);
+    if (existing && existing.rotation.status === ROTATION_STATUS.RUNNING) {
+      return fail(new AppError('ROTATION_RUNNING', '该账号的讲解轮换已经在跑：先「停止」再重新开始'));
+    }
+    if (existing && existing.rotation.status === ROTATION_STATUS.PAUSED) {
+      return fail(new AppError('ROTATION_RUNNING', '该账号的讲解轮换在暂停中：点「继续」接着跑，或点「停止」结束'));
+    }
+    const cookies = await cookiesFor(id);
+    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
+    const claim = jobsRuntime.claim(id, '讲解轮换');
+    if (claim.error) return fail(claim.error);
+    try {
+      const client = clientFactory({ accountId: id, cookies, signal: undefined });
+      const live = await ensureLiveId(id, client);
+      if (!live.id) {
+        jobsRuntime.release(claim, { accountId: id, status: 'failed', error: '没有直播间' });
+        await log(id, 'warn', 'rotation_no_live', live.reason || '没有直播间 ID，未开始轮换');
+        return fail(new AppError('NO_LIVE_STREAM', live.reason || '没有读到当前直播间：请先开播并点「探测直播间」'));
+      }
+      const fresh = await readCart(client);
+      if (!fresh.ok) {
+        jobsRuntime.release(claim, { accountId: id, status: 'failed', error: fresh.reason });
+        await log(id, 'warn', 'rotation_start_read_failed', '读小黄车失败，未开始轮换：' + String(fresh.reason || ''));
+        return fail(new AppError('CART_UNREADABLE',
+          '读不到小黄车，不能开始轮换（读不到车就不知道车上有什么）：' + String(fresh.reason || '')));
+      }
+      const rotation = createRotation({
+        now: now, holdMs: explainHoldMs, capMs: explainBackoffMaxMs, tooFastLimit: explainTooFastLimit,
+      });
+      rotation.attachLive(live.id);
+      const built = rotation.beginRound({ curIds: fresh.ids });
+      if (built.reason === 'empty') {
+        jobsRuntime.release(claim, { accountId: id, status: 'failed', error: '车上没有商品' });
+        await log(id, 'warn', 'rotation_empty_cart', '车上没有可讲解的商品，未开始轮换');
+        return fail(new AppError('EMPTY_CART', '车上没有可讲解的商品：先「上车」再开始轮换'));
+      }
+      rotation.start(live.id);
+      rotations.set(id, {
+        rotation, client, taskId: claim.taskId, record: claim.record,
+        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
+      });
+      await log(id, 'info', 'rotation_start',
+        '开始讲解轮换：队列 ' + built.queue.length + ' 个，从第 ' + (built.idx + 1) + ' 个开始',
+        { queue: built.queue.length, idx: built.idx, live: maskLiveStreamId(live.id) });
+      // 台账写入必须发生在排下一拍之前：否则「已开始」只存在于内存，进程一退就丢了。
+      await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
+        status: JOB_STATUS.RUNNING,
+        pauseReason: '',
+        message: '',
+        windowBound: Boolean(JOB_KINDS.rotation.windowBound),
+      });
+      svc_rotationSchedule(id, 0);
+      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      return ok(svc_rotationView(id));
+    } catch (e) {
+      jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      return fail(new AppError('ROTATION_ERROR', '开始轮换失败：' + String(e?.message || e)));
+    }
+  }
+
+  /** 暂停：摘下定时器并释放账号锁，让用户能去做别的写操作。 */
+  async function svc_pauseRotation({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
+    const id = String(accountId ?? '');
+    const entry = rotationEntry(id);
+    if (!entry) {
+      // 重启后内存里没有状态机，但台账里可能已经是暂停：按「已经暂停」如实回答，
+      // 而不是报一个会让界面误以为任务还在跑的错误。
+      const view = jobView(JOB_KINDS.rotation.kind, id);
+      if (view && view.status === JOB_STATUS.PAUSED) return ok(view);
+      return fail(new AppError('ROTATION_NOT_RUNNING', '当前没有在跑的讲解轮换'));
+    }
+    if (!entry.rotation.pause(reason)) {
+      return fail(new AppError('ROTATION_NOT_RUNNING',
+        '当前轮换状态是「' + svc_rotationStatusText(entry.rotation.status) + '」，不能暂停；只有运行中才能暂停'));
+    }
+    jobsRuntime.clear(entry);
+    if (!entry.released) {
+      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
+      entry.released = true;
+    }
+    // 台账先落盘再回话：界面看到「已暂停」时，磁盘上也必须已经是暂停，
+    // 否则进程恰好在这一瞬间退出，重开就会变成「运行中」（幽灵）。
+    await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
+      status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
+    });
+    await log(id, 'info', 'rotation_pause', '讲解轮换已暂停：' + String(reason),
+      { reason: reasonCode });
+    emit('rotation', { accountId: id, view: svc_rotationView(id) });
+    return ok(svc_rotationView(id));
+  }
+
+  /**
+   * 继续：先做**只读对账**，再决定继续 / 重建队列 / 原地不动。
+   *
+   * 顺序不能省：恢复时按旧记录直接写，是这一层最危险的失败方式——本地记着「车上 1、2、3」，
+   * 平台实际已经不是这批了，接着讲就是把货讲错、把账算错。所以这里先只读地读两样东西
+   * （当前直播间、车上商品），比对之后才允许写。
+   *
+   * 三种结论：
+   *   continue  本地与平台一致 -> 从游标原位置继续
+   *   rebuild   集合变了      -> 按本地顺序重建队列、锚点续讲（不从头再来）
+   *   block     读不到 / 换场 -> 保持暂停并说明原因，**不发任何写请求**
+   *
+   * 进程重启后内存里没有状态机：从台账的游标重建，这就是「重开能接着跑」。
+   */
+  async function svc_resumeRotation({ accountId } = {}) {
+    const id = String(accountId ?? '');
+    const entry = rotationEntry(id);
+    if (entry && entry.rotation.status === ROTATION_STATUS.RUNNING) {
+      return fail(new AppError('ROTATION_RUNNING', '该账号的讲解轮换已经在跑，不需要「继续」'));
+    }
+    if (entry && entry.rotation.status === ROTATION_STATUS.STOPPED) {
+      return fail(new AppError('ROTATION_NOT_RUNNING',
+        '当前轮换已停止（停止是终态）：要再跑请重新点「开始轮换」'));
+    }
+    const saved = jobView(JOB_KINDS.rotation.kind, id);
+    const cursor = entry ? entry.rotation.cursor() : (saved && saved.cursor);
+    const canRehydrate = !entry && saved && saved.status === JOB_STATUS.PAUSED
+      && cursor && Array.isArray(cursor.queue) && cursor.queue.length > 0;
+    if (!entry && !canRehydrate) {
+      return fail(new AppError('ROTATION_NOT_RUNNING', '当前没有可继续的讲解轮换：先「开始轮换」'));
+    }
+
+    const cookies = await cookiesFor(id);
+    if (!cookies) {
+      await jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
+        reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
+        message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
+        cursor: cursor || {},
+      });
+      return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
+    }
+
+    let plan;
+    let client;
+    try {
+      client = clientFactory({ accountId: id, cookies, signal: undefined });
+      // 只读：探测直播间 + 读车。两步都不改平台状态。
+      const live = await detectLiveStreamId(client);
+      const fresh = await readCart(client);
+      plan = planRotationResume({
+        cursor,
+        platform: {
+          ok: fresh.ok, ids: fresh.ids, liveStreamId: live.id,
+          reason: fresh.ok ? live.reason : (fresh.reason || live.reason),
+        },
+      });
+    } catch (e) {
+      const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
+      await jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
+        reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
+      });
+      await log(id, 'warn', 'rotation_resume_reconcile_error', message);
+      return fail(new AppError('RECONCILE_BLOCKED', message));
+    }
+
+    if (plan.action === RESUME_ACTION.BLOCK) {
+      await jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
+        reason: JOB_PAUSE_REASON.RECONCILE, message: plan.message, cursor: cursor || {},
+      });
+      await log(id, 'warn', 'rotation_resume_blocked', plan.message, { verdict: plan.verdict });
+      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      return fail(new AppError('RECONCILE_BLOCKED', plan.message, { verdict: plan.verdict }));
+    }
+
+    if (plan.action === RESUME_ACTION.STOP) {
+      if (entry) {
+        entry.rotation.stop(STOP_REASON.EMPTY_CART, plan.message);
+        jobsRuntime.clear(entry);
+        if (!entry.released) {
+          jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: plan.message });
+          entry.released = true;
+        }
+      }
+      await jobs.stop(JOB_KINDS.rotation.kind, id, { message: plan.message });
+      await log(id, 'warn', 'rotation_resume_stopped', plan.message, { verdict: plan.verdict });
+      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      return fail(new AppError('EMPTY_CART', plan.message));
+    }
+
+    const claim = jobsRuntime.claim(id, '讲解轮换');
+    if (claim.error) return fail(claim.error);
+    try {
+      // 用对账后的队列/游标新建一份状态机：旧的（若有）可能带着上一场的计数，
+      // 直接改它的内部字段比新建更容易留下「半旧半新」的状态。
+      const rotation = createRotation({
+        now: now, holdMs: explainHoldMs, capMs: explainBackoffMaxMs, tooFastLimit: explainTooFastLimit,
+      });
+      rotation.attachLive(plan.liveStreamId);
+      rotation.restore({
+        queue: plan.queue,
+        idx: plan.idx,
+        lastItemId: cursor.lastItemId,
+        round: cursor.round,
+        explained: cursor.explained,
+        failed: cursor.failed,
+      });
+      rotation.start(plan.liveStreamId);
+      jobsRuntime.clear(entry);
+      rotations.set(id, {
+        rotation, client, taskId: claim.taskId, record: claim.record,
+        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
+      });
+      await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
+        status: JOB_STATUS.RUNNING, pauseReason: '', message: plan.note || '',
+        cursor: rotation.cursor(), windowBound: Boolean(JOB_KINDS.rotation.windowBound),
+      });
+      await log(id, plan.action === RESUME_ACTION.REBUILD ? 'warn' : 'info',
+        plan.action === RESUME_ACTION.REBUILD ? 'rotation_resume_rebuilt' : 'rotation_resume',
+        (plan.note || '讲解轮换已继续') + '（对账结论：' + plan.verdict + '）',
+        { verdict: plan.verdict, queue: plan.queue.length, idx: plan.idx });
+      svc_rotationSchedule(id, 0);
+      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      return ok(svc_rotationView(id));
+    } catch (e) {
+      jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      return fail(new AppError('ROTATION_ERROR', '恢复轮换失败：' + String(e?.message || e)));
+    }
+  }
+
+  /** 停止：状态机置 stopped、摘定时器、释放锁。这三件事必须一起做，缺一个就是"假停"。 */
+  async function svc_stopRotation({ accountId, reason = '用户停止' } = {}) {
+    const id = String(accountId ?? '');
+    const entry = rotationEntry(id);
+    if (!entry) {
+      // 重启后没有内存状态机，但台账里仍有暂停中的任务：停止要能把它收口成终态，
+      // 否则界面上会永远留一条「可恢复」的记录，用户无法真正结束它。
+      const view = jobView(JOB_KINDS.rotation.kind, id);
+      if (!view || view.status === JOB_STATUS.STOPPED) {
+        return fail(new AppError('ROTATION_NOT_RUNNING', '当前没有在跑的讲解轮换'));
+      }
+      await jobs.stop(JOB_KINDS.rotation.kind, id, { message: String(reason) });
+      await log(id, 'warn', 'rotation_stop', '讲解轮换已停止：' + String(reason));
+      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      return ok(jobView(JOB_KINDS.rotation.kind, id));
+    }
+    entry.rotation.stop(STOP_REASON.MANUAL, reason);
+    jobsRuntime.clear(entry);
+    if (!entry.released) {
+      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
+      entry.released = true;
+    }
+    await jobs.stop(JOB_KINDS.rotation.kind, id, { message: String(reason) });
+    await log(id, 'warn', 'rotation_stop', '讲解轮换已停止：' + String(reason));
+    emit('rotation', { accountId: id, view: svc_rotationView(id) });
+    return ok(svc_rotationView(id));
+  }
+
+  /**
+   * 跑一拍。由定时器驱动，也允许被测试直接驱动（同一段逻辑，不另设测试入口）。
+   * 返回本拍结论 + 下一拍的等待时长；stop=true 表示这一拍已经把轮换停下。
+   */
+  async function svc_rotationTick({ accountId } = {}) {
+    const id = String(accountId ?? '');
+    const entry = rotationEntry(id);
+    if (!entry) return { action: 'idle', stop: false, waitMs: 0 };
+    if (entry.busy) return { action: 'busy', stop: false, waitMs: 0 };
+    entry.busy = true;
+    try {
+      const out = await rotationStep({
+        rotation: entry.rotation,
+        client: entry.client,
+        throttle: explainThrottleFor(id),
+        upgrade: ({ ids, sales }) => catalog.upgradeToFixed(id, { ids, sales }),
+        fixedIds: () => Array.from(catalog.fixedIds(id)),
+        log: (kind, message, fields) => svc_rotationLog(id, kind, message, fields),
+      });
+      if (out.stop) {
+        jobsRuntime.clear(entry);
+        if (!entry.released) {
+          const failed = entry.rotation.status === ROTATION_STATUS.STOPPED;
+          jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
+            status: failed ? 'failed' : 'done', error: String(out.message || ''),
+          });
+          entry.released = true;
+        }
+        // 每拍停下都要把「为什么停」写进台账：限频是暂停（可恢复），
+        // 流消失/读不到车是停止（不可恢复），两者在界面上必须长得不一样。
+        const stopped = entry.rotation.status === ROTATION_STATUS.STOPPED;
+        await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
+          status: stopped ? JOB_STATUS.STOPPED : JOB_STATUS.PAUSED,
+          pauseReason: stopped ? '' : JOB_PAUSE_REASON.RATE_LIMIT,
+          message: String(out.message || ''),
+        });
+      } else {
+        // 游标每拍落一次：崩溃时最多丢掉「正在飞的那一拍」，不会丢掉整轮进度。
+        await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, { status: JOB_STATUS.RUNNING, cursor: entry.rotation.cursor() });
+        svc_rotationSchedule(id, out.waitMs);
+      }
+      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      return out;
+    } catch (e) {
+      const message = '轮换执行出错，已停止：' + String(e?.message || e);
+      entry.rotation.stop(STOP_REASON.ERROR, message);
+      jobsRuntime.clear(entry);
+      svc_rotationLog(id, 'rotation_error', message, {});
+      if (!entry.released) {
+        jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: message });
+        entry.released = true;
+      }
+      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      return { action: 'stopped', stop: true, waitMs: 0, stopKind: STOP_REASON.ERROR, message };
+    } finally {
+      entry.busy = false;
+    }
+  }
+
+  return {
+    rotationView: svc_rotationView,
+    startRotation: svc_startRotation,
+    pauseRotation: svc_pauseRotation,
+    resumeRotation: svc_resumeRotation,
+    stopRotation: svc_stopRotation,
+    rotationTick: svc_rotationTick,
+  };
+}
