@@ -15,6 +15,7 @@
     "services/collection.mjs": 567,
     "services/rebatch.mjs": 443,
     "services/rotation.mjs": 375,
+    "services/stock.mjs": 390,
     "shelf-service.mjs": 129,
     "stock-service.mjs": 351
   }

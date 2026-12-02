@@ -90,6 +90,7 @@ import { createRotationService } from './services/rotation.mjs';
 import { createCollectionService } from './services/collection.mjs';
 import { createBacklogService } from './services/backlog.mjs';
 import { createRebatchService } from './services/rebatch.mjs';
+import { createStockService } from './services/stock.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -113,6 +114,7 @@ export class LiveAssistantDomain {
   #collectionService = null;
   #backlogService = null;
   #rebatchService = null;
+  #stockService = null;
 
   constructor({
     dataDir, logger = null, emit = () => {}, now = () => Date.now(),
@@ -343,6 +345,16 @@ export class LiveAssistantDomain {
       rebatchEntry: (id) => self.#rebatchEntry(id), rebatches: self.rebatches, catalog: self.catalog,
       jobs: self.jobs, jobsRuntime: self.jobsRuntime, logger: self.logger, explainSleep: self.explainSleep,
       rebatchBatchIntervalMs: self.rebatchBatchIntervalMs, rebatchBatchSize: self.rebatchBatchSize, rebatchMaxCount: self.rebatchMaxCount,
+    });
+    this.#stockService = createStockService({
+      requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
+      log: (...args) => self.#log(...args), emit: (...args) => self.emit(...args),
+      clientFactory: (...args) => self.clientFactory(...args), jobView: (k, id) => self.jobView(k, id),
+      now: (...args) => self.now(...args), stockEntry: (id) => self.#stockEntry(id),
+      collectionEntry: (id) => self.#collectionEntry(id), shelfOwner: (id) => self.#shelfOwner(id),
+      catalog: self.catalog, collectionStore: self.collectionStore, jobs: self.jobs, jobsRuntime: self.jobsRuntime, stocks: self.stocks,
+      stockDefaults: self.stockDefaults, stockPageSize: self.stockPageSize,
+      backlogMaxRetries: self.backlogMaxRetries, collectionSleep: self.collectionSleep,
     });
   }
 
@@ -1292,18 +1304,7 @@ export class LiveAssistantDomain {
 
   rebatchMeta() { return this.#rebatchService.rebatchMeta(); }
 
-  /** 备货参数表。 */
-  stockMeta() {
-    return {
-      need: this.stockDefaults.need,
-      maxNeed: STOCK_DEFAULTS.maxNeed,
-      intervalMs: this.stockDefaults.intervalMs,
-      minIntervalMs: STOCK_DEFAULTS.minIntervalMs,
-      pageIntervalMs: this.stockDefaults.pageIntervalMs,
-      maxPages: STOCK_DEFAULTS.maxPages,
-      idleThreshold: STOCK_DEFAULTS.idleThreshold,
-    };
-  }
+  stockMeta() { return this.#stockService.stockMeta(); }
 
   /**
    * 当前是谁在负责上架（同一账号同一时刻只能有一个）。
@@ -1328,54 +1329,12 @@ export class LiveAssistantDomain {
 
   rebatchView(accountId) { return this.#rebatchService.rebatchView(accountId); }
 
-  /** 备货视图：进度 + 上架职责归属（谁在管上架）。 */
-  stockView(accountId) {
-    const id = String(accountId ?? '');
-    if (!id) return null;
-    const entry = this.#stockEntry(id);
-    const job = this.jobView(JOB_KINDS.stock.kind, id);
-    const cursor = entry ? entry.cursor : (job && job.cursor) || {};
-    const progress = stockProgress(cursor || {});
-    const owner = this.#shelfOwner(id);
-    const status = entry
-      ? entry.status
-      : (job ? job.status : JOB_STATUS.IDLE);
-    const statusText = entry
-      ? (entry.status === COLLECTION_STATUS.RUNNING ? '运行中'
-        : (entry.status === COLLECTION_STATUS.PAUSED ? '已暂停' : '已停止'))
-      : (job ? job.statusText : '未开始');
-    return {
-      accountId: id,
-      status,
-      statusText,
-      running: status === JOB_STATUS.RUNNING,
-      paused: status === JOB_STATUS.PAUSED,
-      pauseReasonText: job ? job.pauseReasonText : '',
-      resumeHint: job ? job.resumeHint : '',
-      message: entry ? String(entry.message || '') : (job ? job.message : ''),
-      progress,
-      need: progress.need,
-      shelved: progress.shelved,
-      skipped: progress.skipped,
-      failedCount: progress.failed,
-      remaining: progress.remaining,
-      keyword: String(cursor.keyword || ''),
-      pending: progress.pending,
-      owner,
-      ownerText: shelfOwnerText(owner),
-      intervalMs: Number(cursor.intervalMs) || this.stockDefaults.intervalMs,
-      job,
-    };
-  }
+  stockView(accountId) { return this.#stockService.stockView(accountId); }
 
 
 
 
 
-  #stockLog(accountId, kind, message, fields) {
-    const level = /(failed|unknown|error|session|idle|blocked|conflict)/.test(String(kind)) ? 'warn' : 'info';
-    void this.#log(accountId, level, kind, message, fields);
-  }
 
   async startRebatch({ accountId, batchSize, batchIntervalMs, maxCount } = {}) { return this.#rebatchService.startRebatch({ accountId, batchSize, batchIntervalMs, maxCount }); }
 
@@ -1396,312 +1355,16 @@ export class LiveAssistantDomain {
   //     （见 #shelfOwner）。冲突时给可读原因，不静默让两条线一起写同一条商品。
   //   - 关键词是显式参数/任务配置（不再读另一个页面的共享状态），默认取本账号关键词库的第一个。
 
-  /** 备货用哪个关键词：显式参数 > 采集任务当前词 > 关键词库第一个 > 空（由调用方报错）。 */
-  #stockKeywordOf(id, explicit) {
-    const given = String(explicit ?? '').trim();
-    if (given) return given;
-    const col = this.#collectionEntry(id);
-    if (col && col.run && col.run.keyword) return String(col.run.keyword);
-    const list = this.collectionStore.listKeywords(id);
-    return list.length ? String(list[0] || '').trim() : '';
-  }
 
-  async startStock({ accountId, keyword, need, intervalMs } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const existing = this.#stockEntry(id);
-    if (existing && existing.status === COLLECTION_STATUS.RUNNING) {
-      return fail(new AppError('STOCK_RUNNING', '该账号的备货已经在跑：先「暂停」或「停止」再重新开始'));
-    }
-    if (existing && existing.status === COLLECTION_STATUS.PAUSED) {
-      return fail(new AppError('STOCK_RUNNING', '该账号的备货在暂停中：点「继续」接着跑，或点「停止」结束'));
-    }
-    // 上架职责互斥：自动补上架在跑时不让备货也去写货架（同一条会被两条线各写一次）。
-    const owner = this.#shelfOwner(id);
-    if (owner === SHELF_OWNER.BACKLOG) {
-      return fail(new AppError('SHELF_OWNER_BUSY', shelfOwnerText(SHELF_OWNER.BACKLOG)
-        + '：先暂停或停止「自动补上架」，再开始备货'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const kw = this.#stockKeywordOf(id, keyword);
-    if (!kw) {
-      return fail(new AppError('NO_KEYWORDS', '没有关键词：先在「关键词库」添加关键词，或在发起备货时填写关键词'));
-    }
-    const cfg = normalizeStockConfig({
-      need: need === undefined ? this.stockDefaults.need : need,
-      intervalMs: intervalMs === undefined ? this.stockDefaults.intervalMs : intervalMs,
-      pageIntervalMs: this.stockDefaults.pageIntervalMs,
-      maxPages: this.stockDefaults.maxPages,
-    });
-    const rows = this.catalog.listLocal(id);
-    const pending = backlogBuckets(rows, { maxRetries: this.backlogMaxRetries }).pending;
-    const claim = this.jobsRuntime.claim(id, '备货');
-    if (claim.error) return fail(claim.error);
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const cursor = emptyStockCursor({
-        need: cfg.need, keyword: kw, intervalMs: cfg.intervalMs,
-        pageIntervalMs: cfg.pageIntervalMs, maxPages: cfg.maxPages,
-        pending, at: this.now(),
-      });
-      cursor.phase = 'search';
-      const entry = {
-        cursor, client, taskId: claim.taskId, record: claim.record,
-        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
-        status: COLLECTION_STATUS.RUNNING, message: '', pageSize: this.stockPageSize,
-      };
-      this.stocks.set(id, entry);
-      await this.#log(id, 'info', 'stock_start',
-        '开始备货：本批 ' + cfg.need + ' 件，关键词「' + kw + '」，加货架间隔 ' + cfg.intervalMs + 'ms'
-        + '（积压 ' + pending + ' 件优先消化）',
-        { need: cfg.need, keyword: kw, pending, intervalMs: cfg.intervalMs });
-      await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, {
-        status: JOB_STATUS.RUNNING, pauseReason: '', message: '',
-        cursor, windowBound: Boolean(JOB_KINDS.stock.windowBound),
-      });
-      this.jobsRuntime.schedule(entry, 0, () => this.stockTick({ accountId: id }));
-      this.emit('stock', { accountId: id, view: this.stockView(id) });
-      return ok(this.stockView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('STOCK_ERROR', '开始备货失败：' + String(e?.message || e)));
-    }
-  }
+  async startStock({ accountId, keyword, need, intervalMs } = {}) { return this.#stockService.startStock({ accountId, keyword, need, intervalMs }); }
 
-  async pauseStock({ accountId, reason = '用户暂停备货', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#stockEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.stock.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(this.stockView(id));
-      return fail(new AppError('STOCK_NOT_RUNNING', '当前没有在跑的备货'));
-    }
-    if (entry.status === COLLECTION_STATUS.RUNNING) entry.status = COLLECTION_STATUS.PAUSED;
-    entry.message = String(reason);
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
-    await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, {
-      status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
-      cursor: entry.cursor,
-    });
-    await this.#log(id, 'info', 'stock_pause', '备货已暂停：' + String(reason), { reason: reasonCode });
-    this.emit('stock', { accountId: id, view: this.stockView(id) });
-    return ok(this.stockView(id));
-  }
+  async pauseStock({ accountId, reason = '用户暂停备货', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#stockService.pauseStock({ accountId, reason, reasonCode }); }
 
-  /** 继续备货：先只读对账（登录态 + 当前积压 + 关键词），对不上就按现状重建或保持暂停。 */
-  async resumeStock({ accountId, keyword } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#stockEntry(id);
-    if (entry && entry.status === COLLECTION_STATUS.RUNNING) {
-      return fail(new AppError('STOCK_RUNNING', '该账号的备货已经在跑，不需要「继续」'));
-    }
-    if (entry && entry.status === COLLECTION_STATUS.STOPPED) {
-      return fail(new AppError('STOCK_NOT_RUNNING', '当前备货已停止（停止是终态）：要再备请重新点「开始备货」'));
-    }
-    const saved = this.jobView(JOB_KINDS.stock.kind, id);
-    const cursor = entry ? entry.cursor : (saved && saved.cursor);
-    if (!entry && (!saved || saved.status !== JOB_STATUS.PAUSED || !cursor)) {
-      return fail(new AppError('STOCK_NOT_RUNNING', '当前没有可继续的备货：先「开始备货」'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) {
-      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
-        reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
-        message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
-        cursor: cursor || {},
-      });
-      return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    }
-    const owner = this.#shelfOwner(id);
-    if (owner === SHELF_OWNER.BACKLOG) {
-      return fail(new AppError('SHELF_OWNER_BUSY', shelfOwnerText(SHELF_OWNER.BACKLOG)
-        + '：先暂停或停止「自动补上架」，再继续备货'));
-    }
-    const rows = this.catalog.listLocal(id);
-    const pending = backlogBuckets(rows, { maxRetries: this.backlogMaxRetries }).pending;
-    const kw = this.#stockKeywordOf(id, keyword === undefined ? (cursor && cursor.keyword) : keyword);
+  async resumeStock({ accountId, keyword } = {}) { return this.#stockService.resumeStock({ accountId, keyword }); }
 
-    let decision;
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const probeRes = await client.sysInfo();
-      decision = planStockResume({
-        cursor: cursor || {},
-        platform: {
-          ok: isOk(probeRes),
-          reason: isOk(probeRes) ? '' : String(probeRes.error?.message || '登录态读取失败'),
-          pending,
-          keyword: kw,
-        },
-      });
-    } catch (e) {
-      const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
-        reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
-      });
-      await this.#log(id, 'warn', 'stock_resume_reconcile_error', message);
-      return fail(new AppError('RECONCILE_BLOCKED', message));
-    }
-    if (decision.action === RESUME_ACTION.BLOCK) {
-      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
-        reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor: cursor || {},
-      });
-      await this.#log(id, 'warn', 'stock_resume_blocked', decision.message, { verdict: decision.verdict });
-      this.emit('stock', { accountId: id, view: this.stockView(id) });
-      return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
-    }
-    if (decision.action === RESUME_ACTION.STOP) {
-      await this.jobs.stop(JOB_KINDS.stock.kind, id, { message: decision.message });
-      await this.#log(id, 'warn', 'stock_resume_stopped', decision.message, { verdict: decision.verdict });
-      this.emit('stock', { accountId: id, view: this.stockView(id) });
-      return fail(new AppError('STOCK_DONE', decision.message));
-    }
+  async stopStock({ accountId, reason = '用户停止备货' } = {}) { return this.#stockService.stopStock({ accountId, reason }); }
 
-    const claim = this.jobsRuntime.claim(id, '备货');
-    if (claim.error) return fail(claim.error);
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const nextCursor = {
-        ...(cursor || {}),
-        keyword: decision.keyword,
-        pending,
-        phase: 'search',
-      };
-      const next = {
-        cursor: nextCursor, client, taskId: claim.taskId, record: claim.record,
-        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
-        status: COLLECTION_STATUS.RUNNING, message: decision.note || '',
-        pageSize: this.stockPageSize,
-      };
-      this.jobsRuntime.clear(entry);
-      this.stocks.set(id, next);
-      await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, {
-        status: JOB_STATUS.RUNNING, pauseReason: '', message: decision.note || '',
-        cursor: nextCursor, windowBound: Boolean(JOB_KINDS.stock.windowBound),
-      });
-      await this.#log(id, decision.action === RESUME_ACTION.REBUILD ? 'warn' : 'info',
-        decision.action === RESUME_ACTION.REBUILD ? 'stock_resume_rebuilt' : 'stock_resume',
-        (decision.note || '备货已继续') + '（对账结论：' + decision.verdict + '）',
-        { verdict: decision.verdict, pending, keyword: decision.keyword });
-      this.jobsRuntime.schedule(next, 0, () => this.stockTick({ accountId: id }));
-      this.emit('stock', { accountId: id, view: this.stockView(id) });
-      return ok(this.stockView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('STOCK_ERROR', '恢复备货失败：' + String(e?.message || e)));
-    }
-  }
-
-  async stopStock({ accountId, reason = '用户停止备货' } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#stockEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.stock.kind, id);
-      if (!view || view.status === JOB_STATUS.STOPPED) {
-        return fail(new AppError('STOCK_NOT_RUNNING', '当前没有在跑的备货'));
-      }
-      await this.jobs.stop(JOB_KINDS.stock.kind, id, { message: String(reason) });
-      await this.#log(id, 'warn', 'stock_stop', '备货已停止：' + String(reason));
-      this.emit('stock', { accountId: id, view: this.stockView(id) });
-      return ok(this.jobView(JOB_KINDS.stock.kind, id));
-    }
-    entry.status = COLLECTION_STATUS.STOPPED;
-    entry.message = String(reason);
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(reason) });
-      entry.released = true;
-    }
-    const progress = stockProgress({ ...entry.cursor, phase: 'stopped', stopText: String(reason) });
-    await this.jobs.stop(JOB_KINDS.stock.kind, id, { message: String(reason), cursor: entry.cursor });
-    await this.#log(id, 'warn', 'stock_stop', '备货已停止：' + String(reason) + '；' + progress.text, {
-      shelved: progress.shelved, remaining: progress.remaining,
-    });
-    this.emit('stock', { accountId: id, view: this.stockView(id) });
-    return ok(this.stockView(id));
-  }
-
-  /** 跑一步备货：一次加货架。 */
-  async stockTick({ accountId } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#stockEntry(id);
-    if (!entry) return { action: 'idle', stop: false, waitMs: 0 };
-    if (entry.busy) return { action: 'busy', stop: false, waitMs: 0 };
-    entry.busy = true;
-    try {
-      if (entry.status !== COLLECTION_STATUS.RUNNING) return { action: 'idle', stop: false, waitMs: 0 };
-      const rows = this.catalog.listLocal(id);
-      const out = await runStockStep({
-        client: entry.client,
-        cursor: entry.cursor,
-        rows,
-        minSold: MIN_SOLD_DEFAULT,
-        pageSize: entry.pageSize || this.stockPageSize,
-        sleep: this.collectionSleep || undefined,
-        isStopped: () => entry.status !== COLLECTION_STATUS.RUNNING,
-        deps: {
-          applyShelf: (args) => applyShelfOne({ client: entry.client, ...args }),
-          markResult: (rel, patch) => this.catalog.markShelfResult(id, rel, patch),
-          ensureLocal: (item) => this.catalog.addLocal(id, item, { shelved: true, addedFrom: 'stock' }),
-          localIds: Array.from(this.catalog.localIds(id)),
-        },
-      });
-      entry.cursor = out.cursor;
-      entry.message = out.message;
-      entry.cursor.pending = backlogBuckets(this.catalog.listLocal(id), { maxRetries: this.backlogMaxRetries }).pending;
-
-      if (entry.status !== COLLECTION_STATUS.RUNNING) {
-        await this.jobsRuntime.syncCursor(JOB_KINDS.stock.kind, id, entry.cursor, { message: entry.message });
-        return { action: out.action, stop: false, waitMs: 0, message: out.message };
-      }
-
-      if (out.stop) {
-        entry.status = COLLECTION_STATUS.STOPPED;
-        this.jobsRuntime.clear(entry);
-        if (!entry.released) {
-          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-            accountId: id, status: out.stopReason ? 'failed' : 'done', error: String(out.message || ''),
-          });
-          entry.released = true;
-        }
-        await this.jobs.stop(JOB_KINDS.stock.kind, id, {
-          message: String(out.message || ''), cursor: entry.cursor,
-        });
-        await this.#log(id, out.stopReason ? 'warn' : 'info',
-          out.stopReason ? 'stock_stopped' : 'stock_done', String(out.message || ''),
-          { stopReason: out.stopReason, shelved: entry.cursor.shelved });
-      } else {
-        await this.jobsRuntime.sync(JOB_KINDS.stock.kind, id, { status: JOB_STATUS.RUNNING, cursor: entry.cursor, message: entry.message });
-        this.jobsRuntime.schedule(entry, out.waitMs, () => this.stockTick({ accountId: id }));
-      }
-      await this.#log(id, out.action === 'failed' || out.action === 'error' || out.action === 'unknown' ? 'warn' : 'info',
-        'stock_' + out.action, String(out.message || ''), {
-          action: out.action, shelved: entry.cursor.shelved, need: entry.cursor.need, writes: out.writeCalls,
-        });
-      this.emit('stock', { accountId: id, view: this.stockView(id) });
-      return out;
-    } catch (e) {
-      const message = '备货执行出错，已暂停：' + String(e?.message || e);
-      entry.status = COLLECTION_STATUS.PAUSED;
-      entry.message = message;
-      this.jobsRuntime.clear(entry);
-      if (!entry.released) {
-        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-        entry.released = true;
-      }
-      await this.jobsRuntime.pause(JOB_KINDS.stock.kind, id, { reason: JOB_PAUSE_REASON.USER, message, cursor: entry.cursor });
-      await this.#log(id, 'error', 'stock_error_fatal', message);
-      this.emit('stock', { accountId: id, view: this.stockView(id) });
-      return { action: 'paused', stop: true, message, waitMs: 0 };
-    } finally {
-      entry.busy = false;
-    }
-  }
+  async stockTick({ accountId } = {}) { return this.#stockService.stockTick({ accountId }); }
 
   // ---------- 生命周期 ----------
 
