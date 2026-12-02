@@ -87,6 +87,7 @@ import { createJobsRuntime } from './jobs-runtime.mjs';
 import { createCatalogService } from './services/catalog.mjs';
 import { createCartService } from './services/cart.mjs';
 import { createRotationService } from './services/rotation.mjs';
+import { createCollectionService } from './services/collection.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -107,6 +108,7 @@ export class LiveAssistantDomain {
   #catalogService = null;
   #cartService = null;
   #rotationService = null;
+  #collectionService = null;
 
   constructor({
     dataDir, logger = null, emit = () => {}, now = () => Date.now(),
@@ -308,6 +310,16 @@ export class LiveAssistantDomain {
       now: (...args) => self.now(...args), rotationEntry: (id) => self.#rotationEntry(id),
       catalog: self.catalog, jobs: self.jobs, jobsRuntime: self.jobsRuntime, rotations: self.rotations,
       explainHoldMs: self.explainHoldMs, explainBackoffMaxMs: self.explainBackoffMaxMs, explainTooFastLimit: self.explainTooFastLimit,
+    });
+    this.#collectionService = createCollectionService({
+      requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
+      log: (...args) => self.#log(...args), emit: (...args) => self.emit(...args),
+      clientFactory: (...args) => self.clientFactory(...args), now: (...args) => self.now(...args), jobView: (k, id) => self.jobView(k, id),
+      collectionEntry: (id) => self.#collectionEntry(id), collections: self.collections,
+      backlogView: (id) => self.backlogView(id), stopCollectionOffline: (id, msg) => self.#stopCollectionOffline(id, msg),
+      notifier: self.notifier, catalog: self.catalog, collectionStore: self.collectionStore, jobs: self.jobs, jobsRuntime: self.jobsRuntime,
+      collectionHours: self.collectionHours, collectionMaxEmptyRounds: self.collectionMaxEmptyRounds, collectionMaxErrors: self.collectionMaxErrors,
+      collectionPagesPerGroup: self.collectionPagesPerGroup, collectionRhythm: self.collectionRhythm, collectionSleep: self.collectionSleep,
     });
   }
 
@@ -1115,25 +1127,7 @@ export class LiveAssistantDomain {
     return this.backlogs.get(String(accountId)) || null;
   }
 
-  /** 采集参数表：界面照画，不自己抄档位/节奏/上限。 */
-  collectionMeta() {
-    return {
-      presets: PRESET_META.map((x) => ({ ...x })),
-      priceBands: PRICE_BANDS.map(([min, max]) => ({ min, max, label: priceBandLabel(min, max) })),
-      commissionBands: COMMISSION_BANDS.map(([min, max]) => ({ min, max, label: commissionBandLabel(min, max) })),
-      rhythm: { ...this.collectionRhythm },
-      rhythmSafe: { ...RHYTHM_SAFE_MS },
-      hours: { default: this.collectionHours, min: HOURS_MIN, max: HOURS_MAX },
-      limits: {
-        maxErrors: this.collectionMaxErrors,
-        maxEmptyRounds: this.collectionMaxEmptyRounds,
-        pagesPerGroup: this.collectionPagesPerGroup,
-        pageSize: COLLECT_PAGE_SIZE,
-        zeroDataMultipliers: [...ZERO_DATA_MULTIPLIERS],
-        emptyBackoffMs: EMPTY_BACKOFF_MS,
-      },
-    };
-  }
+  collectionMeta() { return this.#collectionService.collectionMeta(); }
 
   /** 补上架参数表。 */
   backlogMeta() {
@@ -1146,38 +1140,7 @@ export class LiveAssistantDomain {
     };
   }
 
-  /** 某一账号的采集视图（界面唯一来源）：关键词、累计计数、运行态、台账、积压。 */
-  collectionView(accountId) {
-    const id = String(accountId ?? '');
-    if (!id) return null;
-    const store = this.collectionStore.snapshot(id);
-    const entry = this.#collectionEntry(id);
-    const job = this.jobView(JOB_KINDS.collection.kind, id);
-    const run = entry ? entry.run.view() : null;
-    const status = run ? run.status : (job ? job.status : COLLECTION_STATUS.IDLE);
-    const statusText = run
-      ? (run.running ? '运行中' : (run.paused ? '已暂停' : '已停止'))
-      : (job ? job.statusText : '未开始');
-    return {
-      accountId: id,
-      keywords: store.keywords,
-      keywordLimits: store.limits,
-      totals: store.stats,
-      lastAt: store.lastAt,
-      run,
-      job,
-      status,
-      statusText,
-      pauseReasonText: job ? job.pauseReasonText : '',
-      resumeHint: job ? job.resumeHint : '',
-      waitMs: run ? run.waitMs : 0,
-      hours: entry ? entry.meta.hours : this.collectionHours,
-      preset: entry ? entry.meta.preset : PRESET.OFF,
-      rhythm: { ...this.collectionRhythm },
-      // 采集与补上架在同一屏上，界面要能同时看到「采进来的货」与「还有多少没上架」。
-      backlog: this.backlogView(id),
-    };
-  }
+  collectionView(accountId) { return this.#collectionService.collectionView(accountId); }
 
   /** 某一账号的补上架视图：分桶计数 + 运行态 + 台账。 */
   backlogView(accountId) {
@@ -1214,57 +1177,11 @@ export class LiveAssistantDomain {
 
   // ---------- D1：关键词库 ----------
 
-  async listKeywords({ accountId } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    return ok(this.collectionStore.snapshot(id));
-  }
+  async listKeywords({ accountId } = {}) { return this.#collectionService.listKeywords({ accountId }); }
 
-  /**
-   * 添加关键词：支持一次粘贴多行（换行/逗号/分号都当分隔符）。
-   * 重复的按幂等跳过，空行忽略——重复添加不该产生第二行，否则同一词会被跑两遍。
-   */
-  async addKeywords({ accountId, text = '', keywords = null } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const list = Array.isArray(keywords)
-      ? keywords
-      : String(text ?? '').split(/[\r\n,，;；]+/).map((s) => s.trim()).filter(Boolean);
-    if (!list.length) return fail(new AppError('BAD_REQUEST', '请填写至少一个关键词'));
-    const out = await this.collectionStore.addKeywords(id, list);
-    await this.#log(id, 'info', 'collection_keywords_add',
-      '关键词库新增 ' + out.added.length + ' 个' + (out.exists.length ? '（已有 ' + out.exists.length + ' 个重复已跳过）' : '')
-      + (out.full ? '；已达上限，' + out.full + ' 个未加入' : ''),
-      { added: out.added.length, exists: out.exists.length, full: out.full });
-    const snap = this.collectionStore.snapshot(id);
-    this.emit('collection', { accountId: id, view: this.collectionView(id) });
-    return ok({ added: out.added, exists: out.exists, full: out.full, empty: out.empty, ...snap });
-  }
+  async addKeywords({ accountId, text = '', keywords = null } = {}) { return this.#collectionService.addKeywords({ accountId, text, keywords }); }
 
-  async removeKeyword({ accountId, keyword = '' } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const text = String(keyword ?? '').trim();
-    if (!text) return fail(new AppError('BAD_REQUEST', '缺少要删除的关键词'));
-    const out = await this.collectionStore.removeKeyword(id, text);
-    if (!out.removed) return fail(new AppError('KEYWORD_NOT_FOUND', '关键词「' + text + '」不在库里（可能已被删除）'));
-    await this.#log(id, 'info', 'collection_keywords_del', '关键词库删除：' + text);
-    const snap = this.collectionStore.snapshot(id);
-    this.emit('collection', { accountId: id, view: this.collectionView(id) });
-    return ok(snap);
-  }
-
-  /** 按当前关键词库生成采集计划：每个词一份筛选组序列，按每词时长预算裁剪。 */
-  #collectionPlan(id, keywords, preset, hours) {
-    const list = (Array.isArray(keywords) ? keywords : []).map((k) => String(k || '').trim()).filter(Boolean);
-    if (!list.length) return [];
-    const budgetMs = dwellMsOf(hours === undefined ? this.collectionHours : hours);
-    const all = buildGroups({ preset, categories: CATEGORIES });
-    const kept = trimToBudget({
-      groups: all, budgetMs, rhythm: this.collectionRhythm, pagesPerGroup: this.collectionPagesPerGroup,
-    }).groups;
-    return list.map((keyword) => ({ keyword, groups: kept.map((gr) => ({ ...gr })) }));
-  }
+  async removeKeyword({ accountId, keyword = '' } = {}) { return this.#collectionService.removeKeyword({ accountId, keyword }); }
 
 
 
@@ -1273,242 +1190,14 @@ export class LiveAssistantDomain {
 
 
 
-  /**
-   * 开始采集。
-   *
-   * 三条前置必须都在：账号存在、本机有登录态、关键词库非空。
-   * 少任何一条都直接失败并说清缺什么，而不是「先跑起来再说」——空跑会在日志里
-   * 留下一条永远没有下一拍的「运行中」。
-   */
-  async startCollection({ accountId, hours = undefined, preset = PRESET.OFF } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const existing = this.#collectionEntry(id);
-    if (existing && existing.run.status === COLLECTION_STATUS.RUNNING) {
-      return fail(new AppError('COLLECTION_RUNNING', '该账号的自动采集已经在跑：先「暂停」或「停止」再重新开始'));
-    }
-    if (existing && existing.run.status === COLLECTION_STATUS.PAUSED) {
-      return fail(new AppError('COLLECTION_RUNNING', '该账号的自动采集在暂停中：点「继续」接着跑，或点「停止」结束'));
-    }
-    const keywords = this.collectionStore.listKeywords(id);
-    if (!keywords.length) {
-      return fail(new AppError('NO_KEYWORDS', '关键词库是空的：先在关键词库添加至少一个关键词，再开始采集'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const plan = this.#collectionPlan(id, keywords, preset, hours);
-    if (!plan.length) return fail(new AppError('NO_KEYWORDS', '关键词库里没有可用关键词'));
 
-    const claim = this.jobsRuntime.claim(id, '自动采集');
-    if (claim.error) return fail(claim.error);
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const run = createCollectionRun({
-        now: this.now,
-        rhythm: this.collectionRhythm,
-        hours: hours === undefined ? this.collectionHours : hours,
-        maxErrors: this.collectionMaxErrors,
-        maxEmptyRounds: this.collectionMaxEmptyRounds,
-        pagesPerGroup: this.collectionPagesPerGroup,
-      });
-      run.loadPlan(plan);
-      run.start();
-      const entry = {
-        run, client, taskId: claim.taskId, record: claim.record,
-        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
-        seen: new Set(), seenKeyword: run.keyword,
-        passAccepted: 0,
-        meta: { preset: String(preset || PRESET.OFF), hours: hours === undefined ? this.collectionHours : hours },
-      };
-      this.collections.set(id, entry);
-      await this.#log(id, 'info', 'collection_start',
-        '开始自动采集：关键词 ' + plan.length + ' 个，每词上限 ' + entry.meta.hours + ' 小时，'
-        + '每组最多 ' + this.collectionPagesPerGroup + ' 页（翻页间隔 ' + this.collectionRhythm.searchIntervalMs + 'ms）',
-        { keywords: plan.length, hours: entry.meta.hours, preset: entry.meta.preset, groups: plan[0].groups.length });
-      await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, {
-        status: JOB_STATUS.RUNNING, pauseReason: '', message: '',
-        windowBound: Boolean(JOB_KINDS.collection.windowBound),
-      });
-      this.jobsRuntime.schedule(entry, 0, () => this.collectionTick({ accountId: id }));
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-      return ok(this.collectionView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('COLLECTION_ERROR', '开始采集失败：' + String(e?.message || e)));
-    }
-  }
+  async startCollection({ accountId, hours = undefined, preset = PRESET.OFF } = {}) { return this.#collectionService.startCollection({ accountId, hours, preset }); }
 
-  /** 暂停：摘定时器 + 释放账号锁，让用户能去做别的写操作。 */
-  async pauseCollection({ accountId, reason = '用户暂停采集', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#collectionEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.collection.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(this.collectionView(id));
-      return fail(new AppError('COLLECTION_NOT_RUNNING', '当前没有在跑的自动采集'));
-    }
-    if (entry.run.status === COLLECTION_STATUS.RUNNING && !entry.run.pause(reason)) {
-      return fail(new AppError('COLLECTION_NOT_RUNNING',
-        '当前采集状态是「' + entry.run.view().status + '」，不能暂停；只有运行中才能暂停'));
-    }
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
-    await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, {
-      status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
-    });
-    await this.#log(id, 'info', 'collection_pause', '自动采集已暂停：' + String(reason), { reason: reasonCode });
-    this.emit('collection', { accountId: id, view: this.collectionView(id) });
-    return ok(this.collectionView(id));
-  }
+  async pauseCollection({ accountId, reason = '用户暂停采集', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#collectionService.pauseCollection({ accountId, reason, reasonCode }); }
 
-  /**
-   * 继续：先只读对账（登录态可读 + 关键词库与上次是否一致），再决定继续 / 重建 / 不动。
-   *
-   * 采集只读平台，但「按旧关键词硬跑」会让用户以为在采他已经删掉的词，
-   * 所以关键词库变了就按新库重建（尽量停在同一个词上），而不是照旧游标硬跑。
-   */
-  async resumeCollection({ accountId } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#collectionEntry(id);
-    if (entry && entry.run.status === COLLECTION_STATUS.RUNNING) {
-      return fail(new AppError('COLLECTION_RUNNING', '该账号的自动采集已经在跑，不需要「继续」'));
-    }
-    if (entry && entry.run.status === COLLECTION_STATUS.STOPPED) {
-      return fail(new AppError('COLLECTION_NOT_RUNNING', '当前采集已停止（停止是终态）：要再跑请重新点「开始采集」'));
-    }
-    const saved = this.jobView(JOB_KINDS.collection.kind, id);
-    const cursor = entry ? this.jobsRuntime.cursor(JOB_KINDS.collection.kind, id) : (saved && saved.cursor);
-    const canRehydrate = !entry && saved && saved.status === JOB_STATUS.PAUSED
-      && cursor && Array.isArray(cursor.plan) && cursor.plan.length > 0;
-    if (!entry && !canRehydrate) {
-      return fail(new AppError('COLLECTION_NOT_RUNNING', '当前没有可继续的自动采集：先「开始采集」'));
-    }
+  async resumeCollection({ accountId } = {}) { return this.#collectionService.resumeCollection({ accountId }); }
 
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) {
-      await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
-        reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
-        message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
-        cursor: cursor || {},
-      });
-      return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    }
-
-    const meta = entry
-      ? { ...entry.meta }
-      : { preset: cursor?.preset || PRESET.OFF, hours: cursor?.hours === undefined ? this.collectionHours : cursor.hours };
-    const plan = this.#collectionPlan(id, this.collectionStore.listKeywords(id), meta.preset, meta.hours);
-
-    let decision;
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      // 只读探测：一次登录态读，不碰商品池、不产生写。
-      const probeRes = await client.sysInfo();
-      const probe = {
-        ok: isOk(probeRes),
-        reason: isOk(probeRes) ? '' : String(probeRes.error?.message || '登录态读取失败'),
-      };
-      decision = planCollectionResume({ cursor: cursor || {}, platform: probe, plan });
-    } catch (e) {
-      const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
-        reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
-      });
-      await this.#log(id, 'warn', 'collection_resume_reconcile_error', message);
-      return fail(new AppError('RECONCILE_BLOCKED', message));
-    }
-
-    if (decision.action === RESUME_ACTION.BLOCK) {
-      await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
-        reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor: cursor || {},
-      });
-      await this.#log(id, 'warn', 'collection_resume_blocked', decision.message, { verdict: decision.verdict });
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-      return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
-    }
-    if (decision.action === RESUME_ACTION.STOP) {
-      await this.jobs.stop(JOB_KINDS.collection.kind, id, { message: decision.message });
-      await this.#log(id, 'warn', 'collection_resume_stopped', decision.message, { verdict: decision.verdict });
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-      return fail(new AppError('NO_KEYWORDS', decision.message));
-    }
-
-    const claim = this.jobsRuntime.claim(id, '自动采集');
-    if (claim.error) return fail(claim.error);
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const run = createCollectionRun({
-        now: this.now,
-        rhythm: this.collectionRhythm,
-        hours: meta.hours,
-        maxErrors: this.collectionMaxErrors,
-        maxEmptyRounds: this.collectionMaxEmptyRounds,
-        pagesPerGroup: this.collectionPagesPerGroup,
-      });
-      run.loadPlan(decision.plan);
-      run.restore({
-        ...(cursor || {}),
-        plan: decision.plan,
-        planIdx: decision.planIdx,
-        groupIdx: decision.groupIdx,
-      });
-      run.start();
-      this.jobsRuntime.clear(entry);
-      const next = {
-        run, client, taskId: claim.taskId, record: claim.record,
-        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
-        seen: new Set(), seenKeyword: run.keyword, passAccepted: 0,
-        meta,
-      };
-      this.collections.set(id, next);
-      await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, {
-        status: JOB_STATUS.RUNNING, pauseReason: '', message: decision.note || '',
-        windowBound: Boolean(JOB_KINDS.collection.windowBound),
-      });
-      await this.#log(id, decision.action === RESUME_ACTION.REBUILD ? 'warn' : 'info',
-        decision.action === RESUME_ACTION.REBUILD ? 'collection_resume_rebuilt' : 'collection_resume',
-        (decision.note || '自动采集已继续') + '（对账结论：' + decision.verdict + '）',
-        { verdict: decision.verdict, keyword: run.keyword });
-      this.jobsRuntime.schedule(next, 0, () => this.collectionTick({ accountId: id }));
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-      return ok(this.collectionView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('COLLECTION_ERROR', '恢复采集失败：' + String(e?.message || e)));
-    }
-  }
-
-  async stopCollection({ accountId, reason = '用户停止采集' } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#collectionEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.collection.kind, id);
-      if (!view || view.status === JOB_STATUS.STOPPED) {
-        return fail(new AppError('COLLECTION_NOT_RUNNING', '当前没有在跑的自动采集'));
-      }
-      await this.jobs.stop(JOB_KINDS.collection.kind, id, { message: String(reason) });
-      await this.#log(id, 'warn', 'collection_stop', '自动采集已停止：' + String(reason));
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-      return ok(this.collectionView(id));
-    }
-    if (!entry.run.stop(COLLECTION_STOP.MANUAL, String(reason))) {
-      return fail(new AppError('COLLECTION_NOT_RUNNING', '当前采集状态不能停止'));
-    }
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-        accountId: id, status: 'done', error: String(reason),
-      });
-      entry.released = true;
-    }
-    await this.jobs.stop(JOB_KINDS.collection.kind, id, { message: String(reason) });
-    await this.#log(id, 'warn', 'collection_stop', '自动采集已停止：' + String(reason));
-    this.emit('collection', { accountId: id, view: this.collectionView(id) });
-    return ok(this.collectionView(id));
-  }
+  async stopCollection({ accountId, reason = '用户停止采集' } = {}) { return this.#collectionService.stopCollection({ accountId, reason }); }
 
   /** 登录态失效：按「停线」处理（终态），与轮换同一条通道。 */
   async #stopCollectionOffline(id, message) {
@@ -1589,205 +1278,7 @@ export class LiveAssistantDomain {
     }
   }
 
-  /**
-   * 跑一拍采集：翻当前组 → 去重/入库 → 按结果决定「换组 / 换词 / 退避 / 停」。
-   *
-   * 顺序不能调换：先判「本词到点没有」（到点必换词，否则一个词会把整场占满），
-   * 再跑一组，最后才按本组结果推进。反过来就会出现「刚换词又立刻被判超时」。
-   */
-  async collectionTick({ accountId } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#collectionEntry(id);
-    if (!entry) return { action: 'idle', stop: false, waitMs: 0 };
-    if (entry.busy) return { action: 'busy', stop: false, waitMs: 0 };
-    entry.busy = true;
-    try {
-      const run = entry.run;
-      if (run.status !== COLLECTION_STATUS.RUNNING) return { action: 'idle', stop: false, waitMs: 0 };
-
-      // ---- 1) 本词到点：换词（不管有没有新品）----
-      if (run.due(this.now())) {
-        const before = run.keyword;
-        const moved = run.advanceKeyword();
-        entry.seen.clear();
-        entry.seenKeyword = run.keyword;
-        let wait = this.collectionRhythm.keywordSwitchMs;
-        if (moved.wrapped) {
-          const rounds = run.recordFullRound({ accepted: entry.passAccepted });
-          entry.passAccepted = 0;
-          if (rounds > 0) {
-            wait = fullRoundRetryMs({ emptyFullRounds: rounds });
-            await this.#log(id, 'info', 'collection_full_round_empty',
-              '关键词整轮跑完但没有采到新品（连续 ' + rounds + ' 轮），' + Math.round(wait / 1000) + ' 秒后重新开始',
-              { rounds, waitMs: wait });
-          }
-        }
-        await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
-        this.jobsRuntime.schedule(entry, wait, () => this.collectionTick({ accountId: id }));
-        await this.#log(id, 'info', 'collection_keyword_switch',
-          '换词：' + (before ? '「' + before + '」' : '') + ' → 「' + run.keyword + '」', { waitMs: wait });
-        this.emit('collection', { accountId: id, view: this.collectionView(id) });
-        return { action: 'switch_keyword', keyword: run.keyword, waitMs: wait };
-      }
-
-      // ---- 2) 跑当前组 ----
-      const target = run.current();
-      if (!target) {
-        const message = '没有可用的采集组（关键词库可能被清空），采集已停止';
-        run.stop(COLLECTION_STOP.NO_KEYWORDS, message);
-        this.jobsRuntime.clear(entry);
-        if (!entry.released) {
-          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-          entry.released = true;
-        }
-        await this.jobs.stop(JOB_KINDS.collection.kind, id, { message });
-        await this.#log(id, 'warn', 'collection_no_target', message);
-        this.emit('collection', { accountId: id, view: this.collectionView(id) });
-        return { action: 'stopped', stop: true, message, waitMs: 0 };
-      }
-      if (entry.seenKeyword !== target.keyword) {
-        entry.seen.clear();
-        entry.seenKeyword = target.keyword;
-      }
-
-      const groupOut = await collectOneGroup({
-        client: entry.client,
-        keyword: target.keyword,
-        spec: target.group.spec,
-        existingIds: this.catalog.localIds(id),
-        seen: entry.seen,
-        sleep: this.collectionSleep || undefined,
-        isStopped: () => run.status !== COLLECTION_STATUS.RUNNING,
-        rhythm: this.collectionRhythm,
-        maxPages: this.collectionPagesPerGroup,
-        pageSize: COLLECT_PAGE_SIZE,
-      });
-
-      if (groupOut.status === GROUP_RESULT.STOPPED) {
-        return { action: 'paused', stop: false, waitMs: 0 };
-      }
-
-      // ---- 3) 失败：分类 → 退避 / 停线 ----
-      if (groupOut.status === GROUP_RESULT.ERROR) {
-        const err = groupOut.error || { kind: 'unknown', detail: '未知错误' };
-        const streak = run.recordError({ detail: err.detail, kind: err.kind });
-        if (err.kind === 'session') {
-          const message = '登录态已失效，自动采集已停线：' + String(err.detail || '');
-          await this.#stopCollectionOffline(id, message);
-          this.notifier.notify(id);
-          await this.#log(id, 'error', 'collection_session_invalid', message);
-          return { action: 'stopped', stop: true, message, waitMs: 0 };
-        }
-        if (run.errorsExhausted()) {
-          const message = '连续 ' + streak + ' 次请求失败（最近：' + String(err.detail || '') + '），已暂停自动采集：'
-            + '请检查网络或账号状态后再点「继续」';
-          run.pause(message);
-          this.jobsRuntime.clear(entry);
-          if (!entry.released) {
-            this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-              accountId: id, status: 'failed', error: message,
-            });
-            entry.released = true;
-          }
-          await this.jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
-            reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.collection.kind, id),
-          });
-          await this.#log(id, 'warn', 'collection_pause_errors', message, { streak, kind: err.kind });
-          this.emit('collection', { accountId: id, view: this.collectionView(id) });
-          return { action: 'paused', stop: true, message, waitMs: 0 };
-        }
-        const wait = run.nextWaitMs();
-        await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
-        this.jobsRuntime.schedule(entry, wait, () => this.collectionTick({ accountId: id }));
-        await this.#log(id, 'warn', 'collection_error',
-          '采集请求失败（第 ' + streak + ' 次连续失败，' + err.kind + '）：' + String(err.detail || '')
-          + '；' + Math.round(wait / 1000) + ' 秒后重试', { streak, kind: err.kind, waitMs: wait });
-        this.emit('collection', { accountId: id, view: this.collectionView(id) });
-        return { action: 'error', stop: false, waitMs: wait, kind: err.kind };
-      }
-
-      // ---- 4) 成功：入库 + 计数 ----
-      const writeOut = groupOut.items.length
-        ? await this.catalog.addLocalMany(id, groupOut.items, { addedFrom: 'auto:collection' })
-        : { added: [], exists: [], zeroSales: [], invalid: [] };
-      const counts = mergeGroupCounts(groupOut, writeOut);
-      const zeroData = groupOut.status === GROUP_RESULT.ZERO_DATA;
-      run.recordGroup({
-        keyword: target.keyword, groupKey: target.group.key,
-        fetched: counts.fetched, accepted: counts.accepted,
-        duplicate: counts.duplicate, repeated: counts.repeated,
-        belowMin: counts.belowMin, invalid: counts.invalid,
-        zeroData, failed: false,
-        note: describeGroup({
-          status: groupOut.status, keyword: target.keyword, groupLabel: target.group.label, counts,
-        }),
-      });
-      if (counts.accepted > 0) run.clearErrors();
-      entry.passAccepted += counts.accepted;
-      if (counts.fetched || counts.accepted) {
-        await this.collectionStore.bumpStats(id, counts);
-      }
-
-      const level = counts.accepted > 0 ? 'info' : 'info';
-      await this.#log(id, level, counts.accepted ? 'collection_batch' : 'collection_group_done',
-        describeGroup({ status: groupOut.status, keyword: target.keyword, groupLabel: target.group.label, counts }),
-        {
-          keyword: target.keyword, group: target.group.key, fetched: counts.fetched,
-          accepted: counts.accepted, duplicate: counts.duplicate + counts.repeated,
-          belowMin: counts.belowMin, invalid: counts.invalid, rounds: groupOut.pages,
-        });
-
-      // ---- 5) 决定下一步 ----
-      let wait;
-      let action = 'collected';
-      if (run.zeroExhausted()) {
-        const before = run.keyword;
-        run.advanceKeyword();
-        entry.seen.clear();
-        entry.seenKeyword = run.keyword;
-        wait = this.collectionRhythm.keywordSwitchMs;
-        action = 'switch_keyword_zero';
-        await this.#log(id, 'warn', 'collection_zero_data',
-          '关键词「' + before + '」连续 ' + ZERO_DATA_MULTIPLIERS.length
-          + ' 档退避仍无数据（平台可能在做频控），已换词继续；建议稍后检查该账号登录态',
-          { keyword: before });
-      } else if (run.emptyExhausted()) {
-        const before = run.keyword;
-        run.nextGroup();
-        run.advanceKeyword();
-        entry.seen.clear();
-        entry.seenKeyword = run.keyword;
-        wait = EMPTY_BACKOFF_MS;
-        action = 'switch_keyword_empty';
-        await this.#log(id, 'info', 'collection_empty_rounds',
-          '关键词「' + before + '」连续 ' + this.collectionMaxEmptyRounds + ' 轮没有新品，'
-          + Math.round(wait / 1000) + ' 秒后换到下一个词（新上架的商品下一轮会被捞到）',
-          { keyword: before, waitMs: wait });
-      } else {
-        run.nextGroup();
-        wait = run.nextWaitMs();
-      }
-
-      await this.jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
-      this.jobsRuntime.schedule(entry, wait, () => this.collectionTick({ accountId: id }));
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-      return { action, stop: false, waitMs: wait, ...counts, status: groupOut.status };
-    } catch (e) {
-      const message = '采集执行出错，已停止：' + String(e?.message || e);
-      entry.run.stop(COLLECTION_STOP.ERROR, message);
-      this.jobsRuntime.clear(entry);
-      if (!entry.released) {
-        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-        entry.released = true;
-      }
-      await this.jobs.stop(JOB_KINDS.collection.kind, id, { message });
-      await this.#log(id, 'error', 'collection_error_fatal', message);
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-      return { action: 'stopped', stop: true, waitMs: 0, message };
-    } finally {
-      entry.busy = false;
-    }
-  }
+  async collectionTick({ accountId } = {}) { return this.#collectionService.collectionTick({ accountId }); }
 
   /** 开始自动补上架：显式启动的后台任务（不学「默认开着一直跑」）。 */
   async startBacklog({ accountId, intervalMs = undefined } = {}) {
