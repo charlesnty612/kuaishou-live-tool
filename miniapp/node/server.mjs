@@ -167,28 +167,28 @@ export async function start(context) {
       });
       res.write(': connected\n\n');
       clients.add(res);
-      try { res.write('data: ' + JSON.stringify({ type: 'state', payload: domain.snapshot(), at: Date.now() }) + '\n\n'); } catch {}
+      try { res.write('data: ' + JSON.stringify({ type: 'state', payload: services.accounts.snapshot(), at: Date.now() }) + '\n\n'); } catch {}
       req.on('close', () => clients.delete(res));
       return;
     }
 
     try {
       if (req.method === 'GET' && p === '/api/state') {
-        return sendJson(res, 200, { ok: true, data: domain.snapshot() });
+        return sendJson(res, 200, { ok: true, data: services.accounts.snapshot() });
       }
       if (req.method === 'GET' && p === '/api/logs') {
         const accountId = url.searchParams.get('account') || '';
         const limit = Number(url.searchParams.get('limit')) || 200;
-        const r = await domain.recentLogs(accountId, limit);
+        const r = await services.logs.recentLogs(accountId, limit);
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'GET' && p === '/api/log-accounts') {
-        const r = await domain.logAccounts();
+        const r = await services.logs.logAccounts();
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'GET' && p === '/api/logs/export') {
         const accountId = url.searchParams.get('account') || '';
-        const r = await domain.exportLogs(accountId);
+        const r = await services.logs.exportLogs(accountId);
         if (!isOk(r)) return sendFail(res, r);
         if (url.searchParams.get('view') === '1') {
           return sendText(res, 200, r.value.text);
@@ -197,37 +197,37 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/account/import-cookie') {
         const body = await readBody(req);
-        const r = await domain.importCookies({ text: String(body.text || ''), label: String(body.label || '') });
+        const r = await services.accounts.importCookies({ text: String(body.text || ''), label: String(body.label || '') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/backend/open') {
         const body = await readBody(req);
-        const r = await domain.openBackend({
+        const r = await services.accounts.openBackend({
           accountId: readAccountId(body), which: String(body.which || ''),
         });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/authorize') {
         const body = await readBody(req);
-        const r = await domain.authorize({ label: String(body.label || '') });
+        const r = await services.accounts.authorize({ label: String(body.label || '') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/authorize/cancel') {
-        const r = await domain.cancelAuthorize();
+        const r = await services.accounts.cancelAuthorize();
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/check') {
         const body = await readBody(req);
-        const r = await domain.checkAccount(readAccountId(body));
+        const r = await services.accounts.checkAccount(readAccountId(body));
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/check-all') {
-        const r = await domain.checkAll();
+        const r = await services.accounts.checkAll();
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/account/remove') {
         const body = await readBody(req);
-        const r = await domain.removeAccount(readAccountId(body), { confirm: body.confirm === true });
+        const r = await services.accounts.removeAccount(readAccountId(body), { confirm: body.confirm === true });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/stats/start-round') {
@@ -237,18 +237,18 @@ export async function start(context) {
       }
       if (req.method === 'GET' && p === '/api/stats') {
         const accountId = url.searchParams.get('account') || '';
-        const r = await domain.accountStats(accountId);
+        const r = await services.logs.accountStats(accountId);
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       // ---------- 选品：C1–C7 ----------
       if (req.method === 'GET' && p === '/api/catalog') {
         const accountId = url.searchParams.get('account') || '';
-        const r = await domain.listCatalog({ accountId });
+        const r = await services.catalog.listCatalog({ accountId });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/search') {
         const body = await readBody(req);
-        const r = await domain.searchCatalog({
+        const r = await services.catalog.searchCatalog({
           accountId: readAccountId(body),
           keyword: body.keyword,
           category: body.category,
@@ -264,19 +264,19 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/catalog/refine') {
         const body = await readBody(req);
-        const r = await domain.refineCatalog({
+        const r = await services.catalog.refineCatalog({
           accountId: readAccountId(body), filters: body.filters || {}, sortBy: body.sortBy,
         });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/add-local') {
         const body = await readBody(req);
-        const r = await domain.addToLocal({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.catalog.addToLocal({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/import') {
         const body = await readBody(req);
-        const r = await domain.importIds({
+        const r = await services.catalog.importIds({
           accountId: readAccountId(body),
           text: body.text,
           target: body.target === 'fixed' ? 'fixed' : 'local',
@@ -287,79 +287,79 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/catalog/fixed/add') {
         const body = await readBody(req);
-        const r = await domain.addFixedOne({ accountId: readAccountId(body), relItemId: body.relItemId });
+        const r = await services.catalog.addFixedOne({ accountId: readAccountId(body), relItemId: body.relItemId });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/fixed/delete') {
         const body = await readBody(req);
-        const r = await domain.deleteFixed({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.catalog.deleteFixed({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/local/delete') {
         const body = await readBody(req);
-        const r = await domain.deleteLocal({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.catalog.deleteLocal({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/local/clear') {
         const body = await readBody(req);
-        const r = await domain.clearLocal({ accountId: readAccountId(body), confirm: body.confirm === true });
+        const r = await services.catalog.clearLocal({ accountId: readAccountId(body), confirm: body.confirm === true });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/retry-auth') {
         const body = await readBody(req);
-        const r = await domain.retryAuth({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.catalog.retryAuth({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/catalog/mark-auth') {
         const body = await readBody(req);
-        const r = await domain.markAuthBlocked({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.catalog.markAuthBlocked({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
 
       // ---------- S2：货架与小黄车（C8–C12） ----------
       if (req.method === 'POST' && p === '/api/live/probe') {
         const body = await readBody(req);
-        const r = await domain.probeLive({ accountId: readAccountId(body) });
+        const r = await services.cart.probeLive({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/live/clear') {
         const body = await readBody(req);
-        const r = await domain.clearLive({ accountId: readAccountId(body) });
+        const r = await services.cart.clearLive({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/cart/shelve') {
         const body = await readBody(req);
-        const r = await domain.shelveItems({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.cart.shelveItems({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'GET' && p === '/api/cart') {
         const accountId = url.searchParams.get('account') || '';
-        const r = await domain.readCart({ accountId });
+        const r = await services.cart.readCart({ accountId });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/cart/add') {
         const body = await readBody(req);
-        const r = await domain.addToCart({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.cart.addToCart({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/cart/remove') {
         const body = await readBody(req);
-        const r = await domain.removeFromCart({ accountId: readAccountId(body), ids: body.ids });
+        const r = await services.cart.removeFromCart({ accountId: readAccountId(body), ids: body.ids });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/cart/explain') {
         const body = await readBody(req);
-        const r = await domain.explainItem({ accountId: readAccountId(body), relItemId: body.relItemId });
+        const r = await services.cart.explainItem({ accountId: readAccountId(body), relItemId: body.relItemId });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/cart/explaining') {
         const body = await readBody(req);
-        const r = await domain.readExplaining({ accountId: readAccountId(body) });
+        const r = await services.cart.readExplaining({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/cart/settle') {
         const body = await readBody(req);
-        const r = await domain.settleCart({
+        const r = await services.cart.settleCart({
           accountId: readAccountId(body),
           exemptIds: body.exemptIds,
           dryRun: body.dryRun === true,
@@ -383,26 +383,26 @@ export async function start(context) {
       // ---------- E1/E3/E4/E6：讲解轮换 ----------
       if (req.method === 'GET' && p === '/api/rotation') {
         const accountId = url.searchParams.get('account') || '';
-        return sendJson(res, 200, { ok: true, data: { view: domain.rotationView(accountId) } });
+        return sendJson(res, 200, { ok: true, data: { view: services.rotation.rotationView(accountId) } });
       }
       if (req.method === 'POST' && p === '/api/rotation/start') {
         const body = await readBody(req);
-        const r = await domain.startRotation({ accountId: readAccountId(body) });
+        const r = await services.rotation.startRotation({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/rotation/pause') {
         const body = await readBody(req);
-        const r = await domain.pauseRotation({ accountId: readAccountId(body) });
+        const r = await services.rotation.pauseRotation({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/rotation/resume') {
         const body = await readBody(req);
-        const r = await domain.resumeRotation({ accountId: readAccountId(body) });
+        const r = await services.rotation.resumeRotation({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/rotation/stop') {
         const body = await readBody(req);
-        const r = await domain.stopRotation({ accountId: readAccountId(body), reason: String(body.reason || '用户停止') });
+        const r = await services.rotation.stopRotation({ accountId: readAccountId(body), reason: String(body.reason || '用户停止') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       // ---------- D 组：自动采集与自动补上架 ----------
@@ -412,16 +412,16 @@ export async function start(context) {
         return sendJson(res, 200, {
           ok: true,
           data: {
-            view: domain.collectionView(accountId),
-            meta: domain.collectionMeta(),
-            backlog: domain.backlogView(accountId),
-            backlogMeta: domain.backlogMeta(),
+            view: services.collection.collectionView(accountId),
+            meta: services.collection.collectionMeta(),
+            backlog: services.backlog.backlogView(accountId),
+            backlogMeta: services.backlog.backlogMeta(),
           },
         });
       }
       if (req.method === 'POST' && p === '/api/collection/keywords/add') {
         const body = await readBody(req);
-        const r = await domain.addKeywords({
+        const r = await services.collection.addKeywords({
           accountId: readAccountId(body),
           text: body.text,
           keywords: Array.isArray(body.keywords) ? body.keywords : null,
@@ -430,12 +430,12 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/collection/keywords/remove') {
         const body = await readBody(req);
-        const r = await domain.removeKeyword({ accountId: readAccountId(body), keyword: body.keyword });
+        const r = await services.collection.removeKeyword({ accountId: readAccountId(body), keyword: body.keyword });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/collection/start') {
         const body = await readBody(req);
-        const r = await domain.startCollection({
+        const r = await services.collection.startCollection({
           accountId: readAccountId(body),
           hours: body.hours === undefined ? undefined : body.hours,
           preset: body.preset === undefined ? 'off' : body.preset,
@@ -444,22 +444,22 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/collection/pause') {
         const body = await readBody(req);
-        const r = await domain.pauseCollection({ accountId: readAccountId(body) });
+        const r = await services.collection.pauseCollection({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/collection/resume') {
         const body = await readBody(req);
-        const r = await domain.resumeCollection({ accountId: readAccountId(body) });
+        const r = await services.collection.resumeCollection({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/collection/stop') {
         const body = await readBody(req);
-        const r = await domain.stopCollection({ accountId: readAccountId(body), reason: String(body.reason || '用户停止采集') });
+        const r = await services.collection.stopCollection({ accountId: readAccountId(body), reason: String(body.reason || '用户停止采集') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/backlog/start') {
         const body = await readBody(req);
-        const r = await domain.startBacklog({
+        const r = await services.backlog.startBacklog({
           accountId: readAccountId(body),
           intervalMs: body.intervalMs === undefined ? undefined : body.intervalMs,
         });
@@ -467,17 +467,17 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/backlog/pause') {
         const body = await readBody(req);
-        const r = await domain.pauseBacklog({ accountId: readAccountId(body) });
+        const r = await services.backlog.pauseBacklog({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/backlog/resume') {
         const body = await readBody(req);
-        const r = await domain.resumeBacklog({ accountId: readAccountId(body) });
+        const r = await services.backlog.resumeBacklog({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/backlog/stop') {
         const body = await readBody(req);
-        const r = await domain.stopBacklog({ accountId: readAccountId(body), reason: String(body.reason || '用户停止补上架') });
+        const r = await services.backlog.stopBacklog({ accountId: readAccountId(body), reason: String(body.reason || '用户停止补上架') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       // ---------- E2：整批换车（长驻任务，非幂等写最密集的一条） ----------
@@ -485,12 +485,12 @@ export async function start(context) {
         const accountId = url.searchParams.get('account') || '';
         return sendJson(res, 200, {
           ok: true,
-          data: { view: domain.rebatchView(accountId), meta: domain.rebatchMeta() },
+          data: { view: services.rebatch.rebatchView(accountId), meta: services.rebatch.rebatchMeta() },
         });
       }
       if (req.method === 'POST' && p === '/api/rebatch/start') {
         const body = await readBody(req);
-        const r = await domain.startRebatch({
+        const r = await services.rebatch.startRebatch({
           accountId: readAccountId(body),
           batchSize: body.batchSize === undefined ? undefined : body.batchSize,
           batchIntervalMs: body.batchIntervalMs === undefined ? undefined : body.batchIntervalMs,
@@ -500,17 +500,17 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/rebatch/pause') {
         const body = await readBody(req);
-        const r = await domain.pauseRebatch({ accountId: readAccountId(body) });
+        const r = await services.rebatch.pauseRebatch({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/rebatch/resume') {
         const body = await readBody(req);
-        const r = await domain.resumeRebatch({ accountId: readAccountId(body) });
+        const r = await services.rebatch.resumeRebatch({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/rebatch/stop') {
         const body = await readBody(req);
-        const r = await domain.stopRebatch({ accountId: readAccountId(body), reason: String(body.reason || '用户停止换车') });
+        const r = await services.rebatch.stopRebatch({ accountId: readAccountId(body), reason: String(body.reason || '用户停止换车') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       // ---------- E5：备货（常驻；与自动补上架互斥地负责上架） ----------
@@ -519,15 +519,15 @@ export async function start(context) {
         return sendJson(res, 200, {
           ok: true,
           data: {
-            view: domain.stockView(accountId),
-            meta: domain.stockMeta(),
+            view: services.stock.stockView(accountId),
+            meta: services.stock.stockMeta(),
             owner: domain.shelfOwnerView(accountId),
           },
         });
       }
       if (req.method === 'POST' && p === '/api/stock/start') {
         const body = await readBody(req);
-        const r = await domain.startStock({
+        const r = await services.stock.startStock({
           accountId: readAccountId(body),
           keyword: body.keyword,
           need: body.need === undefined ? undefined : body.need,
@@ -537,12 +537,12 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/stock/pause') {
         const body = await readBody(req);
-        const r = await domain.pauseStock({ accountId: readAccountId(body) });
+        const r = await services.stock.pauseStock({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/stock/resume') {
         const body = await readBody(req);
-        const r = await domain.resumeStock({
+        const r = await services.stock.resumeStock({
           accountId: readAccountId(body),
           keyword: body.keyword,
         });
@@ -550,23 +550,23 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/stock/stop') {
         const body = await readBody(req);
-        const r = await domain.stopStock({ accountId: readAccountId(body), reason: String(body.reason || '用户停止备货') });
+        const r = await services.stock.stopStock({ accountId: readAccountId(body), reason: String(body.reason || '用户停止备货') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       // ---------- F 组：跟播互动（弹幕/回复/场控/关键词库/手填ID） ----------
       if (req.method === 'GET' && p === '/api/follow/replies') {
         const accountId = url.searchParams.get('account') || '';
-        const r = domain.listKeywordReplies({ accountId });
+        const r = services.follow.listKeywordReplies({ accountId });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/replies/add') {
         const body = await readBody(req);
-        const r = await domain.addKeywordReply({ accountId: readAccountId(body), keyword: body.keyword, replyContent: body.replyContent });
+        const r = await services.follow.addKeywordReply({ accountId: readAccountId(body), keyword: body.keyword, replyContent: body.replyContent });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/replies/import') {
         const body = await readBody(req);
-        const r = await domain.importKeywordReplies({ accountId: readAccountId(body), text: String(body.text || '') });
+        const r = await services.follow.importKeywordReplies({ accountId: readAccountId(body), text: String(body.text || '') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/replies/update') {
@@ -574,70 +574,70 @@ export async function start(context) {
         const patch = {};
         if (body.replyContent !== undefined) patch.replyContent = body.replyContent;
         if (body.enabled !== undefined) patch.enabled = body.enabled;
-        const r = await domain.updateKeywordReply({ accountId: readAccountId(body), id: body.id, ...patch });
+        const r = await services.follow.updateKeywordReply({ accountId: readAccountId(body), id: body.id, ...patch });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/replies/delete') {
         const body = await readBody(req);
-        const r = await domain.deleteKeywordReply({ accountId: readAccountId(body), id: body.id });
+        const r = await services.follow.deleteKeywordReply({ accountId: readAccountId(body), id: body.id });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/replies/toggle') {
         const body = await readBody(req);
-        const r = await domain.toggleKeywordReply({ accountId: readAccountId(body), id: body.id, enabled: Boolean(body.enabled) });
+        const r = await services.follow.toggleKeywordReply({ accountId: readAccountId(body), id: body.id, enabled: Boolean(body.enabled) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'GET' && p === '/api/follow/field-msgs') {
         const accountId = url.searchParams.get('account') || '';
-        const r = domain.listFieldMsgs({ accountId });
+        const r = services.follow.listFieldMsgs({ accountId });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/field-msgs/save') {
         const body = await readBody(req);
-        const r = await domain.saveFieldMsgs({ accountId: readAccountId(body), text: String(body.text || '') });
+        const r = await services.follow.saveFieldMsgs({ accountId: readAccountId(body), text: String(body.text || '') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/live/ensure') {
         const body = await readBody(req);
-        const r = await domain.ensureLiveId({ accountId: readAccountId(body), liveId: String(body.liveId || '') });
+        const r = await services.accounts.ensureLiveId({ accountId: readAccountId(body), liveId: String(body.liveId || '') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/reply/manual') {
         const body = await readBody(req);
-        const r = await domain.sendManualReply({ accountId: readAccountId(body), commentId: String(body.commentId || ''), content: String(body.content || '') });
+        const r = await services.follow.sendManualReply({ accountId: readAccountId(body), commentId: String(body.commentId || ''), content: String(body.content || '') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'GET' && p === '/api/follow/danmaku') {
         const accountId = url.searchParams.get('account') || '';
-        return sendJson(res, 200, { ok: true, data: domain.danmakuView(accountId) });
+        return sendJson(res, 200, { ok: true, data: services.danmaku.danmakuView(accountId) });
       }
       if (req.method === 'POST' && p === '/api/follow/danmaku/start') {
         const body = await readBody(req);
-        const r = await domain.startDanmaku({ accountId: readAccountId(body) });
+        const r = await services.danmaku.startDanmaku({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/danmaku/pause') {
         const body = await readBody(req);
-        const r = await domain.pauseDanmaku({ accountId: readAccountId(body), reason: String(body.reason || '用户暂停') });
+        const r = await services.danmaku.pauseDanmaku({ accountId: readAccountId(body), reason: String(body.reason || '用户暂停') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/danmaku/resume') {
         const body = await readBody(req);
-        const r = await domain.resumeDanmaku({ accountId: readAccountId(body) });
+        const r = await services.danmaku.resumeDanmaku({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/danmaku/stop') {
         const body = await readBody(req);
-        const r = await domain.stopDanmaku({ accountId: readAccountId(body), reason: String(body.reason || '用户停止') });
+        const r = await services.danmaku.stopDanmaku({ accountId: readAccountId(body), reason: String(body.reason || '用户停止') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'GET' && p === '/api/follow/field-control') {
         const accountId = url.searchParams.get('account') || '';
-        return sendJson(res, 200, { ok: true, data: domain.fieldControlView(accountId) });
+        return sendJson(res, 200, { ok: true, data: services.follow.fieldControlView(accountId) });
       }
       if (req.method === 'POST' && p === '/api/follow/field-control/start') {
         const body = await readBody(req);
-        const r = await domain.startFieldControl({
+        const r = await services.follow.startFieldControl({
           accountId: readAccountId(body),
           // 只在用户真的填了值时透传；没填交给领域层用默认 15s。
           ...(body.intervalMs === undefined || body.intervalMs === '' ? {} : { intervalMs: body.intervalMs }),
@@ -646,17 +646,17 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/follow/field-control/pause') {
         const body = await readBody(req);
-        const r = await domain.pauseFieldControl({ accountId: readAccountId(body), reason: String(body.reason || '用户暂停') });
+        const r = await services.follow.pauseFieldControl({ accountId: readAccountId(body), reason: String(body.reason || '用户暂停') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/field-control/resume') {
         const body = await readBody(req);
-        const r = await domain.resumeFieldControl({ accountId: readAccountId(body) });
+        const r = await services.follow.resumeFieldControl({ accountId: readAccountId(body) });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/field-control/stop') {
         const body = await readBody(req);
-        const r = await domain.stopFieldControl({ accountId: readAccountId(body), reason: String(body.reason || '用户停止') });
+        const r = await services.follow.stopFieldControl({ accountId: readAccountId(body), reason: String(body.reason || '用户停止') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'GET' && p === '/api/health') {
@@ -698,7 +698,8 @@ export async function start(context) {
     explainTooFastLimit: context.explainTooFastLimit,
     rotationTimers: context.rotationTimers,
   });
-  await domain.init();
+  const services = domain.services;
+  await services.accounts.init();
 
   const requestedHost = listen.host || '127.0.0.1';
   const host = requestedHost === '0.0.0.0' || requestedHost === '::' ? '127.0.0.1' : requestedHost;
@@ -711,7 +712,7 @@ export async function start(context) {
       server.listen(listen.port, host, () => { server.off('error', onError); resolve(); });
     });
   } catch (e) {
-    try { await domain.dispose(); } catch {}
+    try { await services.lifecycle.dispose(); } catch {}
     throw e;
   }
   log.info('miniapp.kuaishou.listening', { port: server.address()?.port });
@@ -722,7 +723,7 @@ export async function start(context) {
   const dispose = async () => {
     if (disposed) return;
     disposed = true;
-    try { domain.cancelAuthorize(); } catch {}
+    try { services.accounts.cancelAuthorize(); } catch {}
     signal?.removeEventListener?.('abort', onAbort);
     const closed = new Promise((resolve) => server.close(() => resolve()));
     for (const res of clients) { try { res.end(); } catch {} }
@@ -731,7 +732,7 @@ export async function start(context) {
     await Promise.race([Promise.all([...pending]), delay(1500)]);
     try { server.closeAllConnections?.(); } catch {}
     await Promise.race([closed, delay(500)]);
-    await domain.dispose();
+    await services.lifecycle.dispose();
     log.info('miniapp.kuaishou.disposed');
   };
   const onAbort = () => { void dispose(); };

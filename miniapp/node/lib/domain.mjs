@@ -253,7 +253,7 @@ export class LiveAssistantDomain {
       getState: () => this.state,
       jobs: this.jobs,
       persist: () => { void this.#persist(); },
-      snapshotTasks: () => this.snapshot().tasks,
+      snapshotTasks: () => this.#accountsService.snapshot().tasks,
       maskAccount: maskAccountLabel,
       maxTasks: MAX_TASKS,
       resolveEntry: {
@@ -352,8 +352,8 @@ export class LiveAssistantDomain {
       getPersistQueue: () => self.persistQueue,
     });
     this.#unregisterNotifier = this.notifier.register((accountId) => this.#accountsService.onSessionInvalid(accountId));
-    this.#catalogService = createCatalogService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), emit: (...args) => self.emit(...args), importSleep: self.importSleep, importThrottleMs: self.importThrottleMs, log: (...args) => self.#log(...args), now: self.now, registerAbort: (id, fn) => self.registerAbort(id, fn), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.runExclusive(id, label, fn), searchStates: self.searchStates });
-    this.#cartService = createCartService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), ensureLiveId: (id, client) => self.#ensureLiveId(id, client), explainSleep: self.explainSleep, explainThrottleFor: (id) => self.#explainThrottleFor(id), liveSessions: self.liveSessions, liveView: (id) => self.#liveView(id), log: (...args) => self.#log(...args), now: self.now, recordCartAdded: (id, n) => self.recordCartAdded(id, n), recordExplained: (id, item) => self.recordExplained(id, item), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.runExclusive(id, label, fn), snapshotTrackerFor: (id) => self.#snapshotTrackerFor(id), stats: self.stats });
+    this.#catalogService = createCatalogService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), emit: (...args) => self.emit(...args), importSleep: self.importSleep, importThrottleMs: self.importThrottleMs, log: (...args) => self.#log(...args), now: self.now, registerAbort: (id, fn) => self.#accountsService.registerAbort(id, fn), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.#accountsService.runExclusive(id, label, fn), searchStates: self.searchStates });
+    this.#cartService = createCartService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), ensureLiveId: (id, client) => self.#ensureLiveId(id, client), explainSleep: self.explainSleep, explainThrottleFor: (id) => self.#explainThrottleFor(id), liveSessions: self.liveSessions, liveView: (id) => self.#liveView(id), log: (...args) => self.#log(...args), now: self.now, recordCartAdded: (id, n) => self.recordCartAdded(id, n), recordExplained: (id, item) => self.recordExplained(id, item), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.#accountsService.runExclusive(id, label, fn), snapshotTrackerFor: (id) => self.#snapshotTrackerFor(id), stats: self.stats });
     this.#rotationService = createRotationService({
       requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
       ensureLiveId: (id, client) => self.#ensureLiveId(id, client), explainThrottleFor: (id) => self.#explainThrottleFor(id),
@@ -368,7 +368,7 @@ export class LiveAssistantDomain {
       log: (...args) => self.#log(...args), emit: (...args) => self.emit(...args),
       clientFactory: (...args) => self.clientFactory(...args), now: (...args) => self.now(...args), jobView: (k, id) => self.jobView(k, id),
       collectionEntry: (id) => self.#collectionEntry(id), collections: self.collections,
-      backlogView: (id) => self.backlogView(id), stopCollectionOffline: (id, msg) => self.#stopCollectionOffline(id, msg),
+      backlogView: (id) => self.#backlogService.backlogView(id), stopCollectionOffline: (id, msg) => self.#stopCollectionOffline(id, msg),
       notifier: self.notifier, catalog: self.catalog, collectionStore: self.collectionStore, jobs: self.jobs, jobsRuntime: self.jobsRuntime,
       collectionHours: self.collectionHours, collectionMaxEmptyRounds: self.collectionMaxEmptyRounds, collectionMaxErrors: self.collectionMaxErrors,
       collectionPagesPerGroup: self.collectionPagesPerGroup, collectionRhythm: self.collectionRhythm, collectionSleep: self.collectionSleep,
@@ -428,6 +428,42 @@ export class LiveAssistantDomain {
       logs: self.logs, statsStore: self.stats, find: (id) => self.#find(id),
       accounts: () => self.state.accounts, log: (...args) => self.#log(...args), now: self.now,
     });
+
+    // 服务注册表：server 与测试从这里直取服务，domain 不再保留纯转发门面。
+    // 服务实例就是上面注入时创建的那些，状态与 domain 共享同一份。
+    this.services = {
+      accounts: this.#accountsService, catalog: this.#catalogService, cart: this.#cartService,
+      rotation: this.#rotationService, collection: this.#collectionService,
+      backlog: this.#backlogService, rebatch: this.#rebatchService, stock: this.#stockService,
+      follow: this.#followService, danmaku: this.#danmakuService, logs: this.#logsService,
+      lifecycle: this.#lifecycleService,
+    };
+
+    // 门面兼容层：测试与少量遗留调用仍走 domain.<method>()。这里用统一映射
+    // 动态挂到实例上，不逐个写方法（省行数）；转发目标就是上面注册的那批服务
+    // 实例，与 server 直调的是同一份，不复制状态。
+    const FACADE = {
+      accounts: 'init find sessionInvalidList snapshot accountView runExclusive openBackend authorize importCookies cancelAuthorize checkAccount checkAll removeAccount ensureLiveId registerAbort stopAccount',
+      logs: 'exportLogs recentLogs logAccounts accountStats',
+      catalog: 'searchCatalog refineCatalog addToLocal importIds addFixedOne listCatalog deleteLocal clearLocal deleteFixed retryAuth markAuthBlocked',
+      cart: 'probeLive clearLive shelveItems readCart addToCart removeFromCart explainItem readExplaining settleCart',
+      rotation: 'rotationView startRotation pauseRotation resumeRotation stopRotation rotationTick',
+      collection: 'collectionView collectionMeta listKeywords addKeywords removeKeyword startCollection pauseCollection resumeCollection stopCollection collectionTick',
+      backlog: 'backlogView backlogMeta startBacklog pauseBacklog resumeBacklog stopBacklog backlogTick',
+      rebatch: 'rebatchView rebatchMeta startRebatch pauseRebatch resumeRebatch stopRebatch rebatchTick',
+      stock: 'stockView stockMeta startStock pauseStock resumeStock stopStock stockTick',
+      follow: 'listKeywordReplies addKeywordReply importKeywordReplies updateKeywordReply deleteKeywordReply toggleKeywordReply listFieldMsgs saveFieldMsgs sendManualReply fieldControlView startFieldControl pauseFieldControl resumeFieldControl stopFieldControl fieldControlTick',
+      danmaku: 'danmakuView startDanmaku pauseDanmaku resumeDanmaku stopDanmaku',
+      lifecycle: 'dispose',
+    };
+    for (const [svc, names] of Object.entries(FACADE)) {
+      for (const name of names.split(' ')) {
+        this[name] = (...args) => this.services[svc][name](...args);
+      }
+    }
+    // init 原门面返回 this（domain 实例），保持这个细节。
+    this.init = async () => { await this.services.accounts.init(); return this; };
+
   }
 
   #log(accountId, level, kind, message, fields) {
@@ -442,43 +478,7 @@ export class LiveAssistantDomain {
     return next;
   }
 
-  async init() { await this.#accountsService.init(); return this; }
-
   #find(accountId) { return this.#accountsService.find(accountId); }
-
-  sessionInvalidList() { return this.#accountsService.sessionInvalidList(); }
-
-  snapshot() { return this.#accountsService.snapshot(); }
-
-  async accountView(accountId) { return this.#accountsService.accountView(accountId); }
-
-  async runExclusive(...args) { return this.#accountsService.runExclusive(...args); }
-
-  async openBackend(...args) { return this.#accountsService.openBackend(...args); }
-
-  async authorize(...args) { return this.#accountsService.authorize(...args); }
-
-  async importCookies(...args) { return this.#accountsService.importCookies(...args); }
-
-  async cancelAuthorize() { return this.#accountsService.cancelAuthorize(); }
-
-  async checkAccount(...args) { return this.#accountsService.checkAccount(...args); }
-
-  async checkAll() { return this.#accountsService.checkAll(); }
-
-  async exportLogs(accountId) { return this.#logsService.exportLogs(accountId); }
-
-  // ---------- 账号删除 ----------
-
-  async removeAccount(...args) { return this.#accountsService.removeAccount(...args); }
-
-  registerAbort(...args) { return this.#accountsService.registerAbort(...args); }
-
-  async stopAccount(...args) { return this.#accountsService.stopAccount(...args); }
-
-  async recentLogs(accountId, limit = 200) { return this.#logsService.recentLogs(accountId, limit); }
-  async logAccounts() { return this.#logsService.logAccounts(); }
-  async accountStats(accountId) { return this.#logsService.accountStats(accountId); }
 
   async startRound(accountId) {
     const id = String(accountId);
@@ -522,26 +522,6 @@ export class LiveAssistantDomain {
     const cookies = await this.secrets.load(id);
     return Array.isArray(cookies) && cookies.length ? cookies : null;
   }
-
-  async searchCatalog(params = {}) { return this.#catalogService.searchCatalog(params); }
-  async refineCatalog({ accountId, filters = {}, sortBy = 'platform' } = {}) { return this.#catalogService.refineCatalog({ accountId, filters, sortBy }); }
-  async addToLocal({ accountId, ids = [] } = {}) { return this.#catalogService.addToLocal({ accountId, ids }); }
-  async importIds({ accountId, text = '', target = 'local', mode = 'link', throttleMs = null } = {}) { return this.#catalogService.importIds({ accountId, text, target, mode, throttleMs }); }
-  async addFixedOne({ accountId, relItemId = '' } = {}) { return this.#catalogService.addFixedOne({ accountId, relItemId }); }
-  async listCatalog({ accountId } = {}) { return this.#catalogService.listCatalog({ accountId }); }
-  async deleteLocal({ accountId, ids = [] } = {}) { return this.#catalogService.deleteLocal({ accountId, ids }); }
-  async clearLocal({ accountId, confirm = false } = {}) { return this.#catalogService.clearLocal({ accountId, confirm }); }
-  async deleteFixed({ accountId, ids = [] } = {}) { return this.#catalogService.deleteFixed({ accountId, ids }); }
-  async retryAuth({ accountId, ids = [] } = {}) { return this.#catalogService.retryAuth({ accountId, ids }); }
-  async markAuthBlocked({ accountId, ids = [] } = {}) { return this.#catalogService.markAuthBlocked({ accountId, ids }); }
-
-  // ---------- C8–C12：货架、小黄车、讲解、读车与成交 ----------
-  //
-  // 这一段的每个写操作都必须回答同一个问题：「平台到底执行了没有？」
-  //   - 加货架：平台没给明确结果 -> unknown，**不再发写请求**（见 shelf-service）；
-  //   - 上车/下车：没拿到确认 -> 只读回查，绝不重发 cart_modify（见 cart-service）；
-  //   - 讲解：21 视为已在讲（成功），120103005 才允许退避重试一次。
-  // 读车失败时整轮跳过结算——这条护栏写在 settlementGate 里，只此一处。
 
   #explainThrottleFor(id) {
     if (!this.explainThrottles.has(id)) {
@@ -598,15 +578,6 @@ export class LiveAssistantDomain {
    * B1：探测当前直播间（开播后平台有几十秒延迟，所以给出可读引导）。
    * 只读操作，但探测结果决定后续写操作的目标，因此也走账号单例。
    */
-  async probeLive({ accountId } = {}) { return this.#cartService.probeLive({ accountId }); }
-  async clearLive({ accountId } = {}) { return this.#cartService.clearLive({ accountId }); }
-  async shelveItems({ accountId, ids = [] } = {}) { return this.#cartService.shelveItems({ accountId, ids }); }
-  async readCart({ accountId } = {}) { return this.#cartService.readCart({ accountId }); }
-  async addToCart({ accountId, ids = [] } = {}) { return this.#cartService.addToCart({ accountId, ids }); }
-  async removeFromCart({ accountId, ids = [] } = {}) { return this.#cartService.removeFromCart({ accountId, ids }); }
-  async explainItem({ accountId, relItemId = '' } = {}) { return this.#cartService.explainItem({ accountId, relItemId }); }
-  async readExplaining({ accountId } = {}) { return this.#cartService.readExplaining({ accountId }); }
-  async settleCart({ accountId, exemptIds = [], dryRun = false } = {}) { return this.#cartService.settleCart({ accountId, exemptIds, dryRun }); }
   #rotationEntry(accountId) {
     return this.rotations.get(String(accountId)) || null;
   }
@@ -638,40 +609,40 @@ export class LiveAssistantDomain {
     for (const rec of this.jobs.list()) {
       if (rec.status !== JOB_STATUS.RUNNING || !rec.windowBound) continue;
       if (rec.kind === JOB_KINDS.rotation.kind) {
-        const out = await this.pauseRotation({ accountId: rec.accountId, reason: message, reasonCode: reason });
+        const out = await this.#rotationService.pauseRotation({ accountId: rec.accountId, reason: message, reasonCode: reason });
         if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
         continue;
       }
       if (rec.kind === JOB_KINDS.rebatch.kind) {
-        const out = await this.pauseRebatch({ accountId: rec.accountId, reason: message, reasonCode: reason });
+        const out = await this.#rebatchService.pauseRebatch({ accountId: rec.accountId, reason: message, reasonCode: reason });
         if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
         continue;
       }
       if (rec.kind === JOB_KINDS.stock.kind) {
-        const out = await this.pauseStock({ accountId: rec.accountId, reason: message, reasonCode: reason });
+        const out = await this.#stockService.pauseStock({ accountId: rec.accountId, reason: message, reasonCode: reason });
         if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
         continue;
       }
       // 采集与补上架：必须真的摘掉定时器、放掉账号锁，只写台账不摘定时器就是「假暂停」——
       // 界面显示已暂停，后台还在对着平台发请求。
       if (rec.kind === JOB_KINDS.collection.kind) {
-        const out = await this.pauseCollection({ accountId: rec.accountId, reason: message, reasonCode: reason });
+        const out = await this.#collectionService.pauseCollection({ accountId: rec.accountId, reason: message, reasonCode: reason });
         if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
         continue;
       }
       if (rec.kind === JOB_KINDS.backlog.kind) {
-        const out = await this.pauseBacklog({ accountId: rec.accountId, reason: message, reasonCode: reason });
+        const out = await this.#backlogService.pauseBacklog({ accountId: rec.accountId, reason: message, reasonCode: reason });
         if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
         continue;
       }
       // 跟播：弹幕监听与场控必须真的停掉轮询/摘掉定时器，不能只写台账假装暂停。
       if (rec.kind === JOB_KINDS.danmaku.kind) {
-        const out = await this.pauseDanmaku({ accountId: rec.accountId, reason: message, reasonCode: reason });
+        const out = await this.#danmakuService.pauseDanmaku({ accountId: rec.accountId, reason: message, reasonCode: reason });
         if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
         continue;
       }
       if (rec.kind === JOB_KINDS.field_control.kind) {
-        const out = await this.pauseFieldControl({ accountId: rec.accountId, reason: message, reasonCode: reason });
+        const out = await this.#followService.pauseFieldControl({ accountId: rec.accountId, reason: message, reasonCode: reason });
         if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
         continue;
       }
@@ -682,29 +653,6 @@ export class LiveAssistantDomain {
     return { paused: paused.length, jobs: this.jobViews() };
   }
 
-  rotationView(accountId) { return this.#rotationService.rotationView(accountId); }
-
-  async startRotation({ accountId } = {}) { return this.#rotationService.startRotation({ accountId }); }
-
-  async pauseRotation({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#rotationService.pauseRotation({ accountId, reason, reasonCode }); }
-
-  async resumeRotation({ accountId } = {}) { return this.#rotationService.resumeRotation({ accountId }); }
-
-  async stopRotation({ accountId, reason = '用户停止' } = {}) { return this.#rotationService.stopRotation({ accountId, reason }); }
-
-  async rotationTick({ accountId } = {}) { return this.#rotationService.rotationTick({ accountId }); }
-
-  // ---------- D 组：自动采集与自动补上架 ----------
-  //
-  // 这两类任务与讲解轮换共用同一套生命周期契约（jobs.mjs）与同一把账号锁：
-  //   - 启动 / 暂停 / 恢复 / 停止都落台账，界面读到的就是磁盘上的；
-  //   - 每拍把游标整体写一遍，进程被杀最多丢「正在飞的那一拍」；
-  //   - 恢复前先只读对账（登录态 + 本地关键词/积压），对不上就保持暂停、零写入；
-  //   - 同一账号同时只允许一条任务链：采集与轮换抢同一把锁，冲突给可读原因。
-  //
-  // 采集只读平台（搜索）与写本地库；补上架是真实写操作（加推广货架）。
-  // 两者的写入口都不在这里新开：加货架走既有的三态服务层与本地库回写口径。
-
   #collectionEntry(accountId) {
     return this.collections.get(String(accountId)) || null;
   }
@@ -713,31 +661,6 @@ export class LiveAssistantDomain {
     return this.backlogs.get(String(accountId)) || null;
   }
 
-  collectionMeta() { return this.#collectionService.collectionMeta(); }
-
-  backlogMeta() { return this.#backlogService.backlogMeta(); }
-
-  collectionView(accountId) { return this.#collectionService.collectionView(accountId); }
-
-  backlogView(accountId) { return this.#backlogService.backlogView(accountId); }
-
-  // ---------- D1：关键词库 ----------
-
-  async listKeywords({ accountId } = {}) { return this.#collectionService.listKeywords({ accountId }); }
-
-  async addKeywords({ accountId, text = '', keywords = null } = {}) { return this.#collectionService.addKeywords({ accountId, text, keywords }); }
-
-  async removeKeyword({ accountId, keyword = '' } = {}) { return this.#collectionService.removeKeyword({ accountId, keyword }); }
-
-  async startCollection({ accountId, hours = undefined, preset = PRESET.OFF } = {}) { return this.#collectionService.startCollection({ accountId, hours, preset }); }
-
-  async pauseCollection({ accountId, reason = '用户暂停采集', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#collectionService.pauseCollection({ accountId, reason, reasonCode }); }
-
-  async resumeCollection({ accountId } = {}) { return this.#collectionService.resumeCollection({ accountId }); }
-
-  async stopCollection({ accountId, reason = '用户停止采集' } = {}) { return this.#collectionService.stopCollection({ accountId, reason }); }
-
-  /** 登录态失效：按「停线」处理（终态），与轮换同一条通道。 */
   async #stopCollectionOffline(id, message) {
     const entry = this.#collectionEntry(id);
     if (entry) {
@@ -816,27 +739,6 @@ export class LiveAssistantDomain {
     }
   }
 
-  async collectionTick({ accountId } = {}) { return this.#collectionService.collectionTick({ accountId }); }
-
-  async startBacklog({ accountId, intervalMs = undefined } = {}) { return this.#backlogService.startBacklog({ accountId, intervalMs }); }
-
-  async pauseBacklog({ accountId, reason = '用户暂停补上架', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#backlogService.pauseBacklog({ accountId, reason, reasonCode }); }
-
-  async resumeBacklog({ accountId } = {}) { return this.#backlogService.resumeBacklog({ accountId }); }
-
-  async stopBacklog({ accountId, reason = '用户停止补上架' } = {}) { return this.#backlogService.stopBacklog({ accountId, reason }); }
-
-  async backlogTick({ accountId } = {}) { return this.#backlogService.backlogTick({ accountId }); }
-
-  // ---------- E2：整批换车（长驻任务） ----------
-  //
-  // 与讲解轮换（E3）的区别：轮换改的是「讲哪一件」，换车改的是「车上有哪一批货」。
-  // 后者全是非幂等写（下车 / 上车），所以它的生命周期比轮换更保守：
-  //   - 开始前必须读到车（读不到就不知道车上有什么，绝不能开始写）；
-  //   - 每一拍只做一「对」（REMOVE 一批 + 配对 ADD 一批），游标每拍落台账；
-  //   - 中途失败停在真实中间态（已下几件、已上几件、失败原因），不回滚式乱补；
-  //   - 暂停/恢复必须走台账，恢复前先只读对账，车上集合变了就按平台重建计划。
-
   #rebatchEntry(accountId) {
     return this.rebatches.get(String(accountId)) || null;
   }
@@ -845,17 +747,6 @@ export class LiveAssistantDomain {
     return this.stocks.get(String(accountId)) || null;
   }
 
-  rebatchMeta() { return this.#rebatchService.rebatchMeta(); }
-
-  stockMeta() { return this.#stockService.stockMeta(); }
-
-  /**
-   * 当前是谁在负责上架（同一账号同一时刻只能有一个）。
-   *
-   * 这不是「礼貌性提示」，而是两条线共用一个写动作时的互斥判据：备货（E5）与
-   * 自动补上架（D6）都会去挑「已入库未上架」的商品加货架，同一条被两条线各写一次，
-   * 就是两次真实写入 —— 平台那边会加两次或拒一次，而本地账只记得一次。
-   */
   #shelfOwner(id) {
     const st = this.#stockEntry(id);
     if (st && st.status === COLLECTION_STATUS.RUNNING) return SHELF_OWNER.STOCK;
@@ -870,47 +761,6 @@ export class LiveAssistantDomain {
     return { accountId: id, owner, text: shelfOwnerText(owner) };
   }
 
-  rebatchView(accountId) { return this.#rebatchService.rebatchView(accountId); }
-
-  stockView(accountId) { return this.#stockService.stockView(accountId); }
-
-  async startRebatch({ accountId, batchSize, batchIntervalMs, maxCount } = {}) { return this.#rebatchService.startRebatch({ accountId, batchSize, batchIntervalMs, maxCount }); }
-
-  async pauseRebatch({ accountId, reason = '用户暂停换车', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#rebatchService.pauseRebatch({ accountId, reason, reasonCode }); }
-
-  async resumeRebatch({ accountId } = {}) { return this.#rebatchService.resumeRebatch({ accountId }); }
-
-  async stopRebatch({ accountId, reason = '用户停止换车' } = {}) { return this.#rebatchService.stopRebatch({ accountId, reason }); }
-
-  async rebatchTick({ accountId } = {}) { return this.#rebatchService.rebatchTick({ accountId }); }
-
-  // ---------- E5：备货（长驻任务） ----------
-  //
-  // 与 D6「自动补上架」的关系（口径照搬参考实现：开着自动更换就由它备货）：
-  //   - 备货是**常驻**的：跟车与讲解一起跑，积压优先消化，再用关键词搜新品补货架；
-  //   - 自动补上架是**显式启动**的：只消化积压，一条一条来；
-  //   - 两者共用「加推广货架」这一个写动作，所以**同一账号同一时刻只允许一个**在跑
-  //     （见 #shelfOwner）。冲突时给可读原因，不静默让两条线一起写同一条商品。
-  //   - 关键词是显式参数/任务配置（不再读另一个页面的共享状态），默认取本账号关键词库的第一个。
-
-  async startStock({ accountId, keyword, need, intervalMs } = {}) { return this.#stockService.startStock({ accountId, keyword, need, intervalMs }); }
-
-  async pauseStock({ accountId, reason = '用户暂停备货', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#stockService.pauseStock({ accountId, reason, reasonCode }); }
-
-  async resumeStock({ accountId, keyword } = {}) { return this.#stockService.resumeStock({ accountId, keyword }); }
-
-  async stopStock({ accountId, reason = '用户停止备货' } = {}) { return this.#stockService.stopStock({ accountId, reason }); }
-
-  async stockTick({ accountId } = {}) { return this.#stockService.stockTick({ accountId }); }
-
-  // ---------- 生命周期 ----------
-
-  // ================= 跟播互动（F 组） =================
-  //
-  // 七项能力共用一套地基：账号单例锁、自身画像、共享节流时钟的发言发送器。
-  // 发评论是非幂等写，任何重试路径都不重发；结果未知只做只读回查，查不到标待人工确认。
-
-  /** 自身画像：cookie 身份字段（强）+ 登记昵称（弱）。cookie 从磁盘读，不落日志。 */
   async #selfProfile(id) {
     const rec = this.#find(id);
     const cookies = await this.#cookiesFor(id);
@@ -961,49 +811,11 @@ export class LiveAssistantDomain {
   }
 
   // ---------- F6：关键词回复库（落盘、去重、重启保留） ----------
-  listKeywordReplies({ accountId } = {}) { return this.#followService.listKeywordReplies({ accountId }); }
-  async addKeywordReply({ accountId, keyword = '', replyContent = '' } = {}) { return this.#followService.addKeywordReply({ accountId, keyword, replyContent }); }
-  async importKeywordReplies({ accountId, text = '' } = {}) { return this.#followService.importKeywordReplies({ accountId, text }); }
-  async updateKeywordReply({ accountId, id: kwId = '', replyContent, enabled } = {}) { return this.#followService.updateKeywordReply({ accountId, id: kwId, replyContent, enabled }); }
-  async deleteKeywordReply({ accountId, id: kwId = '' } = {}) { return this.#followService.deleteKeywordReply({ accountId, id: kwId }); }
-  async toggleKeywordReply({ accountId, id: kwId = '', enabled = true } = {}) { return this.#followService.toggleKeywordReply({ accountId, id: kwId, enabled }); }
-
-  // ---------- F4 文案：定时场控的文案表（落盘、按位置 diff） ----------
-  listFieldMsgs({ accountId } = {}) { return this.#followService.listFieldMsgs({ accountId }); }
-  async saveFieldMsgs({ accountId, text = '' } = {}) { return this.#followService.saveFieldMsgs({ accountId, text }); }
-
-  // ---------- F3：手动 @ 回复 ----------
-  async sendManualReply({ accountId, commentId = '', content = '' } = {}) { return this.#followService.sendManualReply({ accountId, commentId, content }); }
-
-  // ---------- F7：手填直播间 ID 校验（避免监听错场） ----------
-
-  /**
-   * 校验手填的直播间 ID：格式非法给可读提示；合法则以「手填值优先、探测兜底」
-   * 落这一场的 liveSessions（不落盘，跨场即失效）。ID 必须是十进制数字串。
-   */
-  async ensureLiveId(...args) { return this.#accountsService.ensureLiveId(...args); }
-
   #followSchedule(entry, tick, waitMs) {
     // 业务差异：跟播要求 entry.running 才排、不写 scheduledAt，且回调返回 tick 的 promise。
     return this.jobsRuntime.schedule(entry, waitMs, tick, {
       requireRunning: true, trackScheduledAt: false, returnTick: true,
     });
   }
-
-  danmakuView(accountId) { return this.#danmakuService.danmakuView(accountId); }
-  async startDanmaku({ accountId, pollIntervalMs = undefined } = {}) { return this.#danmakuService.startDanmaku({ accountId, pollIntervalMs }); }
-  async pauseDanmaku({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#danmakuService.pauseDanmaku({ accountId, reason, reasonCode }); }
-  async resumeDanmaku({ accountId } = {}) { return this.#danmakuService.resumeDanmaku({ accountId }); }
-  async stopDanmaku({ accountId, reason = '用户停止' } = {}) { return this.#danmakuService.stopDanmaku({ accountId, reason }); }
-
-  // ---------- F4：定时场控（长驻任务，接公共层四态） ----------
-  fieldControlView(accountId) { return this.#followService.fieldControlView(accountId); }
-  async startFieldControl({ accountId, intervalMs = undefined } = {}) { return this.#followService.startFieldControl({ accountId, intervalMs }); }
-  async pauseFieldControl({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#followService.pauseFieldControl({ accountId, reason, reasonCode }); }
-  async resumeFieldControl({ accountId } = {}) { return this.#followService.resumeFieldControl({ accountId }); }
-  async stopFieldControl({ accountId, reason = '用户停止' } = {}) { return this.#followService.stopFieldControl({ accountId, reason }); }
-  async fieldControlTick({ accountId } = {}) { return this.#followService.fieldControlTick({ accountId }); }
-
-  async dispose() { return this.#lifecycleService.dispose(); }
 
 }

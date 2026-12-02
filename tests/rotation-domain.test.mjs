@@ -76,7 +76,7 @@ const makeTimers = () => {
     /** 取最后一个待跑任务并执行它（模拟定时器到点）。 */
     async fire(domain, accountId) {
       tasks.length = 0;
-      return domain.rotationTick({ accountId });
+      return domain.services.rotation.rotationTick({ accountId });
     },
   };
 };

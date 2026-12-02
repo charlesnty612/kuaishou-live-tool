@@ -32,7 +32,7 @@ test('后台入口走本机 API，不硬编码外域、不 window.open、不 ifr
 
 test('服务端有 /api/backend/open 路由并传 which', () => {
   assert(server.includes("p === '/api/backend/open'"), '服务端缺少路由');
-  assert(server.includes('domain.openBackend('), '路由未调 domain.openBackend');
+  assert(server.includes('services.accounts.openBackend('), '路由未调 openBackend');
   assert(server.includes('which: String(body.which'), '路由未传 which');
 });
 
