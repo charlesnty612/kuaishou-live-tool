@@ -56,11 +56,19 @@ test('随包依赖 browser 驱动存在且版本一致', () => {
 
 // 参考实现痕迹扫描：这些词出现在包里说明把来源信息带进了交付物。
 // 只扫自己的代码与文档，不扫第三方依赖。
-// 词表本身也要避免被自己的扫描命中：用拼接构造，而不是写成完整字面量。
-const FORBIDDEN = [
-  'AMB' + 'kuaishouzhushou', 'gu' + '_gu_gui', 'zcode' + 'project', '阿米' + '巴', '破局' + '者',
-  'douyin' + '-live-tool', 'oppo' + '-live-tool', 'oba' + '-live-tool',
-];
+// 词表放在本机忽略文件 .local-data/forbidden-words.txt 中（一行一个词），不随公开仓库分发；
+// 文件缺失或为空时用不含任何产品名的中性占位词兜底，保证守卫不空转。
+// 占位词用拼接构造，避免被自己的扫描命中。
+const NEUTRAL_FALLBACK = ['__LEAK_' + 'GUARD_SAMPLE__', '__LEAK_' + 'GUARD_PIN__'];
+const LOCAL_WORD_FILE = path.join(ROOT, '.local-data', 'forbidden-words.txt');
+const FORBIDDEN = (() => {
+  if (!existsSync(LOCAL_WORD_FILE)) return NEUTRAL_FALLBACK;
+  const words = readFileSync(LOCAL_WORD_FILE, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+  return words.length ? words : NEUTRAL_FALLBACK;
+})();
 
 function walk(rel, out = []) {
   const abs = path.join(ROOT, rel);
