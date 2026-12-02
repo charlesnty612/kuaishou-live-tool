@@ -1,0 +1,259 @@
+const follow = {
+  account: '', selectedCommentId: '', tab: 'replies', fieldMsgsTouched: false,
+};
+
+function followAccount() { return follow.account || live.account || catalog.account || ''; }
+
+function renderFollowAccounts(data) {
+  const sel = $('follow-account');
+  const accounts = data.accounts || [];
+  const prev = sel.value || follow.account || '';
+  sel.innerHTML = accounts.map((a) => '<option value="' + escapeHtml(a.id) + '">'
+    + escapeHtml(a.nickname || a.label) + '</option>').join('')
+    || '<option value="">（先扫码添加账号）</option>';
+  const keep = accounts.some((a) => a.id === prev) ? prev : (accounts[0] ? accounts[0].id : '');
+  sel.value = keep;
+  follow.account = keep;
+}
+
+function dmStatusPill(view) {
+  const el = $('dm-state');
+  const st = view && view.status;
+  const text = st === 'running' ? '监听中' : st === 'paused' ? '已暂停' : st === 'stopped' ? '已停止' : '未开始';
+  el.textContent = text;
+  el.className = 'pill ' + (st === 'running' ? 'pill-ok' : st === 'paused' ? 'pill-wait' : '');
+  const note = $('dm-note');
+  if (view && view.paused && (view.pauseReasonText || view.message)) {
+    note.textContent = (view.pauseReasonText || '') + (view.message ? '：' + view.message : '');
+    note.classList.remove('hidden');
+  } else if (view && view.resumeHint) {
+    note.textContent = view.resumeHint;
+    note.classList.remove('hidden');
+  } else note.classList.add('hidden');
+  $('dm-progress').textContent = view
+    ? '已见 ' + (view.seenCount || 0) + ' 条 · 新 ' + (view.newCount || 0) + ' · 自身过滤 ' + (view.selfSkipped || 0)
+    : '';
+}
+
+function renderDanmaku(data) {
+  const view = (data.danmaku || {})[followAccount()] || null;
+  dmStatusPill(view);
+  const list = $('danmaku-list');
+  const comments = view && view.lastComments ? view.lastComments : [];
+  const replies = view && view.autoReplies ? view.autoReplies : [];
+  $('dm-count').textContent = (view ? view.seenCount : 0) + ' 条';
+  if (!comments.length) {
+    list.innerHTML = '<li class="muted">暂无弹幕。开启监听后这里会滚动显示。</li>';
+  } else {
+    const selfIds = new Set();
+    list.innerHTML = comments.slice().reverse().map((c) => {
+      const cid = String(c && c.commentId || '');
+      const user = escapeHtml(c && c.fromUserName || c && c.fromUserId || '观众');
+      const text = escapeHtml(c && c.commentContent || '');
+      const isReply = replies.some((r) => r && String(r.comment && r.comment.commentId) === cid);
+      const cls = (cid === follow.selectedCommentId ? ' selected' : '') + (isReply ? ' dm-reply' : '');
+      return '<li class="' + cls + '" data-cid="' + escapeHtml(cid) + '"><span class="dm-user">@' + user
+        + '</span><span class="dm-text">' + text + '</span>' + (isReply ? '<span class="dm-reply">已回复</span>' : '') + '</li>';
+    }).join('');
+  }
+}
+
+function renderReplies(data) {
+  const rows = (data.replyKeywords || {})[followAccount()] || [];
+  const body = $('reply-body');
+  const empt = $('reply-empty');
+  if (!rows.length) { body.innerHTML = ''; empt.classList.remove('hidden'); return; }
+  empt.classList.add('hidden');
+  body.innerHTML = rows.map((r) => '<tr data-kw-id="' + escapeHtml(r.id) + '">'
+    + '<td><input type="checkbox" class="reply-pick" /></td>'
+    + '<td>' + escapeHtml(r.keyword) + '</td>'
+    + '<td>' + escapeHtml(r.replyContent !== undefined ? r.replyContent : r.reply_content) + '</td>'
+    + '<td>' + (Number(r.enabled) === 1 ? '启用' : '停用') + '</td></tr>').join('');
+}
+
+function renderFieldMsgs(data) {
+  const rows = (data.fieldMsgs || {})[followAccount()] || [];
+  const el = $('field-msgs');
+  if (!follow.fieldMsgsTouched) {
+    el.value = rows.filter((m) => Number(m.enabled) === 1)
+      .sort((a, b) => Number(a.sort) - Number(b.sort))
+      .map((m) => m.content).join('\n');
+  }
+  $('field-msgs-status').textContent = rows.filter((m) => Number(m.enabled) === 1).length + ' 条启用文案';
+}
+
+function fieldStatusPill(view) {
+  const el = $('field-state');
+  const st = view && view.status;
+  const text = st === 'running' ? '场控中' : st === 'paused' ? '已暂停' : st === 'stopped' ? '已停止' : '未开始';
+  el.textContent = text;
+  el.className = 'pill ' + (st === 'running' ? 'pill-ok' : st === 'paused' ? 'pill-wait' : '');
+  const note = $('field-note');
+  if (view && view.paused && (view.pauseReasonText || view.message)) {
+    note.textContent = (view.pauseReasonText || '') + (view.message ? '：' + view.message : '');
+    note.classList.remove('hidden');
+  } else if (view && view.resumeHint) {
+    note.textContent = view.resumeHint;
+    note.classList.remove('hidden');
+  } else note.classList.add('hidden');
+  $('field-idx').textContent = view && view.idx !== undefined ? (Number(view.idx) + 1) : '—';
+  $('field-total').textContent = view && view.totalMsgs !== undefined ? view.totalMsgs : '—';
+  $('field-round').textContent = view && view.round !== undefined ? view.round + 1 : '—';
+  $('field-sent').textContent = view ? (view.sent || 0) + ' / ' + (view.failed || 0) : '—';
+  $('field-resume').textContent = view && (view.resumeHint || view.pauseReasonText) ? (view.resumeHint || view.pauseReasonText) : '—';
+}
+
+function renderFieldControl(data) {
+  fieldStatusPill((data.fieldControl || {})[followAccount()] || null);
+}
+
+function renderFollow(data) {
+  renderFollowAccounts(data);
+  renderDanmaku(data);
+  renderReplies(data);
+  renderFieldMsgs(data);
+  renderFieldControl(data);
+}
+
+async function followAction(path, body, okMsg) {
+  try {
+    const data = await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body || {}) });
+    if (okMsg) toast(okMsg);
+    await loadState();
+    return data;
+  } catch (e) { toast(e.message, 'bad'); return null; }
+}
+
+function ensureLiveId() {
+  const raw = $('follow-live-id').value.trim();
+  if (raw && !/^\d+$/.test(raw)) { toast('直播间 ID 必须是纯数字（不含字母、空格或符号）', 'bad'); return Promise.resolve(null); }
+  return followAction('/api/follow/live/ensure', { liveId: raw }, '直播间 ID 已校验');
+}
+function dmStart() { return followAction('/api/follow/danmaku/start', {}, '弹幕监听已开启'); }
+function dmPause() { return followAction('/api/follow/danmaku/pause', {}, '弹幕监听已暂停'); }
+function dmResume() { return followAction('/api/follow/danmaku/resume', {}, '弹幕监听已继续'); }
+function dmStop() { return followAction('/api/follow/danmaku/stop', {}, '弹幕监听已停止'); }
+
+function pickedReplyIds() {
+  return Array.from(document.querySelectorAll('#reply-body tr')).filter((tr) => {
+    const box = tr.querySelector('.reply-pick'); return box && box.checked;
+  }).map((tr) => tr.getAttribute('data-kw-id')).filter(Boolean);
+}
+
+function addReply() {
+  const keyword = $('reply-keyword').value.trim();
+  const replyContent = $('reply-content').value.trim();
+  if (!keyword || !replyContent) { toast('关键字和回复内容都要填', 'bad'); return Promise.resolve(null); }
+  return followAction('/api/follow/replies/add', { keyword, replyContent }, '关键词回复已添加').then((r) => {
+    if (r) { $('reply-keyword').value = ''; $('reply-content').value = ''; }
+    return r;
+  });
+}
+function delReply() {
+  const ids = pickedReplyIds();
+  if (!ids.length) { toast('先勾选要删除的规则', 'bad'); return Promise.resolve(null); }
+  return Promise.all(ids.map((id) => followAction('/api/follow/replies/delete', { id }))).then(() => toast('已删除选中规则'));
+}
+function toggleReply() {
+  const ids = pickedReplyIds();
+  if (!ids.length) { toast('先勾选要切换的规则', 'bad'); return Promise.resolve(null); }
+  const rows = (state.data && state.data.replyKeywords || {})[followAccount()] || [];
+  return Promise.all(ids.map((id) => {
+    const row = rows.find((r) => String(r.id) === String(id));
+    return followAction('/api/follow/replies/toggle', { id, enabled: !(row && Number(row.enabled) === 1) });
+  })).then(() => toast('已切换选中规则'));
+}
+function setAllReplies(enabled) {
+  const rows = (state.data && state.data.replyKeywords || {})[followAccount()] || [];
+  if (!rows.length) { toast('没有可操作的规则', 'bad'); return Promise.resolve(null); }
+  return Promise.all(rows.map((r) => followAction('/api/follow/replies/toggle', { id: r.id, enabled })))
+    .then(() => toast(enabled ? '已全部启用' : '已全部停用'));
+}
+function importReplies() {
+  const text = $('reply-import-text').value;
+  if (!text.trim()) { toast('先粘贴要导入的内容', 'bad'); return Promise.resolve(null); }
+  return followAction('/api/follow/replies/import', { text }, '关键词已导入').then((r) => {
+    if (r) { $('reply-import-text').value = ''; $('reply-import-text').classList.add('hidden'); $('reply-import-actions').classList.add('hidden'); }
+    return r;
+  });
+}
+function saveFieldMsgs() {
+  const text = $('field-msgs').value;
+  return followAction('/api/follow/field-msgs/save', { text }, '场控文案已保存').then((r) => { if (r) follow.fieldMsgsTouched = false; return r; });
+}
+function fieldStart() {
+  const raw = $('field-interval').value.trim();
+  if (raw === '') {
+    toast('请填写场控间隔（3–3600 秒）', 'bad');
+    return Promise.resolve(null);
+  }
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds < 3 || seconds > 3600) {
+    toast('场控间隔需在 3 到 3600 秒之间（当前：' + raw + '）', 'bad');
+    return Promise.resolve(null);
+  }
+  // 界面填秒，接口收毫秒；服务端仍做同一口径校验，双重保险。
+  return followAction('/api/follow/field-control/start', { intervalMs: seconds * 1000 }, '定时场控已开启');
+}
+function fieldPause() { return followAction('/api/follow/field-control/pause', {}, '定时场控已暂停'); }
+function fieldResume() { return followAction('/api/follow/field-control/resume', {}, '定时场控已继续'); }
+function fieldStop() { return followAction('/api/follow/field-control/stop', {}, '定时场控已停止'); }
+
+function manualReply() {
+  const commentId = follow.selectedCommentId;
+  const content = $('manual-reply-text').value.trim();
+  if (!commentId) { toast('先选中一条弹幕', 'bad'); return Promise.resolve(null); }
+  if (!content) { toast('回复内容不能为空', 'bad'); return Promise.resolve(null); }
+  return followAction('/api/follow/reply/manual', { commentId, content }, '手动回复已发送').then((r) => {
+    if (r) { $('manual-reply-text').value = ''; $('manual-note').textContent = r.state === 'needs_confirm' ? '结果未知，待人工确认（未重发）' : '已发送'; }
+    return r;
+  });
+}
+
+function bindFollow() {
+  $('follow-account').addEventListener('change', () => { follow.account = $('follow-account').value; follow.selectedCommentId = ''; renderFollow(state.data || {}); });
+  $('btn-follow-ensure').addEventListener('click', () => { void ensureLiveId(); });
+  $('btn-dm-start').addEventListener('click', () => { void dmStart(); });
+  $('btn-dm-pause').addEventListener('click', () => { void dmPause(); });
+  $('btn-dm-resume').addEventListener('click', () => { void dmResume(); });
+  $('btn-dm-stop').addEventListener('click', () => { void dmStop(); });
+  $('danmaku-list').addEventListener('click', (ev) => {
+    const li = ev.target.closest('li[data-cid]');
+    if (!li) return;
+    follow.selectedCommentId = li.getAttribute('data-cid');
+    $('manual-note').textContent = '已选中一条弹幕，输入内容后点「手动 @ 回复」';
+    renderDanmaku(state.data || {});
+  });
+  $('btn-manual-reply').addEventListener('click', () => { void manualReply(); });
+  $('btn-reply-add').addEventListener('click', () => { void addReply(); });
+  $('btn-reply-del').addEventListener('click', () => { void delReply(); });
+  $('btn-reply-toggle').addEventListener('click', () => { void toggleReply(); });
+  $('btn-reply-enable-all').addEventListener('click', () => { void setAllReplies(true); });
+  $('btn-reply-disable-all').addEventListener('click', () => { void setAllReplies(false); });
+  $('btn-reply-import').addEventListener('click', () => {
+    $('reply-import-text').classList.remove('hidden');
+    $('reply-import-actions').classList.remove('hidden');
+    $('reply-import-text').focus();
+  });
+  $('btn-reply-import-run').addEventListener('click', () => { void importReplies(); });
+  $('btn-reply-import-cancel').addEventListener('click', () => {
+    $('reply-import-text').classList.add('hidden');
+    $('reply-import-actions').classList.add('hidden');
+    $('reply-import-text').value = '';
+  });
+  document.querySelectorAll('.follow-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      follow.tab = tab.getAttribute('data-tab');
+      document.querySelectorAll('.follow-tab').forEach((t) => t.classList.toggle('active', t === tab));
+      $('follow-tab-replies').classList.toggle('hidden', follow.tab !== 'replies');
+      $('follow-tab-field').classList.toggle('hidden', follow.tab !== 'field');
+    });
+  });
+  $('field-msgs').addEventListener('input', () => { follow.fieldMsgsTouched = true; });
+  $('btn-field-save').addEventListener('click', () => { void saveFieldMsgs(); });
+  $('btn-field-start').addEventListener('click', () => { void fieldStart(); });
+  $('btn-field-pause').addEventListener('click', () => { void fieldPause(); });
+  $('btn-field-resume').addEventListener('click', () => { void fieldResume(); });
+  $('btn-field-stop').addEventListener('click', () => { void fieldStop(); });
+}
+

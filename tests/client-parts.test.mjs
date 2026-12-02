@@ -16,7 +16,20 @@ const VIEW_PREFIX = 'views/';
 const EXPECTED_ORDER = [
   'views/state.mjs',
   'api.mjs',
-  'app.js',
+  'views/common.mjs',
+  'views/accounts.mjs',
+  'views/catalog.mjs',
+  'views/catalog-edit.mjs',
+  'views/live.mjs',
+  'views/rotation.mjs',
+  'views/rebatch.mjs',
+  'views/collection.mjs',
+  'views/follow.mjs',
+  'views/routing.mjs',
+  'views/logs.mjs',
+  'views/auth.mjs',
+  'views/backend.mjs',
+  'app.js'
 ];
 
 let pass = 0;

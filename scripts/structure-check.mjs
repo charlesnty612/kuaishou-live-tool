@@ -116,6 +116,32 @@ function check(ok, text) {
     + (cur > base ? `；超基线 ${cur - base} 行` : ''));
 }
 
+// 4b) 前端拆分文件登记进单文件上限：client/api.mjs 与 client/views/*.mjs 逐文件卡。
+// 顺序由 parts.json 唯一登记，这里只做行数上限（≤ 基线 clientMaxLines，默认 500 行）。
+{
+  const CLIENT_API = path.join(ROOT, 'miniapp', 'client', 'api.mjs');
+  const VIEWS = path.join(ROOT, 'miniapp', 'client', 'views');
+  const cap = BASELINE.clientMaxLines;
+  const problems = [];
+  let count = 0, top = { name: '—', cur: 0 };
+  const files = [];
+  if (existsSync(CLIENT_API)) files.push(['api.mjs', CLIENT_API]);
+  if (existsSync(VIEWS)) {
+    for (const f of readdirSync(VIEWS).sort()) {
+      if (f.endsWith('.mjs')) files.push(['views/' + f, path.join(VIEWS, f)]);
+    }
+  }
+  for (const [name, fp] of files) {
+    const cur = lineCount(fp);
+    count++;
+    if (cur > cap) problems.push(name + ' 当前 ' + cur + ' 行超上限 ' + cap);
+    if (cur > top.cur) top = { name, cur };
+  }
+  check(problems.length === 0,
+    `前端拆分文件 ${count} 个：最大 ${top.name} 当前 ${top.cur} 行 / 单文件上限 ${cap} 行`
+    + (problems.length ? `；超限：${problems.join('；')}` : ''));
+}
+
 const failed = rows.filter((ok) => !ok).length;
 console.log(`SUMMARY ${rows.length - failed} passed, ${failed} failed`);
 process.exitCode = failed === 0 ? 0 : 1;
