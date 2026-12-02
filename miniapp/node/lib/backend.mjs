@@ -30,8 +30,10 @@ export function toPlaywrightCookies(cookies) {
   for (const c of Array.isArray(cookies) ? cookies : []) {
     if (!c || typeof c.name !== 'string' || !c.name) continue;
     const item = { name: c.name, value: String(c.value ?? '') };
-    if (typeof c.domain === 'string' && c.domain) item.domain = c.domain;
-    else item.url = BACKEND_URLS.cps;
+    // 没有 domain 的 cookie 直接丢弃：若按目标页 URL 兜底，等于把来源不明的 cookie
+    // 送到快手的域上。宁可不注入，也不扩大凭据暴露面。
+    if (typeof c.domain !== 'string' || !c.domain) continue;
+    item.domain = c.domain;
     if (typeof c.path === 'string' && c.path) item.path = c.path;
     else item.path = '/';
     if (typeof c.httpOnly === 'boolean') item.httpOnly = c.httpOnly;

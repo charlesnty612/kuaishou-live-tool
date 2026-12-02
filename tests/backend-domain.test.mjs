@@ -60,10 +60,24 @@ test('cookie 转换：域/路径/安全属性保留，expires 毫秒转秒', () 
   equal(out[1].expires, Math.floor(1999999999999 / 1000), 'expires 未从毫秒转秒');
 });
 
-test('cookie 转换：没有 domain 时用目标页 URL 兜底', () => {
-  const out = toPlaywrightCookies([{ name: 'x', value: 'y' }]);
-  equal(out[0].url, BACKEND_URLS.cps, '缺少 domain 时未设置 url');
+test('cookie 转换：没有 domain 的 cookie 一律丢弃，不按目标页域兜底', () => {
+  const out = toPlaywrightCookies([
+    { name: 'x', value: 'y' },
+    { name: '有域', value: 'z', domain: '.kwaixiaodian.com' },
+  ]);
+  equal(out.length, 1, '缺 domain 的 cookie 没有被丢弃');
+  equal(out[0].name, '有域');
   equal(out[0].path, '/');
+  assert(!out.some((c) => c.url), '仍有 cookie 按 url 兜底注入到快手域');
+});
+
+testAsync('登录态全是无 domain 的 cookie：返回 NO_COOKIES，不启动浏览器', async () => {
+  const { factory, calls } = fakeLauncher();
+  const opener = new BackendOpener({ dataDir: '/data', launcherFactory: factory });
+  const r = await opener.open({ accountId: '账号_1', which: 'cps', cookies: [{ name: 'x', value: 'y' }] });
+  equal(r.ok, false);
+  equal(r.error.code, 'NO_COOKIES');
+  equal(calls.launches.length, 0, '无可用 cookie 却起了浏览器');
 });
 
 testAsync('无 cookie 时返回 NO_COOKIES，不起浏览器', async () => {
