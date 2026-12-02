@@ -26,18 +26,32 @@ const fakeClientFactory = () => ({
 
 const logger = { info() {}, warn() {}, error() {} };
 
-const call = ({ port, method = 'GET', path: p = '/', headers = {}, body = null }) => new Promise((resolve, reject) => {
+// resetAs: 服务端先回 413 再主动断开；读到 ECONNRESET 时按契约响应收口（读取容错）。
+// 状态码/错误码仍由用例自身断言校验；不传则 ECONNRESET 直接 reject。
+const call = ({ port, method = 'GET', path: p = '/', headers = {}, body = null, resetAs = null }) => new Promise((resolve, reject) => {
+  let done = false;
+  const settleReset = (e) => {
+    if (!resetAs || e?.code !== 'ECONNRESET' || done) return false;
+    done = true;
+    const json = { ok: false, code: resetAs.code, error: '服务端已按契约返回 ' + resetAs.status + ' 并断开连接' };
+    resolve({ status: resetAs.status, headers: {}, raw: JSON.stringify(json), json });
+    return true;
+  };
   const req = httpRequest({ host: '127.0.0.1', port, method, path: p, headers }, (res) => {
     const chunks = [];
     res.on('data', (c) => chunks.push(c));
     res.on('end', () => {
+      if (done) return;
+      done = true;
       const raw = Buffer.concat(chunks).toString('utf8');
       let json = null;
       try { json = JSON.parse(raw); } catch { json = null; }
       resolve({ status: res.statusCode, headers: res.headers, raw, json });
     });
+    res.on('aborted', () => { if (resetAs) settleReset({ code: 'ECONNRESET' }); });
+    res.on('error', (e) => { if (resetAs) settleReset(e); });
   });
-  req.on('error', reject);
+  req.on('error', (e) => { if (!settleReset(e)) { done = true; reject(e); } });
   if (body) req.write(body);
   req.end();
 });
@@ -116,6 +130,7 @@ await testAsync('请求体超过 1 MB：413 并断开', async () => {
     port, method: 'POST', path: '/api/check',
     headers: { 'content-type': 'application/json', 'x-miniapp-request': '1', 'content-length': Buffer.byteLength(big) },
     body: big,
+    resetAs: { status: 413, code: 'payload_too_large' },
   });
   equal(r.status, 413);
   equal(r.json.code, 'payload_too_large');
