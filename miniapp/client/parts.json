@@ -1,3 +1,5 @@
 [
+  "views/state.mjs",
+  "api.mjs",
   "app.js"
 ]

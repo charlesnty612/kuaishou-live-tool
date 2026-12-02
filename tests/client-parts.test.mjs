@@ -14,6 +14,8 @@ const VIEW_PREFIX = 'views/';
 // 顺序快照：parts.json 是 /app.js 拼接顺序的唯一事实源；这里钉死顺序，
 // 任何重排都会红——重排等于改变了浏览器实际收到的 /app.js 字节。
 const EXPECTED_ORDER = [
+  'views/state.mjs',
+  'api.mjs',
   'app.js',
 ];
 
