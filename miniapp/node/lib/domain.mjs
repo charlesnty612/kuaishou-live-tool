@@ -88,6 +88,7 @@ import { createCatalogService } from './services/catalog.mjs';
 import { createCartService } from './services/cart.mjs';
 import { createRotationService } from './services/rotation.mjs';
 import { createCollectionService } from './services/collection.mjs';
+import { createBacklogService } from './services/backlog.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -109,6 +110,7 @@ export class LiveAssistantDomain {
   #cartService = null;
   #rotationService = null;
   #collectionService = null;
+  #backlogService = null;
 
   constructor({
     dataDir, logger = null, emit = () => {}, now = () => Date.now(),
@@ -320,6 +322,16 @@ export class LiveAssistantDomain {
       notifier: self.notifier, catalog: self.catalog, collectionStore: self.collectionStore, jobs: self.jobs, jobsRuntime: self.jobsRuntime,
       collectionHours: self.collectionHours, collectionMaxEmptyRounds: self.collectionMaxEmptyRounds, collectionMaxErrors: self.collectionMaxErrors,
       collectionPagesPerGroup: self.collectionPagesPerGroup, collectionRhythm: self.collectionRhythm, collectionSleep: self.collectionSleep,
+    });
+    this.#backlogService = createBacklogService({
+      requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
+      log: (...args) => self.#log(...args), emit: (...args) => self.emit(...args),
+      clientFactory: (...args) => self.clientFactory(...args), jobView: (k, id) => self.jobView(k, id),
+      backlogEntry: (id) => self.#backlogEntry(id), backlogs: self.backlogs,
+      shelfOwner: (id) => self.#shelfOwner(id), stopBacklogOffline: (id, msg) => self.#stopBacklogOffline(id, msg),
+      notifier: self.notifier, catalog: self.catalog, jobs: self.jobs, jobsRuntime: self.jobsRuntime,
+      backlogIdlePollMs: self.backlogIdlePollMs, backlogIntervalMs: self.backlogIntervalMs, backlogMaxRetries: self.backlogMaxRetries,
+      collectionMaxErrors: self.collectionMaxErrors, collectionRhythm: self.collectionRhythm,
     });
   }
 
@@ -1129,51 +1141,11 @@ export class LiveAssistantDomain {
 
   collectionMeta() { return this.#collectionService.collectionMeta(); }
 
-  /** 补上架参数表。 */
-  backlogMeta() {
-    return {
-      intervalMs: this.backlogIntervalMs,
-      minIntervalMs: BACKLOG_DEFAULTS.minIntervalMs,
-      idlePollMs: this.backlogIdlePollMs,
-      maxRetries: this.backlogMaxRetries,
-      kinds: Object.entries(BACKLOG_KIND_TEXT).map(([value, label]) => ({ value, label })),
-    };
-  }
+  backlogMeta() { return this.#backlogService.backlogMeta(); }
 
   collectionView(accountId) { return this.#collectionService.collectionView(accountId); }
 
-  /** 某一账号的补上架视图：分桶计数 + 运行态 + 台账。 */
-  backlogView(accountId) {
-    const id = String(accountId ?? '');
-    if (!id) return null;
-    const rows = this.catalog.listLocal(id);
-    const buckets = backlogBuckets(rows, { maxRetries: this.backlogMaxRetries });
-    const entry = this.#backlogEntry(id);
-    const job = this.jobView(JOB_KINDS.backlog.kind, id);
-    const running = Boolean(entry && entry.status === COLLECTION_STATUS.RUNNING);
-    const paused = Boolean(entry && entry.status === COLLECTION_STATUS.PAUSED)
-      || Boolean(!entry && job && job.status === JOB_STATUS.PAUSED);
-    const status = entry ? entry.status : (job ? job.status : COLLECTION_STATUS.IDLE);
-    const statusText = entry
-      ? (running ? '运行中' : (paused ? '已暂停' : '已停止'))
-      : (job ? job.statusText : '未开始');
-    return {
-      accountId: id,
-      buckets,
-      counters: entry ? { ...entry.counters } : { done: 0, failed: 0, manual: 0, awaiting: 0, nonRetryable: 0 },
-      status,
-      statusText,
-      running,
-      paused,
-      pauseReasonText: job ? job.pauseReasonText : '',
-      resumeHint: job ? job.resumeHint : '',
-      message: entry ? String(entry.message || '') : '',
-      intervalMs: this.backlogIntervalMs,
-      idlePollMs: this.backlogIdlePollMs,
-      maxRetries: this.backlogMaxRetries,
-      kinds: Object.entries(BACKLOG_KIND_TEXT).map(([value, label]) => ({ value, label })),
-    };
-  }
+  backlogView(accountId) { return this.#backlogService.backlogView(accountId); }
 
   // ---------- D1：关键词库 ----------
 
@@ -1280,343 +1252,15 @@ export class LiveAssistantDomain {
 
   async collectionTick({ accountId } = {}) { return this.#collectionService.collectionTick({ accountId }); }
 
-  /** 开始自动补上架：显式启动的后台任务（不学「默认开着一直跑」）。 */
-  async startBacklog({ accountId, intervalMs = undefined } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const existing = this.#backlogEntry(id);
-    if (existing && existing.status === COLLECTION_STATUS.RUNNING) {
-      return fail(new AppError('BACKLOG_RUNNING', '该账号的自动补上架已经在跑：先「暂停」或「停止」再重新开始'));
-    }
-    if (existing && existing.status === COLLECTION_STATUS.PAUSED) {
-      return fail(new AppError('BACKLOG_RUNNING', '该账号的自动补上架在暂停中：点「继续」接着跑，或点「停止」结束'));
-    }
-    // 上架职责互斥：备货在跑时，补上架不去写同一批货架（同一条被两条线各写一次就是两次真实写入）。
-    if (this.#shelfOwner(id) === SHELF_OWNER.STOCK) {
-      return fail(new AppError('SHELF_OWNER_BUSY', shelfOwnerText(SHELF_OWNER.STOCK)
-        + '：先暂停或停止「备货」，再开始自动补上架'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const buckets = backlogBuckets(this.catalog.listLocal(id), { maxRetries: this.backlogMaxRetries });
-    if (!buckets.pending) {
-      return fail(new AppError('NO_BACKLOG', '当前没有待上架的积压（' + buckets.total + ' 件已全部处理或需人工），先采集或导入商品再试'));
-    }
-    const interval = normalizeInterval(intervalMs === undefined ? this.backlogIntervalMs : intervalMs);
-    const claim = this.jobsRuntime.claim(id, '自动补上架');
-    if (claim.error) return fail(claim.error);
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const entry = {
-        client, taskId: claim.taskId, record: claim.record,
-        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
-        status: COLLECTION_STATUS.RUNNING, message: '',
-        errorStreak: 0, idleLogged: false,
-        counters: { done: 0, failed: 0, manual: 0, awaiting: 0, nonRetryable: 0 },
-        intervalMs: interval,
-      };
-      this.backlogs.set(id, entry);
-      await this.#log(id, 'info', 'backlog_start',
-        '开始自动补上架：待上架 ' + buckets.pending + ' 件，每条间隔 ' + Math.round(interval / 1000) + ' 秒',
-        { pending: buckets.pending, intervalMs: interval });
-      await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, {
-        status: JOB_STATUS.RUNNING, pauseReason: '', message: '',
-        windowBound: Boolean(JOB_KINDS.backlog.windowBound),
-      });
-      this.jobsRuntime.schedule(entry, 0, () => this.backlogTick({ accountId: id }));
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-      return ok(this.backlogView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('BACKLOG_ERROR', '开始自动补上架失败：' + String(e?.message || e)));
-    }
-  }
+  async startBacklog({ accountId, intervalMs = undefined } = {}) { return this.#backlogService.startBacklog({ accountId, intervalMs }); }
 
-  async pauseBacklog({ accountId, reason = '用户暂停补上架', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#backlogEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.backlog.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(this.backlogView(id));
-      return fail(new AppError('BACKLOG_NOT_RUNNING', '当前没有在跑的自动补上架'));
-    }
-    if (entry.status === COLLECTION_STATUS.RUNNING) entry.status = COLLECTION_STATUS.PAUSED;
-    entry.message = String(reason);
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
-    await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, {
-      status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
-    });
-    await this.#log(id, 'info', 'backlog_pause', '自动补上架已暂停：' + String(reason), { reason: reasonCode });
-    this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-    return ok(this.backlogView(id));
-  }
+  async pauseBacklog({ accountId, reason = '用户暂停补上架', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#backlogService.pauseBacklog({ accountId, reason, reasonCode }); }
 
-  /** 继续补上架：先只读对账（登录态 + 当前积压件数），对不上就按现状重建或保持暂停。 */
-  async resumeBacklog({ accountId } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#backlogEntry(id);
-    if (entry && entry.status === COLLECTION_STATUS.RUNNING) {
-      return fail(new AppError('BACKLOG_RUNNING', '该账号的自动补上架已经在跑，不需要「继续」'));
-    }
-    const saved = this.jobView(JOB_KINDS.backlog.kind, id);
-    const cursor = saved ? saved.cursor : {};
-    if (!entry && (!saved || saved.status !== JOB_STATUS.PAUSED)) {
-      return fail(new AppError('BACKLOG_NOT_RUNNING', '当前没有可继续的自动补上架：先「开始补上架」'));
-    }
-    if (this.#shelfOwner(id) === SHELF_OWNER.STOCK) {
-      return fail(new AppError('SHELF_OWNER_BUSY', shelfOwnerText(SHELF_OWNER.STOCK)
-        + '：先暂停或停止「备货」，再继续自动补上架'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) {
-      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
-        reason: JOB_PAUSE_REASON.ACCOUNT_OFFLINE,
-        message: '本机没有该账号的登录态，无法继续；请重新扫码授权',
-        cursor,
-      });
-      return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    }
-    const buckets = backlogBuckets(this.catalog.listLocal(id), { maxRetries: this.backlogMaxRetries });
+  async resumeBacklog({ accountId } = {}) { return this.#backlogService.resumeBacklog({ accountId }); }
 
-    let decision;
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const probeRes = await client.sysInfo();
-      decision = planBacklogResume({
-        cursor,
-        platform: {
-          ok: isOk(probeRes),
-          reason: isOk(probeRes) ? '' : String(probeRes.error?.message || '登录态读取失败'),
-          pending: buckets.pending,
-        },
-      });
-    } catch (e) {
-      const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
-      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
-        reason: JOB_PAUSE_REASON.RECONCILE, message, cursor,
-      });
-      await this.#log(id, 'warn', 'backlog_resume_reconcile_error', message);
-      return fail(new AppError('RECONCILE_BLOCKED', message));
-    }
+  async stopBacklog({ accountId, reason = '用户停止补上架' } = {}) { return this.#backlogService.stopBacklog({ accountId, reason }); }
 
-    if (decision.action === RESUME_ACTION.BLOCK) {
-      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
-        reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor,
-      });
-      await this.#log(id, 'warn', 'backlog_resume_blocked', decision.message, { verdict: decision.verdict });
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-      return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
-    }
-    if (decision.action === RESUME_ACTION.STOP) {
-      await this.jobs.stop(JOB_KINDS.backlog.kind, id, { message: decision.message });
-      await this.#log(id, 'warn', 'backlog_resume_stopped', decision.message, { verdict: decision.verdict });
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-      return fail(new AppError('NO_BACKLOG', decision.message));
-    }
-
-    const claim = this.jobsRuntime.claim(id, '自动补上架');
-    if (claim.error) return fail(claim.error);
-    try {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const next = {
-        client, taskId: claim.taskId, record: claim.record,
-        timer: null, hasTimer: false, scheduledAt: 0, busy: false, released: false,
-        status: COLLECTION_STATUS.RUNNING, message: '',
-        errorStreak: 0, idleLogged: false,
-        counters: entry ? { ...entry.counters } : { done: 0, failed: 0, manual: 0, awaiting: 0, nonRetryable: 0 },
-        intervalMs: entry ? entry.intervalMs : this.backlogIntervalMs,
-      };
-      this.backlogs.set(id, next);
-      await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, {
-        status: JOB_STATUS.RUNNING, pauseReason: '', message: decision.note || '',
-        windowBound: Boolean(JOB_KINDS.backlog.windowBound),
-      });
-      await this.#log(id, decision.action === RESUME_ACTION.REBUILD ? 'warn' : 'info',
-        decision.action === RESUME_ACTION.REBUILD ? 'backlog_resume_rebuilt' : 'backlog_resume',
-        (decision.note || '自动补上架已继续') + '（对账结论：' + decision.verdict + '）',
-        { verdict: decision.verdict, pending: decision.pendingCount });
-      this.jobsRuntime.schedule(next, 0, () => this.backlogTick({ accountId: id }));
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-      return ok(this.backlogView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('BACKLOG_ERROR', '恢复补上架失败：' + String(e?.message || e)));
-    }
-  }
-
-  async stopBacklog({ accountId, reason = '用户停止补上架' } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#backlogEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.backlog.kind, id);
-      if (!view || view.status === JOB_STATUS.STOPPED) {
-        return fail(new AppError('BACKLOG_NOT_RUNNING', '当前没有在跑的自动补上架'));
-      }
-      await this.jobs.stop(JOB_KINDS.backlog.kind, id, { message: String(reason) });
-      await this.#log(id, 'warn', 'backlog_stop', '自动补上架已停止：' + String(reason));
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-      return ok(this.backlogView(id));
-    }
-    entry.status = COLLECTION_STATUS.STOPPED;
-    entry.message = String(reason);
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-        accountId: id, status: 'done', error: String(reason),
-      });
-      entry.released = true;
-    }
-    await this.jobs.stop(JOB_KINDS.backlog.kind, id, { message: String(reason) });
-    await this.#log(id, 'warn', 'backlog_stop', '自动补上架已停止：' + String(reason));
-    this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-    return ok(this.backlogView(id));
-  }
-
-  /**
-   * 跑一拍补上架：挑一条 → 加一次货架 → 按三态回写。
-   *
-   * 「不无限重试同一条」由三处保证：
-   *   1) 结果未知（unknown）不再自动重发，标成「待确认」；
-   *   2) 需人工授权的永久搁置；
-   *   3) 明确拒绝累计到上限后移出自动队列。
-   */
-  async backlogTick({ accountId } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.#backlogEntry(id);
-    if (!entry) return { action: 'idle', stop: false, waitMs: 0 };
-    if (entry.busy) return { action: 'busy', stop: false, waitMs: 0 };
-    entry.busy = true;
-    try {
-      if (entry.status !== COLLECTION_STATUS.RUNNING) return { action: 'idle', stop: false, waitMs: 0 };
-      const rows = this.catalog.listLocal(id);
-      const out = await fillOneBacklog({
-        rows,
-        maxRetries: this.backlogMaxRetries,
-        applyShelf: (args) => applyShelfOne({ client: entry.client, ...args }),
-        markResult: (rel, patch) => this.catalog.markShelfResult(id, rel, patch),
-      });
-
-      if (out.status === BACKLOG_STEP.SESSION_INVALID) {
-        const message = '登录态已失效，自动补上架已停线：' + String(out.detail || '');
-        await this.#stopBacklogOffline(id, message);
-        this.notifier.notify(id);
-        await this.#log(id, 'error', 'backlog_session_invalid', message);
-        return { action: 'stopped', stop: true, message, waitMs: 0 };
-      }
-
-      if (out.status === BACKLOG_STEP.EMPTY) {
-        if (!entry.idleLogged) {
-          entry.idleLogged = true;
-          await this.#log(id, 'info', 'backlog_idle',
-            '积压已清空，进入低速轮询（每 ' + Math.round(this.backlogIdlePollMs / 1000) + ' 秒检查一次新积压）');
-        }
-        await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
-        this.jobsRuntime.schedule(entry, this.backlogIdlePollMs, () => this.backlogTick({ accountId: id }));
-        this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-        return { action: 'empty', stop: false, waitMs: this.backlogIdlePollMs };
-      }
-      entry.idleLogged = false;
-
-      if (out.status === BACKLOG_STEP.ERROR) {
-        entry.errorStreak += 1;
-        if (entry.errorStreak >= this.collectionMaxErrors) {
-          const message = '连续 ' + entry.errorStreak + ' 次加货架异常（最近：' + String(out.detail || '') + '），'
-            + '已暂停自动补上架：请检查网络后点「继续」';
-          entry.status = COLLECTION_STATUS.PAUSED;
-          entry.message = message;
-          this.jobsRuntime.clear(entry);
-          if (!entry.released) {
-            this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-            entry.released = true;
-          }
-          await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
-            reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.backlog.kind, id),
-          });
-          await this.#log(id, 'warn', 'backlog_pause_errors', message);
-          this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-          return { action: 'paused', stop: true, message, waitMs: 0 };
-        }
-        const wait = errorBackoffMs({ streak: entry.errorStreak, baseMs: this.collectionRhythm.errorBackoffMs });
-        await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
-        this.jobsRuntime.schedule(entry, wait, () => this.backlogTick({ accountId: id }));
-        await this.#log(id, 'warn', 'backlog_error',
-          '加货架异常（第 ' + entry.errorStreak + ' 次连续失败）：' + String(out.detail || '')
-          + '；' + Math.round(wait / 1000) + ' 秒后重试', { streak: entry.errorStreak, waitMs: wait });
-        this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-        return { action: 'error', stop: false, waitMs: wait };
-      }
-
-      // 处理掉一条（成功或已定性）：计数 + 日志 + 下一拍
-      if (out.status === BACKLOG_STEP.SHELVED) {
-        entry.counters.done += 1;
-        entry.errorStreak = 0;
-      } else if (out.status === BACKLOG_STEP.RETRYABLE) {
-        entry.counters.failed += 1;
-        entry.errorStreak += 1;
-      } else if (out.status === BACKLOG_STEP.NON_RETRYABLE) {
-        entry.counters.nonRetryable += 1;
-        entry.errorStreak = 0;
-      } else if (out.status === BACKLOG_STEP.MANUAL) {
-        entry.counters.manual += 1;
-        entry.errorStreak = 0;
-      } else if (out.status === BACKLOG_STEP.AWAITING_CONFIRM) {
-        entry.counters.awaiting += 1;
-        entry.errorStreak = 0;
-      }
-
-      if (entry.errorStreak >= this.collectionMaxErrors) {
-        const message = '连续 ' + entry.errorStreak + ' 条商品都被平台拒绝，已暂停自动补上架：'
-          + '请确认货架状态或稍后再继续（同一条不会被无限重试）';
-        entry.status = COLLECTION_STATUS.PAUSED;
-        entry.message = message;
-        this.jobsRuntime.clear(entry);
-        if (!entry.released) {
-          this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-          entry.released = true;
-        }
-        await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
-          reason: JOB_PAUSE_REASON.RATE_LIMIT, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.backlog.kind, id),
-        });
-        await this.#log(id, 'warn', 'backlog_pause_rejected', message);
-        this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-        return { action: 'paused', stop: true, message, waitMs: 0 };
-      }
-
-      const buckets = backlogBuckets(this.catalog.listLocal(id), { maxRetries: this.backlogMaxRetries });
-      await this.#log(id, out.status === BACKLOG_STEP.SHELVED ? 'info' : 'warn', 'backlog_' + out.status,
-        (BACKLOG_KIND_TEXT[out.kind] || String(out.status)) + '：' + String(out.title || out.relItemId || '').slice(0, 60)
-        + (out.detail ? '（' + out.detail + '）' : '') + '；剩余待上架 ' + buckets.pending + ' 件',
-        { item: out.relItemId, kind: out.kind, writes: out.writeCalls, pending: buckets.pending });
-      await this.jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
-      this.jobsRuntime.schedule(entry, entry.intervalMs, () => this.backlogTick({ accountId: id }));
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-      return {
-        action: out.status, stop: false, waitMs: entry.intervalMs,
-        relItemId: out.relItemId, kind: out.kind, pending: buckets.pending,
-      };
-    } catch (e) {
-      const message = '自动补上架执行出错，已暂停：' + String(e?.message || e);
-      entry.status = COLLECTION_STATUS.PAUSED;
-      entry.message = message;
-      this.jobsRuntime.clear(entry);
-      if (!entry.released) {
-        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-        entry.released = true;
-      }
-      await this.jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
-        reason: JOB_PAUSE_REASON.USER, message, cursor: this.jobsRuntime.cursor(JOB_KINDS.backlog.kind, id),
-      });
-      await this.#log(id, 'error', 'backlog_error_fatal', message);
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-      return { action: 'paused', stop: true, message, waitMs: 0 };
-    } finally {
-      entry.busy = false;
-    }
-  }
+  async backlogTick({ accountId } = {}) { return this.#backlogService.backlogTick({ accountId }); }
 
   // ---------- E2：整批换车（长驻任务） ----------
   //
