@@ -74,13 +74,10 @@ import {
 } from './stock.mjs';
 import { runStockStep } from './stock-service.mjs';
 import { ReplyStore } from './reply-store.mjs';
-import {
-  buildSelfProfile, isSelfMessage, classifyManualReplyFailure,
-  resolveMentionUser, buildMentionedReply,
-} from './reply.mjs';
+import { buildSelfProfile, isSelfMessage } from './reply.mjs';
 import { createCommentSender } from './comment-service.mjs';
 import { createDanmakuPoller } from './danmaku.mjs';
-import { createFieldController, normalizeFieldIntervalMs, FIELD_CONTROL_DEFAULTS } from './field-control.mjs';
+import { FIELD_CONTROL_DEFAULTS } from './field-control.mjs';
 import { createClock } from './ports/clock.mjs';
 import { createEvents } from './ports/events.mjs';
 import { createJobsRuntime } from './jobs-runtime.mjs';
@@ -91,6 +88,7 @@ import { createCollectionService } from './services/collection.mjs';
 import { createBacklogService } from './services/backlog.mjs';
 import { createRebatchService } from './services/rebatch.mjs';
 import { createStockService } from './services/stock.mjs';
+import { createFollowService } from './services/follow.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -115,6 +113,7 @@ export class LiveAssistantDomain {
   #backlogService = null;
   #rebatchService = null;
   #stockService = null;
+  #followService = null;
 
   constructor({
     dataDir, logger = null, emit = () => {}, now = () => Date.now(),
@@ -355,6 +354,18 @@ export class LiveAssistantDomain {
       catalog: self.catalog, collectionStore: self.collectionStore, jobs: self.jobs, jobsRuntime: self.jobsRuntime, stocks: self.stocks,
       stockDefaults: self.stockDefaults, stockPageSize: self.stockPageSize,
       backlogMaxRetries: self.backlogMaxRetries, collectionSleep: self.collectionSleep,
+    });
+    this.#followService = createFollowService({
+      requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
+      log: (...args) => self.#log(...args), emit: (...args) => self.emit(...args),
+      clientFactory: (...args) => self.clientFactory(...args), now: (...args) => self.now(...args),
+      jobView: (k, id) => self.jobView(k, id), jobs: self.jobs, jobsRuntime: self.jobsRuntime,
+      replyStore: self.replyStore, fieldControls: self.fieldControls, followSleep: self.followSleep,
+      selfProfile: (id) => self.#selfProfile(id), followClient: (id) => self.#followClient(id),
+      commentSenderFor: (id) => self.#commentSenderFor(id),
+      ensureLiveId: (id, client) => self.#ensureLiveId(id, client),
+      followSchedule: (entry, tick, waitMs) => self.#followSchedule(entry, tick, waitMs),
+      danmakuEntry: (id) => self.danmakuPollers.get(id),
     });
   }
 
@@ -1424,124 +1435,19 @@ export class LiveAssistantDomain {
   }
 
   // ---------- F6：关键词回复库（落盘、去重、重启保留） ----------
-
-  listKeywordReplies({ accountId } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    return ok(this.replyStore.listKeywordReplies(id));
-  }
-
-  async addKeywordReply({ accountId, keyword = '', replyContent = '' } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const out = await this.replyStore.addKeywordReply(id, keyword, replyContent);
-    if (out.reason === 'empty') return fail(new AppError('BAD_REQUEST', '关键词和回复内容都不能为空'));
-    await this.#log(id, out.exists ? 'info' : 'info', 'reply_kw_add',
-      out.exists ? '关键词「' + String(keyword) + '」已存在，未重复入库'
-        : '关键词回复已新增：' + String(keyword));
-    this.emit('reply', { accountId: id, kind: 'keywords' });
-    return ok({ ...out, keywords: this.replyStore.listKeywordReplies(id) });
-  }
-
-  async importKeywordReplies({ accountId, text = '' } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const { parseReplyImportLines } = await import('./reply.mjs');
-    const parsed = parseReplyImportLines(text);
-    if (!parsed.pairs.length) {
-      return fail(new AppError('BAD_REQUEST',
-        '没有可导入的行（格式：关键词<Tab>回复；每行一条）' + (parsed.badLines.length ? '，格式错误 ' + parsed.badLines.length + ' 行' : '')));
-    }
-    const out = await this.replyStore.importKeywordReplies(id, parsed.pairs);
-    await this.#log(id, 'info', 'reply_kw_import',
-      '批量导入关键词：新增 ' + out.added + '，库内重复 ' + out.exists + '，输入内重复 ' + out.dups
-      + (parsed.badLines.length ? '，格式错误 ' + parsed.badLines.length + ' 行' : ''));
-    this.emit('reply', { accountId: id, kind: 'keywords' });
-    return ok({ ...out, badLines: parsed.badLines, keywords: this.replyStore.listKeywordReplies(id) });
-  }
-
-  async updateKeywordReply({ accountId, id: kwId = '', replyContent, enabled } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const patch = {};
-    if (replyContent !== undefined) patch.replyContent = replyContent;
-    if (enabled !== undefined) patch.enabled = enabled;
-    const okUpdate = await this.replyStore.updateKeywordReply(id, kwId, patch);
-    if (!okUpdate) return fail(new AppError('KEYWORD_NOT_FOUND', '关键词规则不存在（可能已被删除）'));
-    this.emit('reply', { accountId: id, kind: 'keywords' });
-    return ok({ keywords: this.replyStore.listKeywordReplies(id) });
-  }
-
-  async deleteKeywordReply({ accountId, id: kwId = '' } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const removed = await this.replyStore.deleteKeywordReply(id, kwId);
-    if (!removed) return fail(new AppError('KEYWORD_NOT_FOUND', '关键词规则不存在（可能已被删除）'));
-    this.emit('reply', { accountId: id, kind: 'keywords' });
-    return ok({ keywords: this.replyStore.listKeywordReplies(id) });
-  }
-
-  async toggleKeywordReply({ accountId, id: kwId = '', enabled = true } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const toggled = await this.replyStore.toggleKeywordReply(id, kwId, enabled);
-    if (!toggled) return fail(new AppError('KEYWORD_NOT_FOUND', '关键词规则不存在（可能已被删除）'));
-    this.emit('reply', { accountId: id, kind: 'keywords' });
-    return ok({ keywords: this.replyStore.listKeywordReplies(id) });
-  }
+  listKeywordReplies({ accountId } = {}) { return this.#followService.listKeywordReplies({ accountId }); }
+  async addKeywordReply({ accountId, keyword = '', replyContent = '' } = {}) { return this.#followService.addKeywordReply({ accountId, keyword, replyContent }); }
+  async importKeywordReplies({ accountId, text = '' } = {}) { return this.#followService.importKeywordReplies({ accountId, text }); }
+  async updateKeywordReply({ accountId, id: kwId = '', replyContent, enabled } = {}) { return this.#followService.updateKeywordReply({ accountId, id: kwId, replyContent, enabled }); }
+  async deleteKeywordReply({ accountId, id: kwId = '' } = {}) { return this.#followService.deleteKeywordReply({ accountId, id: kwId }); }
+  async toggleKeywordReply({ accountId, id: kwId = '', enabled = true } = {}) { return this.#followService.toggleKeywordReply({ accountId, id: kwId, enabled }); }
 
   // ---------- F4 文案：定时场控的文案表（落盘、按位置 diff） ----------
-
-  listFieldMsgs({ accountId } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    return ok(this.replyStore.listFieldMsgs(id));
-  }
-
-  async saveFieldMsgs({ accountId, text = '' } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const msgs = await this.replyStore.saveFieldMsgs(id, text);
-    await this.#log(id, 'info', 'field_msgs_save', '场控文案已保存：' + msgs.filter((m) => Number(m.enabled) === 1).length + ' 条');
-    this.emit('reply', { accountId: id, kind: 'fieldMsgs' });
-    return ok({ fieldMsgs: msgs });
-  }
+  listFieldMsgs({ accountId } = {}) { return this.#followService.listFieldMsgs({ accountId }); }
+  async saveFieldMsgs({ accountId, text = '' } = {}) { return this.#followService.saveFieldMsgs({ accountId, text }); }
 
   // ---------- F3：手动 @ 回复 ----------
-
-  /**
-   * 手动回复：校验手填 ID/内容、拼 @前缀、走共享发送器（非幂等，不重发）。
-   * 选中弹幕不存在时给可读提示，不静默失败。
-   */
-  async sendManualReply({ accountId, commentId = '', content = '' } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const cid = String(commentId || '').trim();
-    const body = String(content || '').trim();
-    if (!cid) return fail(new AppError('BAD_REQUEST', '请先在弹幕列表选中一条弹幕'));
-    if (!body) return fail(new AppError('BAD_REQUEST', '回复内容不能为空'));
-    const entry = this.danmakuPollers.get(id);
-    const selected = entry && entry.lastComments
-      ? entry.lastComments.find((c) => String(c && c.commentId) === cid) : null;
-    if (!selected) {
-      return fail(new AppError('DANMAKU_NOT_FOUND', '这条弹幕已不在最近列表中，请重新选中后再回复'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const client = await this.#followClient(id);
-    if (!client) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const live = await this.#ensureLiveId(id, client);
-    if (!live.id) return fail(new AppError('NO_LIVE_STREAM', live.reason || '没有读到当前直播间，无法回复'));
-    const user = resolveMentionUser(selected);
-    const sentContent = buildMentionedReply(user, body);
-    const sender = this.#commentSenderFor(id);
-    const out = await sender.send({ liveId: live.id, content: sentContent });
-    const classified = classifyManualReplyFailure(out.message || '');
-    await this.#log(id, out.state === 'sent' ? 'info' : 'warn', 'manual_reply',
-      '手动回复 ' + (out.state === 'sent' ? '成功' : out.state === 'needs_confirm' ? '结果未知待人工确认' : '失败')
-      + '（commentId=' + cid + '，@' + user + '）：' + String(out.message || ''));
-    return ok({ ...out, commentId: cid, mention: user, classified, content: sentContent });
-  }
+  async sendManualReply({ accountId, commentId = '', content = '' } = {}) { return this.#followService.sendManualReply({ accountId, commentId, content }); }
 
   // ---------- F7：手填直播间 ID 校验（避免监听错场） ----------
 
@@ -1761,169 +1667,12 @@ export class LiveAssistantDomain {
   }
 
   // ---------- F4：定时场控（长驻任务，接公共层四态） ----------
-
-  fieldControlView(accountId) {
-    const id = String(accountId ?? '');
-    const entry = this.fieldControls.get(id);
-    const rec = this.jobs.view(JOB_KINDS.field_control.kind, id);
-    if (!entry && !rec) return null;
-    if (entry && entry.ctrl) {
-      const v = entry.ctrl.view();
-      return { ...v, accountId: id, intervalMs: entry.intervalMs,
-        newMessages: this.replyStore.listFieldMsgs(id).filter((m) => Number(m.enabled) === 1).length };
-    }
-    const base = rec || {};
-    const c = base.cursor || {};
-    return {
-      kind: JOB_KINDS.field_control.kind, accountId: id,
-      status: base.status || 'idle', statusText: base.statusText || '',
-      running: Boolean(base.running), paused: Boolean(base.paused),
-      pauseReason: String(base.pauseReason || ''), pauseReasonText: String(base.pauseReasonText || ''),
-      resumeHint: String(base.resumeHint || ''), message: String(base.message || ''),
-      idx: Number(c.idx) || 0, round: Number(c.round) || 0,
-      sent: Number(c.sent) || 0, failed: Number(c.failed) || 0,
-      lastState: String(c.lastState || ''), totalMsgs: 0,
-      liveStreamIdMasked: c.liveStreamId ? maskLiveStreamId(c.liveStreamId) : '—',
-    };
-  }
-
-  async startFieldControl({ accountId, intervalMs = undefined } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    // 先校验再动任何状态：非法值不许悄悄夹到边界后照跑。
-    const interval = normalizeFieldIntervalMs(intervalMs);
-    if (!interval.ok) return fail(new AppError('BAD_REQUEST', interval.error, { field: 'intervalMs' }));
-    const effectiveMs = interval.value;
-    const existing = this.fieldControls.get(id);
-    if (existing && existing.running) {
-      return fail(new AppError('FIELD_CONTROL_RUNNING', '该账号的定时场控已在运行：先停止再重新开始'));
-    }
-    const msgs = this.replyStore.listFieldMsgs(id).filter((m) => Number(m.enabled) === 1 && String(m.content || '').trim());
-    if (!msgs.length) {
-      return fail(new AppError('NO_FIELD_MSGS', '没有启用场控文案，请先在「场控文案」里添加并保存至少一条'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-    const live = await this.#ensureLiveId(id, client);
-    if (!live.id) return fail(new AppError('NO_LIVE_STREAM', live.reason || '没有读到当前直播间，请先开播并点「探测直播间」'));
-    // 恢复优先用台账游标（暂停时记下的 idx/round），让「从上次位置继续」成立。
-    const prior = this.jobs.view(JOB_KINDS.field_control.kind, id);
-    const resumeCursor = prior && prior.status === JOB_STATUS.PAUSED ? prior.cursor : null;
-    const claim = this.jobsRuntime.claim(id, '定时场控', 'f');
-    if (claim.error) return fail(claim.error);
-    try {
-      const job = createJob({ kind: JOB_KINDS.field_control.kind, accountId: id, now: this.now });
-      job.start();
-      job.setCursor({
-        idx: Number(resumeCursor && resumeCursor.idx) || 0,
-        round: Number(resumeCursor && resumeCursor.round) || 0,
-        sent: Number(resumeCursor && resumeCursor.sent) || 0,
-        failed: Number(resumeCursor && resumeCursor.failed) || 0,
-        lastState: '', liveStreamId: live.id, msgs: msgs.map((m) => m.content), intervalMs: effectiveMs,
-      });
-      const sender = this.#commentSenderFor(id);
-      const ctrl = createFieldController({
-        liveId: live.id, accountId: id, job,
-        getMsgs: () => this.replyStore.listFieldMsgs(id),
-        send: async (p) => sender.send({ liveId: p.liveId, content: p.content }),
-        onWarn: (m) => { void this.#log(id, 'warn', 'field_warn', String(m)); },
-        onLog: (m) => { void this.#log(id, 'info', 'field_log', String(m)); },
-        onSent: (e) => { this.emit('fieldControl', { accountId: id, kind: 'sent', ...e }); },
-        now: this.now, sleep: this.followSleep || undefined, intervalMs: effectiveMs,
-      });
-      // 把台账恢复的 cursor 灌回 controller（它有自己独立的 cursor 副本）。
-      if (resumeCursor) ctrl.restoreCursor(resumeCursor);
-      const entry = {
-        job, ctrl, client, taskId: claim.taskId, record: claim.record, released: false,
-        running: true, timer: null, hasTimer: false, intervalMs: effectiveMs,
-      };
-      this.fieldControls.set(id, entry);
-      await this.jobs.upsert({
-        kind: JOB_KINDS.field_control.kind, accountId: id, status: JOB_STATUS.RUNNING,
-        windowBound: true, cursor: job.cursor,
-      });
-      const loop = async () => {
-        if (!entry.running) return;
-        await ctrl.tick();
-        try { await this.jobsRuntime.syncCursor(JOB_KINDS.field_control.kind, id, ctrl.cursor); } catch {}
-        if (entry.running) this.#followSchedule(entry, loop, entry.intervalMs);
-      };
-      this.#followSchedule(entry, loop, 0);
-      await this.#log(id, 'info', 'field_control_start', '定时场控已启动（直播间 ' + maskLiveStreamId(live.id)
-        + '，' + msgs.length + ' 条文案，间隔 ' + Math.round(effectiveMs / 1000) + ' 秒）',
-        { intervalMs: effectiveMs });
-      this.emit('fieldControl', { accountId: id, view: this.fieldControlView(id) });
-      return ok(this.fieldControlView(id));
-    } catch (e) {
-      this.jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      return fail(new AppError('FIELD_CONTROL_ERROR', '启动定时场控失败：' + String(e?.message || e)));
-    }
-  }
-
-  async pauseFieldControl({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.fieldControls.get(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.field_control.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(view);
-      return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
-    }
-    entry.running = false;
-    this.jobsRuntime.clear(entry);
-    entry.job.pause({ reason: reasonCode, message: String(reason) });
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
-    await this.jobsRuntime.pause(JOB_KINDS.field_control.kind, id, {
-      reason: reasonCode, message: String(reason), cursor: entry.ctrl.cursor,
-    });
-    await this.#log(id, 'info', 'field_control_pause', '定时场控已暂停：' + String(reason), { reason: reasonCode });
-    this.emit('fieldControl', { accountId: id, view: this.fieldControlView(id) });
-    return ok(this.fieldControlView(id));
-  }
-
-  async resumeFieldControl({ accountId } = {}) {
-    const id = String(accountId ?? '');
-    const view = this.jobView(JOB_KINDS.field_control.kind, id);
-    if (!view || view.status !== JOB_STATUS.PAUSED) {
-      return fail(new AppError('FIELD_CONTROL_NOT_PAUSED', '当前没有暂停中的定时场控，不能继续'));
-    }
-    const entry = this.fieldControls.get(id);
-    if (entry) { entry.running = false; this.jobsRuntime.clear(entry); this.fieldControls.delete(id); }
-    return this.startFieldControl({ accountId: id });
-  }
-
-  async stopFieldControl({ accountId, reason = '用户停止' } = {}) {
-    const id = String(accountId ?? '');
-    const entry = this.fieldControls.get(id);
-    if (!entry) return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
-    entry.running = false;
-    this.jobsRuntime.clear(entry);
-    entry.job.stop({ message: String(reason) });
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
-      entry.released = true;
-    }
-    await this.jobs.stop(JOB_KINDS.field_control.kind, id, { message: String(reason), cursor: entry.ctrl.cursor });
-    this.fieldControls.delete(id);
-    await this.#log(id, 'info', 'field_control_stop', '定时场控已停止：' + String(reason));
-    this.emit('fieldControl', { accountId: id, view: this.fieldControlView(id) });
-    return ok(this.fieldControlView(id));
-  }
-
-  /** 单拍驱动（测试/手动推进用）：只在运行中发一条。 */
-  async fieldControlTick({ accountId } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const entry = this.fieldControls.get(id);
-    if (!entry) return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
-    const out = await entry.ctrl.tick();
-    try { await this.jobsRuntime.syncCursor(JOB_KINDS.field_control.kind, id, entry.ctrl.cursor); } catch {}
-    this.emit('fieldControl', { accountId: id, view: this.fieldControlView(id) });
-    return ok({ ...out, view: this.fieldControlView(id) });
-  }
+  fieldControlView(accountId) { return this.#followService.fieldControlView(accountId); }
+  async startFieldControl({ accountId, intervalMs = undefined } = {}) { return this.#followService.startFieldControl({ accountId, intervalMs }); }
+  async pauseFieldControl({ accountId, reason = '用户暂停', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#followService.pauseFieldControl({ accountId, reason, reasonCode }); }
+  async resumeFieldControl({ accountId } = {}) { return this.#followService.resumeFieldControl({ accountId }); }
+  async stopFieldControl({ accountId, reason = '用户停止' } = {}) { return this.#followService.stopFieldControl({ accountId, reason }); }
+  async fieldControlTick({ accountId } = {}) { return this.#followService.fieldControlTick({ accountId }); }
 
   async dispose() {
     try { await this.backendOpener.dispose(); } catch {}
