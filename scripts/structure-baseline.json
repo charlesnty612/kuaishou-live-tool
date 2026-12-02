@@ -1,5 +1,5 @@
 {
-  "domain": 1158,
+  "domain": 1009,
   "client": 2437,
   "services": {
     "backlog-service.mjs": 132,
@@ -21,6 +21,7 @@
     "services/stock.mjs": 390,
     "shelf-service.mjs": 129,
     "stock-service.mjs": 351,
-    "services/accounts.mjs": 590
+    "services/accounts.mjs": 590,
+    "services/lifecycle.mjs": 179
   }
 }
