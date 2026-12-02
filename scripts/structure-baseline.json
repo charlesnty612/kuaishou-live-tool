@@ -1,5 +1,5 @@
 {
-  "domain": 706,
+  "domain": 581,
   "client": 2437,
   "shared": {
     "shared/account-access.mjs": 16,
@@ -16,18 +16,19 @@
     "rebatch-service.mjs": 302,
     "rotation-service.mjs": 148,
     "services/backlog.mjs": 406,
-    "services/cart.mjs": 403,
+    "services/cart.mjs": 411,
     "services/catalog.mjs": 392,
     "services/collection.mjs": 567,
     "services/danmaku.mjs": 198,
     "services/follow.mjs": 317,
-    "services/logs.mjs": 46,
+    "services/logs.mjs": 71,
     "services/rebatch.mjs": 443,
     "services/rotation.mjs": 375,
     "services/stock.mjs": 390,
     "shelf-service.mjs": 129,
     "stock-service.mjs": 351,
     "services/accounts.mjs": 590,
-    "services/lifecycle.mjs": 179
+    "services/lifecycle.mjs": 179,
+    "services/jobs.mjs": 39
   }
 }

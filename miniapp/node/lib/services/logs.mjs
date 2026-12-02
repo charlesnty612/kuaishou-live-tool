@@ -37,10 +37,35 @@ export function createLogsService(deps) {
     return ok({ stats: statsStore.snapshot(id), log: await logs.stats(id) });
   }
 
+  async function svc_startRound(accountId) {
+    const id = String(accountId);
+    if (!find(id)) return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
+    const stats = await statsStore.startRound(id);
+    await log(id, 'info', 'round_start', '开始新一轮：本轮上车计数已清零，累计与讲解历史保留');
+    return ok({ stats });
+  }
+
+  async function svc_recordCartAdded(accountId, n = 1) {
+    const id = String(accountId);
+    const stats = await statsStore.cartAdded(id, n);
+    await log(id, 'info', 'cart_added', '上车成功 ' + n + ' 件', { round: stats.roundCarted, total: stats.totalCarted });
+    return ok({ stats });
+  }
+
+  async function svc_recordExplained(accountId, itemId) {
+    const id = String(accountId);
+    const stats = await statsStore.explained(id, itemId);
+    await log(id, 'info', 'explained', '开始讲解商品 ' + String(itemId).slice(0, 32), { total: stats.explainedTotal });
+    return ok({ stats });
+  }
+
   return {
     exportLogs: svc_exportLogs,
     recentLogs: svc_recentLogs,
     logAccounts: svc_logAccounts,
     accountStats: svc_accountStats,
+    startRound: svc_startRound,
+    recordCartAdded: svc_recordCartAdded,
+    recordExplained: svc_recordExplained,
   };
 }

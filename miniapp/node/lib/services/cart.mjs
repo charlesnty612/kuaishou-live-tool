@@ -9,11 +9,12 @@ import {
 import {
   planSettlement, settlementGate, maskLiveStreamId, EXPLAIN_MIN_INTERVAL_MS, CART_TARGET, CART_BATCH,
 } from '../cart.mjs';
+import { SHELF_OWNER, shelfOwnerText } from '../stock.mjs';
 
 const SHELF_STATE_UNKNOWN_ROW = 'unknown';
 
 export function createCartService(deps) {
-  const { catalogStore, clientFactory, cookiesFor, ensureLiveId, explainSleep, explainThrottleFor, liveSessions, liveView, log, now, recordCartAdded, recordExplained, requireAccount, runExclusive, snapshotTrackerFor, stats } = deps;
+  const { catalogStore, clientFactory, cookiesFor, ensureLiveId, explainSleep, explainThrottleFor, liveSessions, liveView, log, now, recordCartAdded, recordExplained, requireAccount, runExclusive, shelfOwner, snapshotTrackerFor, stats } = deps;
 
   async function svc_probeLive({ accountId } = {}) {
     const { id, error } = requireAccount(accountId);
@@ -399,5 +400,12 @@ export function createCartService(deps) {
   //   3) 读不到成交时既不升级也不降级 —— 判据只在 planSettlement 里，这里不另写一套。
 
 
-  return { probeLive: svc_probeLive, clearLive: svc_clearLive, shelveItems: svc_shelveItems, readCart: svc_readCart, addToCart: svc_addToCart, removeFromCart: svc_removeFromCart, explainItem: svc_explainItem, readExplaining: svc_readExplaining, settleCart: svc_settleCart };
+  /** 货架归属视图：备货/补上架正在跑时货架归它，界面据此禁用手动上下车。 */
+  function svc_shelfOwnerView(accountId) {
+    const id = String(accountId ?? '');
+    const owner = id ? shelfOwner(id) : SHELF_OWNER.NONE;
+    return { accountId: id, owner, text: shelfOwnerText(owner) };
+  }
+
+  return { probeLive: svc_probeLive, clearLive: svc_clearLive, shelveItems: svc_shelveItems, readCart: svc_readCart, addToCart: svc_addToCart, removeFromCart: svc_removeFromCart, explainItem: svc_explainItem, readExplaining: svc_readExplaining, settleCart: svc_settleCart, shelfOwnerView: svc_shelfOwnerView };
 }

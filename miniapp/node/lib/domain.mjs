@@ -4,79 +4,34 @@
 // 这样"同一账号只允许一条任务链"、"cookie 失效必须停线"这两条约束只有一个实现点，
 // 不会因为某个新路由绕过去而失效。
 import path from 'node:path';
-import { ok, fail, isOk, AppError, appError } from './result.mjs';
 import { JsonStore } from './store.mjs';
 import { dirs } from './paths.mjs';
 import { LogStore } from './logs.mjs';
 import { StatsStore } from './stats.mjs';
 import { SecretStore } from './secrets.mjs';
 import { AccountLocks } from './lock.mjs';
-import { Authorizer, MIN_LOGIN_COOKIE_HITS, loginCookieHits } from './auth.mjs';
+import { Authorizer } from './auth.mjs';
 import { BackendOpener } from './backend.mjs';
-import { parseCookieJson } from './cookie-import.mjs';
 import { AccountChecker, CHECK_TIMEOUT_MS } from './check.mjs';
-import { SessionInvalidNotifier, ERROR_CODES, businessMessage } from './ks-errors.mjs';
+import { SessionInvalidNotifier } from './ks-errors.mjs';
 import { buildSession } from './ks-session.mjs';
 import { KsClient } from './ks-client.mjs';
-import {
-  accountIdFromCookies, normalizeAccountRecord, toAccountView, cookieIdentity,
-} from './accounts.mjs';
 import { SYSTEM_ACCOUNT_ID, maskAccountLabel } from './privacy.mjs';
-import { CatalogStore, FIXED_MAX, ADD_REASONS } from './catalog-store.mjs';
-import { applyShelfOne, SHELF_STATE_TEXT } from './shelf-service.mjs';
-import {
-  CART_WRITE, readCart, addToCart, removeFromCart, explainItem, currentExplaining,
-  detectLiveStreamId, createExplainThrottle, createSnapshotTracker,
-} from './cart-service.mjs';
-import {
-  planSettlement, settlementGate, maskLiveStreamId, EXPLAIN_MIN_INTERVAL_MS, CART_TARGET, CART_BATCH,
-} from './cart.mjs';
-import {
-  createRotation, ROTATION_STATUS, STOP_REASON, EXPLAIN_HOLD_MS, EXPLAIN_BACKOFF_MAX_MS,
-} from './rotation.mjs';
-import { rotationStep } from './rotation-service.mjs';
-import {
-  JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, createJob,
-} from './jobs.mjs';
+import { CatalogStore } from './catalog-store.mjs';
+import { createExplainThrottle, createSnapshotTracker } from './cart-service.mjs';
+import { EXPLAIN_MIN_INTERVAL_MS } from './cart.mjs';
+import { EXPLAIN_HOLD_MS, EXPLAIN_BACKOFF_MAX_MS } from './rotation.mjs';
+import { JOB_KINDS } from './jobs.mjs';
 import { JobStore } from './job-store.mjs';
 import { JobLedger } from './job-ledger.mjs';
 import {
-  planRotationResume, planCollectionResume, planBacklogResume,
-  planRebatchResume, planStockResume, RESUME_ACTION,
-} from './job-reconcile.mjs';
-import { paginateSearch, importByVerification, verifyOneById, normalizeRanges } from './catalog-service.mjs';
-import {
-  channelIdFor, sortSpecFor, tagCodesFor, parseFixedIdText, parseLinkOrIdText,
-  filterItems, sortItems, MIN_SOLD_DEFAULT, MAX_PAGES, CATEGORIES, ITEM_TAGS, SORTS, LOCAL_SORTS,
-} from './catalog.mjs';
-import {
-  PRESET, PRESET_META, PRICE_BANDS, COMMISSION_BANDS, PAGE_SIZE as COLLECT_PAGE_SIZE,
-  PAGES_PER_GROUP, HOURS_DEFAULT, HOURS_MIN, HOURS_MAX, RHYTHM_DEFAULTS, RHYTHM_SAFE_MS,
-  MAX_CONSECUTIVE_ERRORS, MAX_EMPTY_ROUNDS, ZERO_DATA_MULTIPLIERS, EMPTY_BACKOFF_MS,
-  COLLECTION_STATUS, COLLECTION_STOP,
-  normalizeRhythm, normalizeHours, dwellMsOf, buildGroups, trimToBudget,
-  priceBandLabel, commissionBandLabel,
-  errorBackoffMs, fullRoundRetryMs, createCollectionRun,
+  PAGES_PER_GROUP, HOURS_DEFAULT, RHYTHM_DEFAULTS, MAX_CONSECUTIVE_ERRORS, MAX_EMPTY_ROUNDS, normalizeRhythm, normalizeHours,
 } from './collection.mjs';
-import { collectOneGroup, mergeGroupCounts, describeGroup, GROUP_RESULT } from './collection-service.mjs';
 import { CollectionStore } from './collection-store.mjs';
-import { BACKLOG_DEFAULTS, BACKLOG_KIND_TEXT, backlogBuckets, normalizeInterval } from './backlog.mjs';
-import { fillOneBacklog, BACKLOG_STEP } from './backlog-service.mjs';
-import {
-  REBATCH_BATCH_SIZE, REBATCH_MIN_INTERVAL_MS, REBATCH_REASON, REBATCH_REASON_TEXT,
-  buildRebatchPlan, emptyRebatchCursor, normalizeRebatchConfig, rebatchProgress,
-  withRebatchPlan,
-} from './rebatch.mjs';
-import { readCartForRebatch, runRebatchStep } from './rebatch-service.mjs';
-import {
-  SHELF_OWNER, STOCK_DEFAULTS, emptyStockCursor, normalizeStockConfig,
-  shelfOwnerText, stockProgress,
-} from './stock.mjs';
-import { runStockStep } from './stock-service.mjs';
+import { BACKLOG_DEFAULTS, backlogBuckets, normalizeInterval } from './backlog.mjs';
+import { REBATCH_BATCH_SIZE, REBATCH_MIN_INTERVAL_MS, normalizeRebatchConfig } from './rebatch.mjs';
+import { STOCK_DEFAULTS, normalizeStockConfig } from './stock.mjs';
 import { ReplyStore } from './reply-store.mjs';
-import { buildSelfProfile, isSelfMessage } from './reply.mjs';
-import { createCommentSender } from './comment-service.mjs';
-import { FIELD_CONTROL_DEFAULTS } from './field-control.mjs';
 import { createClock } from './ports/clock.mjs';
 import { createEvents } from './ports/events.mjs';
 import { createJobsRuntime } from './jobs-runtime.mjs';
@@ -92,6 +47,7 @@ import { createDanmakuService } from './services/danmaku.mjs';
 import { createLogsService } from './services/logs.mjs';
 import { createAccountsService, defaultState as accountsDefaultState } from './services/accounts.mjs';
 import { createLifecycleService } from './services/lifecycle.mjs';
+import { createJobsService } from './services/jobs.mjs';
 import { FACADE } from './facade.mjs';
 import * as accountAccess from './shared/account-access.mjs';
 import * as liveViewShared from './shared/live-view.mjs';
@@ -119,6 +75,7 @@ export class LiveAssistantDomain {
   #followService = null;
   #danmakuService = null;
   #logsService = null;
+  #jobsService = null;
 
   constructor({
     dataDir, logger = null, emit = () => {}, now = () => Date.now(),
@@ -334,12 +291,12 @@ export class LiveAssistantDomain {
       stockView: (id) => self.#stockService.stockView(id),
       danmakuView: (id) => self.#danmakuService.danmakuView(id),
       fieldControlView: (id) => self.#followService.fieldControlView(id),
-      shelfOwnerView: (id) => self.shelfOwnerView(id),
+      shelfOwnerView: (id) => self.#cartService.shelfOwnerView(id),
       collectionMeta: () => self.#collectionService.collectionMeta(),
       backlogMeta: () => self.#backlogService.backlogMeta(),
       rebatchMeta: () => self.#rebatchService.rebatchMeta(),
       stockMeta: () => self.#stockService.stockMeta(),
-      jobViews: () => self.jobs.views(),
+      jobViews: () => self.#jobsService.jobViews(),
       rotationEntry: (id) => self.#rotationEntry(id), jobsRuntime: self.jobsRuntime,
       stopCollectionOffline: (id, msg) => self.#stopCollectionOffline(id, msg),
       stopBacklogOffline: (id, msg) => self.#stopBacklogOffline(id, msg),
@@ -358,7 +315,7 @@ export class LiveAssistantDomain {
     });
     this.#unregisterNotifier = this.notifier.register((accountId) => this.#accountsService.onSessionInvalid(accountId));
     this.#catalogService = createCatalogService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), emit: (...args) => self.emit(...args), importSleep: self.importSleep, importThrottleMs: self.importThrottleMs, log: (...args) => self.#log(...args), now: self.now, registerAbort: (id, fn) => self.#accountsService.registerAbort(id, fn), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.#accountsService.runExclusive(id, label, fn), searchStates: self.searchStates });
-    this.#cartService = createCartService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), ensureLiveId: (id, client) => self.#ensureLiveId(id, client), explainSleep: self.explainSleep, explainThrottleFor: (id) => self.#explainThrottleFor(id), liveSessions: self.liveSessions, liveView: (id) => self.#liveView(id), log: (...args) => self.#log(...args), now: self.now, recordCartAdded: (id, n) => self.recordCartAdded(id, n), recordExplained: (id, item) => self.recordExplained(id, item), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.#accountsService.runExclusive(id, label, fn), snapshotTrackerFor: (id) => self.#snapshotTrackerFor(id), stats: self.stats });
+    this.#cartService = createCartService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), ensureLiveId: (id, client) => self.#ensureLiveId(id, client), explainSleep: self.explainSleep, explainThrottleFor: (id) => self.#explainThrottleFor(id), liveSessions: self.liveSessions, liveView: (id) => self.#liveView(id), log: (...args) => self.#log(...args), now: self.now, recordCartAdded: (id, n) => self.recordCartAdded(id, n), recordExplained: (id, item) => self.recordExplained(id, item), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.#accountsService.runExclusive(id, label, fn), shelfOwner: (id) => self.#shelfOwner(id), snapshotTrackerFor: (id) => self.#snapshotTrackerFor(id), stats: self.stats });
     this.#rotationService = createRotationService({
       requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
       ensureLiveId: (id, client) => self.#ensureLiveId(id, client), explainThrottleFor: (id) => self.#explainThrottleFor(id),
@@ -433,6 +390,20 @@ export class LiveAssistantDomain {
       logs: self.logs, statsStore: self.stats, find: (id) => self.#find(id),
       accounts: () => self.state.accounts, log: (...args) => self.#log(...args), now: self.now,
     });
+    // 任务台账服务：pauseByKind 由各业务服务的 pause 方法注入（回调，不是 service import）。
+    // 窗口关闭时按 kind 分发到真实暂停实现，未接执行体的种类仍有 jobsRuntime 兜底。
+    this.#jobsService = createJobsService({
+      jobs: self.jobs, jobsRuntime: self.jobsRuntime,
+      pauseByKind: {
+        [JOB_KINDS.rotation.kind]: (accountId, patch) => self.#rotationService.pauseRotation({ accountId, ...patch }),
+        [JOB_KINDS.rebatch.kind]: (accountId, patch) => self.#rebatchService.pauseRebatch({ accountId, ...patch }),
+        [JOB_KINDS.stock.kind]: (accountId, patch) => self.#stockService.pauseStock({ accountId, ...patch }),
+        [JOB_KINDS.collection.kind]: (accountId, patch) => self.#collectionService.pauseCollection({ accountId, ...patch }),
+        [JOB_KINDS.backlog.kind]: (accountId, patch) => self.#backlogService.pauseBacklog({ accountId, ...patch }),
+        [JOB_KINDS.danmaku.kind]: (accountId, patch) => self.#danmakuService.pauseDanmaku({ accountId, ...patch }),
+        [JOB_KINDS.field_control.kind]: (accountId, patch) => self.#followService.pauseFieldControl({ accountId, ...patch }),
+      },
+    });
 
     // 服务注册表：server 与测试从这里直取服务，domain 不再保留纯转发门面。
     // 服务实例就是上面注入时创建的那些，状态与 domain 共享同一份。
@@ -441,7 +412,7 @@ export class LiveAssistantDomain {
       rotation: this.#rotationService, collection: this.#collectionService,
       backlog: this.#backlogService, rebatch: this.#rebatchService, stock: this.#stockService,
       follow: this.#followService, danmaku: this.#danmakuService, logs: this.#logsService,
-      lifecycle: this.#lifecycleService,
+      jobs: this.#jobsService, lifecycle: this.#lifecycleService,
     };
 
     // 门面兼容层：测试与少量遗留调用仍走 domain.<method>()。这里用统一映射
@@ -470,30 +441,6 @@ export class LiveAssistantDomain {
   }
 
   #find(accountId) { return this.#accountsService.find(accountId); }
-
-  async startRound(accountId) {
-    const id = String(accountId);
-    if (!this.#find(id)) return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
-    const stats = await this.stats.startRound(id);
-    await this.#log(id, 'info', 'round_start', '开始新一轮：本轮上车计数已清零，累计与讲解历史保留');
-    return ok({ stats });
-  }
-
-  /** 后续阶段（上车成功后）调用；本批不产生业务调用。 */
-  async recordCartAdded(accountId, n = 1) {
-    const id = String(accountId);
-    const stats = await this.stats.cartAdded(id, n);
-    await this.#log(id, 'info', 'cart_added', '上车成功 ' + n + ' 件', { round: stats.roundCarted, total: stats.totalCarted });
-    return ok({ stats });
-  }
-
-  /** 后续阶段（开始讲解后）调用；本批不产生业务调用。 */
-  async recordExplained(accountId, itemId) {
-    const id = String(accountId);
-    const stats = await this.stats.explained(id, itemId);
-    await this.#log(id, 'info', 'explained', '开始讲解商品 ' + String(itemId).slice(0, 32), { total: stats.explainedTotal });
-    return ok({ stats });
-  }
 
   // ---------- C1–C7：选品（找货 → 收进自己的库 → 管本地库） ----------
   //
@@ -551,72 +498,6 @@ export class LiveAssistantDomain {
   // 轮换是这套契约的第一个真实使用者：它的启动/暂停/恢复/停止与每一拍游标都经过
   // 同一套台账。后续的采集、批量换车、备货登记新的 kind 后直接复用，不另写一套状态。
 
-  /** 台账视图列表（界面唯一来源）。 */
-  jobViews() {
-    return this.jobs.views();
-  }
-
-  /** 单个任务的视图；没有记录返回 null。 */
-  jobView(kind, accountId) {
-    return this.jobs.view(kind, accountId);
-  }
-
-  /**
-   * 窗口关闭 / 页面卸载：把声明「随窗口暂停」的运行中任务转成暂停。
-   *
-   * 注意这是**尽力而为**：宿主可能在页面卸载后立刻回收进程，请求不一定发得出去。
-   * 真正的兜底是启动对账（owner 不一致 -> process_exit），两者合起来才不会出现
-   * 「界面说在跑、其实早就停了」。
-   */
-  async suspendJobs({ reason = JOB_PAUSE_REASON.WINDOW, message = '窗口已关闭，任务已暂停；重新打开后可从断点继续' } = {}) {
-    const paused = [];
-    for (const rec of this.jobs.list()) {
-      if (rec.status !== JOB_STATUS.RUNNING || !rec.windowBound) continue;
-      if (rec.kind === JOB_KINDS.rotation.kind) {
-        const out = await this.#rotationService.pauseRotation({ accountId: rec.accountId, reason: message, reasonCode: reason });
-        if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
-        continue;
-      }
-      if (rec.kind === JOB_KINDS.rebatch.kind) {
-        const out = await this.#rebatchService.pauseRebatch({ accountId: rec.accountId, reason: message, reasonCode: reason });
-        if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
-        continue;
-      }
-      if (rec.kind === JOB_KINDS.stock.kind) {
-        const out = await this.#stockService.pauseStock({ accountId: rec.accountId, reason: message, reasonCode: reason });
-        if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
-        continue;
-      }
-      // 采集与补上架：必须真的摘掉定时器、放掉账号锁，只写台账不摘定时器就是「假暂停」——
-      // 界面显示已暂停，后台还在对着平台发请求。
-      if (rec.kind === JOB_KINDS.collection.kind) {
-        const out = await this.#collectionService.pauseCollection({ accountId: rec.accountId, reason: message, reasonCode: reason });
-        if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
-        continue;
-      }
-      if (rec.kind === JOB_KINDS.backlog.kind) {
-        const out = await this.#backlogService.pauseBacklog({ accountId: rec.accountId, reason: message, reasonCode: reason });
-        if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
-        continue;
-      }
-      // 跟播：弹幕监听与场控必须真的停掉轮询/摘掉定时器，不能只写台账假装暂停。
-      if (rec.kind === JOB_KINDS.danmaku.kind) {
-        const out = await this.#danmakuService.pauseDanmaku({ accountId: rec.accountId, reason: message, reasonCode: reason });
-        if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
-        continue;
-      }
-      if (rec.kind === JOB_KINDS.field_control.kind) {
-        const out = await this.#followService.pauseFieldControl({ accountId: rec.accountId, reason: message, reasonCode: reason });
-        if (isOk(out)) paused.push({ kind: rec.kind, accountId: rec.accountId });
-        continue;
-      }
-      // 未接执行体的种类（目前没有）：只落台账，并明确不做假的停止动作。
-      await this.jobsRuntime.pause(rec.kind, rec.accountId, { reason, message });
-      paused.push({ kind: rec.kind, accountId: rec.accountId });
-    }
-    return { paused: paused.length, jobs: this.jobViews() };
-  }
-
   #collectionEntry(accountId) {
     return offlineShared.entryFor(this.collections, accountId);
   }
@@ -667,12 +548,6 @@ export class LiveAssistantDomain {
 
   #shelfOwner(id) {
     return offlineShared.shelfOwner({ stocks: this.stocks, backlogs: this.backlogs }, id);
-  }
-
-  shelfOwnerView(accountId) {
-    const id = String(accountId ?? '');
-    const owner = id ? this.#shelfOwner(id) : SHELF_OWNER.NONE;
-    return { accountId: id, owner, text: shelfOwnerText(owner) };
   }
 
   async #selfProfile(id) {
