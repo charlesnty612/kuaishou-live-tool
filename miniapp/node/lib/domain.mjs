@@ -93,6 +93,10 @@ import { createLogsService } from './services/logs.mjs';
 import { createAccountsService, defaultState as accountsDefaultState } from './services/accounts.mjs';
 import { createLifecycleService } from './services/lifecycle.mjs';
 import { FACADE } from './facade.mjs';
+import * as accountAccess from './shared/account-access.mjs';
+import * as liveViewShared from './shared/live-view.mjs';
+import * as commentShared from './shared/comment-sender.mjs';
+import * as offlineShared from './shared/offline-stop.mjs';
 
 export const defaultState = accountsDefaultState;
 
@@ -498,51 +502,31 @@ export class LiveAssistantDomain {
   // 打成两条并发链。
 
   #requireAccount(accountId) {
-    const id = String(accountId ?? '');
-    if (!id) return { error: new AppError('BAD_REQUEST', '缺少账号标识') };
-    const rec = this.#find(id);
-    if (!rec) return { error: new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id) };
-    return { id, rec };
+    return accountAccess.requireAccount(accountId, (id) => this.#find(id));
   }
 
   async #cookiesFor(id) {
-    const cookies = await this.secrets.load(id);
-    return Array.isArray(cookies) && cookies.length ? cookies : null;
+    return accountAccess.normalizeCookies(await this.secrets.load(id));
   }
 
   #explainThrottleFor(id) {
-    if (!this.explainThrottles.has(id)) {
-      this.explainThrottles.set(id, createExplainThrottle({
-        minIntervalMs: EXPLAIN_MIN_INTERVAL_MS, now: this.now,
-        sleep: this.explainSleep || undefined,
-      }));
-    }
-    return this.explainThrottles.get(id);
+    return liveViewShared.lazyFor(this.explainThrottles, id, () => createExplainThrottle({
+      minIntervalMs: EXPLAIN_MIN_INTERVAL_MS, now: this.now, sleep: this.explainSleep || undefined,
+    }));
   }
 
   #snapshotTrackerFor(id) {
-    if (!this.snapshotTrackers.has(id)) this.snapshotTrackers.set(id, createSnapshotTracker());
-    return this.snapshotTrackers.get(id);
+    return liveViewShared.lazyFor(this.snapshotTrackers, id, createSnapshotTracker);
   }
 
   /** 当前这一场的直播间 ID（内存，不落盘）。 */
   #liveIdFor(id) {
-    return this.liveSessions.get(id) || null;
+    return liveViewShared.liveIdFor(this.liveSessions, id);
   }
 
   /** 产线位视图：界面据此画「中控」区（不触发任何平台调用）。 */
   #liveView(id) {
-    const live = this.#liveIdFor(id);
-    const snap = this.#snapshotTrackerFor(id);
-    return {
-      liveStreamId: live ? live.id : null,
-      liveStreamIdMasked: live ? maskLiveStreamId(live.id) : '—',
-      detectedAt: live ? live.at : 0,
-      snapshotStaleCount: snap.count,
-      snapshotStaleThreshold: snap.threshold,
-      snapshotInvalid: snap.reached(),
-      explainMinIntervalMs: EXPLAIN_MIN_INTERVAL_MS,
-    };
+    return liveViewShared.buildLiveView(this.#liveIdFor(id), this.#snapshotTrackerFor(id));
   }
 
   /**
@@ -551,14 +535,7 @@ export class LiveAssistantDomain {
    * 不硬编码默认值：探测失败且手上没有上一场的值时，直接把「没有直播间」交给调用方。
    */
   async #ensureLiveId(id, client) {
-    const cached = this.#liveIdFor(id);
-    if (cached && cached.id) return { id: cached.id, detected: false };
-    const probe = await detectLiveStreamId(client);
-    if (probe.id !== null) {
-      this.liveSessions.set(id, { id: probe.id, at: this.now() });
-      return { id: probe.id, detected: true };
-    }
-    return { id: null, detected: false, reason: probe.reason };
+    return liveViewShared.ensureLiveId({ liveSessions: this.liveSessions, now: this.now }, id, client);
   }
 
   /**
@@ -566,7 +543,7 @@ export class LiveAssistantDomain {
    * 只读操作，但探测结果决定后续写操作的目标，因此也走账号单例。
    */
   #rotationEntry(accountId) {
-    return this.rotations.get(String(accountId)) || null;
+    return offlineShared.entryFor(this.rotations, accountId);
   }
 
   // ---------- 长驻任务公共层（S5） ----------
@@ -641,105 +618,55 @@ export class LiveAssistantDomain {
   }
 
   #collectionEntry(accountId) {
-    return this.collections.get(String(accountId)) || null;
+    return offlineShared.entryFor(this.collections, accountId);
   }
 
   #backlogEntry(accountId) {
-    return this.backlogs.get(String(accountId)) || null;
+    return offlineShared.entryFor(this.backlogs, accountId);
   }
 
   async #stopCollectionOffline(id, message) {
-    const entry = this.#collectionEntry(id);
-    if (entry) {
-      entry.run.stop(COLLECTION_STOP.SESSION_INVALID, message);
-      this.jobsRuntime.clear(entry);
-      if (!entry.released) {
-        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-          accountId: id, status: 'failed', error: message,
-        });
-        entry.released = true;
-      }
-      await this.jobs.stop(JOB_KINDS.collection.kind, id, { message });
-      this.emit('collection', { accountId: id, view: this.collectionView(id) });
-    }
+    await offlineShared.stopCollectionOffline({
+      entry: this.#collectionEntry(id), jobsRuntime: this.jobsRuntime, jobs: this.jobs,
+      emit: (accountId, view) => this.emit('collection', { accountId, view }), view: (id) => this.collectionView(id),
+    }, id, message);
   }
 
   /** 换车停线：留下游标（停在中间态的真相不能被清掉），台账收口成终态。 */
   async #stopRebatchOffline(id, message) {
-    const entry = this.#rebatchEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.rebatch.kind, id);
-      if (view && view.status === JOB_STATUS.RUNNING) {
-        await this.jobs.stop(JOB_KINDS.rebatch.kind, id, { message });
-      }
-      return;
-    }
-    entry.done = true;
-    entry.stopRequested = true;
-    entry.message = String(message);
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-      entry.released = true;
-    }
-    entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'session', stopText: String(message) };
-    await this.jobs.stop(JOB_KINDS.rebatch.kind, id, { message, cursor: entry.cursor });
-    this.emit('rebatch', { accountId: id, view: this.rebatchView(id) });
+    await offlineShared.stopRebatchOffline({
+      entry: this.#rebatchEntry(id), jobView: (k, id) => this.jobView(k, id),
+      jobsRuntime: this.jobsRuntime, jobs: this.jobs,
+      emit: (...args) => this.emit(...args), view: (id) => this.rebatchView(id),
+    }, id, message);
   }
 
   /** 备货停线：同样是终态（失效不能靠「继续」恢复）。 */
   async #stopStockOffline(id, message) {
-    const entry = this.#stockEntry(id);
-    if (!entry) {
-      const view = this.jobView(JOB_KINDS.stock.kind, id);
-      if (view && view.status === JOB_STATUS.RUNNING) {
-        await this.jobs.stop(JOB_KINDS.stock.kind, id, { message });
-      }
-      return;
-    }
-    entry.status = COLLECTION_STATUS.STOPPED;
-    entry.message = String(message);
-    this.jobsRuntime.clear(entry);
-    if (!entry.released) {
-      this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
-      entry.released = true;
-    }
-    entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'session', stopText: String(message) };
-    await this.jobs.stop(JOB_KINDS.stock.kind, id, { message, cursor: entry.cursor });
-    this.emit('stock', { accountId: id, view: this.stockView(id) });
+    await offlineShared.stopStockOffline({
+      entry: this.#stockEntry(id), jobView: (k, id) => this.jobView(k, id),
+      jobsRuntime: this.jobsRuntime, jobs: this.jobs,
+      emit: (...args) => this.emit(...args), view: (id) => this.stockView(id),
+    }, id, message);
   }
 
   async #stopBacklogOffline(id, message) {
-    const entry = this.#backlogEntry(id);
-    if (entry) {
-      entry.status = COLLECTION_STATUS.STOPPED;
-      entry.message = message;
-      this.jobsRuntime.clear(entry);
-      if (!entry.released) {
-        this.jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-          accountId: id, status: 'failed', error: message,
-        });
-        entry.released = true;
-      }
-      await this.jobs.stop(JOB_KINDS.backlog.kind, id, { message });
-      this.emit('backlog', { accountId: id, view: this.backlogView(id) });
-    }
+    await offlineShared.stopBacklogOffline({
+      entry: this.#backlogEntry(id), jobsRuntime: this.jobsRuntime, jobs: this.jobs,
+      emit: (accountId, view) => this.emit('backlog', { accountId, view }), view: (id) => this.backlogView(id),
+    }, id, message);
   }
 
   #rebatchEntry(accountId) {
-    return this.rebatches.get(String(accountId)) || null;
+    return offlineShared.entryFor(this.rebatches, accountId);
   }
 
   #stockEntry(accountId) {
-    return this.stocks.get(String(accountId)) || null;
+    return offlineShared.entryFor(this.stocks, accountId);
   }
 
   #shelfOwner(id) {
-    const st = this.#stockEntry(id);
-    if (st && st.status === COLLECTION_STATUS.RUNNING) return SHELF_OWNER.STOCK;
-    const bl = this.#backlogEntry(id);
-    if (bl && bl.status === COLLECTION_STATUS.RUNNING) return SHELF_OWNER.BACKLOG;
-    return SHELF_OWNER.NONE;
+    return offlineShared.shelfOwner({ stocks: this.stocks, backlogs: this.backlogs }, id);
   }
 
   shelfOwnerView(accountId) {
@@ -749,18 +676,15 @@ export class LiveAssistantDomain {
   }
 
   async #selfProfile(id) {
-    const rec = this.#find(id);
-    const cookies = await this.#cookiesFor(id);
-    return buildSelfProfile(rec, cookies);
+    return commentShared.selfProfile({ find: (id) => this.#find(id), cookiesFor: (id) => this.#cookiesFor(id) }, id);
   }
 
   /** 该账号的任务客户端：优先复用监听器/场控已建立的 client，否则按登录态重建。 */
   async #followClient(id) {
-    const entry = this.danmakuPollers.get(id) || this.fieldControls.get(id);
-    if (entry && entry.client) return entry.client;
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return null;
-    return this.clientFactory({ accountId: id, cookies, signal: undefined });
+    return commentShared.followClient({
+      pollers: this.danmakuPollers, controls: this.fieldControls,
+      cookiesFor: (id) => this.#cookiesFor(id), clientFactory: (...args) => this.clientFactory(...args),
+    }, id);
   }
 
   /**
@@ -768,41 +692,15 @@ export class LiveAssistantDomain {
    * send 调平台非幂等写；verify 是只读回查：拉最新评论找「自己发的同内容」。
    */
   #commentSenderFor(id) {
-    let sender = this.commentSenders.get(id);
-    if (sender) return sender;
-    sender = createCommentSender({
-      send: async ({ liveId, content }) => {
-        const client = await this.#followClient(id);
-        if (!client) return appError(ERROR_CODES.NO_COOKIES, '该账号本机没有登录态，无法发评论');
-        const r = await client.commentPublish({ liveStreamId: liveId, commentContent: content });
-        if (isOk(r) && Number(r.value && r.value.result) !== 1) {
-          return appError(ERROR_CODES.PLATFORM_ERROR, businessMessage(r.value) || '平台拒绝发言');
-        }
-        return r;
-      },
-      verify: async ({ liveId, content }) => {
-        const client = await this.#followClient(id);
-        if (!client) return false;
-        const r = await client.fetchLatestComments({ liveStreamId: liveId });
-        if (!isOk(r)) return false;
-        const profile = await this.#selfProfile(id);
-        const body = String(content || '').replace(/^@\S+\s/, '');
-        return r.value.some((c) => isSelfMessage(c, profile)
-          && String(c && c.commentContent || '').includes(body));
-      },
-      now: this.now,
-      sleep: this.followSleep || undefined,
-    });
-    this.commentSenders.set(id, sender);
-    return sender;
+    return commentShared.commentSenderFor({
+      commentSenders: this.commentSenders, clientFor: () => this.#followClient(id),
+      profileFor: () => this.#selfProfile(id), now: this.now, sleep: this.followSleep,
+    }, id);
   }
 
   // ---------- F6：关键词回复库（落盘、去重、重启保留） ----------
   #followSchedule(entry, tick, waitMs) {
-    // 业务差异：跟播要求 entry.running 才排、不写 scheduledAt，且回调返回 tick 的 promise。
-    return this.jobsRuntime.schedule(entry, waitMs, tick, {
-      requireRunning: true, trackScheduledAt: false, returnTick: true,
-    });
+    return commentShared.followSchedule(this.jobsRuntime, entry, tick, waitMs);
   }
 
 }

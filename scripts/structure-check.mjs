@@ -14,6 +14,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const LIB = path.join(ROOT, 'miniapp', 'node', 'lib');
 const SERVICES = path.join(LIB, 'services');
+const SHARED = path.join(LIB, 'shared');
 
 const BASELINE = JSON.parse(readFileSync(path.join(HERE, 'structure-baseline.json'), 'utf8'));
 const TARGET = Object.freeze({ domain: 600, service: 700 });
@@ -61,6 +62,29 @@ function check(ok, text) {
   check(problems.length === 0,
     `单服务文件 ${files.length} 个：最大 ${top.name} 当前 ${top.cur} / 基线 ${top.base} / 目标上限 ${TARGET.service} 行`
     + (problems.length ? `；超限：${problems.join('；')}` : ''));
+}
+
+// 2b) shared 纯工具模块：必须登记基线，只准降，单文件上限与 services 相同（700 行）。
+{
+  const files = [];
+  if (existsSync(SHARED)) {
+    for (const f of readdirSync(SHARED).sort()) {
+      if (f.endsWith('.mjs')) files.push(['shared/' + f, path.join(SHARED, f)]);
+    }
+  }
+  const problems = [];
+  let top = { name: '—', cur: 0, base: 0 };
+  for (const [name, p] of files) {
+    const cur = lineCount(p);
+    const base = BASELINE.shared?.[name];
+    if (base === undefined) { problems.push(name + ' 未登记基线'); continue; }
+    if (cur > base) problems.push(name + ' 当前 ' + cur + ' 超基线 ' + base + '（+' + (cur - base) + '）');
+    if (cur > TARGET.service) problems.push(name + ' 超单文件上限 ' + TARGET.service + '（' + cur + '）');
+    if (cur > top.cur) top = { name, cur, base };
+  }
+  check(problems.length === 0,
+    'shared 纯工具模块 ' + files.length + ' 个：最大 ' + top.name + ' 当前 ' + top.cur + ' / 基线 ' + top.base + ' / 上限 ' + TARGET.service
+    + (problems.length ? '；超限：' + problems.join('；') : ''));
 }
 
 // 3) services/ 下不得互相 import

@@ -1,6 +1,12 @@
 {
-  "domain": 808,
+  "domain": 706,
   "client": 2437,
+  "shared": {
+    "shared/account-access.mjs": 16,
+    "shared/comment-sender.mjs": 63,
+    "shared/live-view.mjs": 43,
+    "shared/offline-stop.mjs": 95
+  },
   "services": {
     "backlog-service.mjs": 132,
     "cart-service.mjs": 449,
