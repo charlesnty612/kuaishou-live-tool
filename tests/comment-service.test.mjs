@@ -1,0 +1,161 @@
+// 发言是非幂等写：任何重试路径都不得重发同一条；结果未知只做只读回查，
+// 查不到就标「待人工确认」。这一层把「节流 + 40 字截断 + 配额结算 + 回查」收在
+// 一处，自动回复 / 手动 @ 回复 / 场控都走它，不允许各自发明重试。
+import { createCommentSender, COMMENT_MAX_LEN } from '../miniapp/node/lib/comment-service.mjs';
+import { ok, appError } from '../miniapp/node/lib/result.mjs';
+import { ERROR_CODES } from '../miniapp/node/lib/ks-errors.mjs';
+import { test, testAsync, assert, equal, fakeClock, summary } from './_harness.mjs';
+
+const mkEnv = (interval = 3000) => {
+  const clock = fakeClock();
+  const sleepCalls = [];
+  const sleep = async (ms) => { sleepCalls.push(ms); clock.advance(ms); };
+  return { clock, sleep, sleepCalls, interval };
+};
+
+// ---------- 成功路径 ----------
+await testAsync('明确成功：只发一次，state=sent，无回查', async () => {
+  const env = mkEnv();
+  let sends = 0;
+  let verifies = 0;
+  const sender = createCommentSender({
+    send: async () => { sends += 1; return ok({ result: 1 }); },
+    verify: async () => { verifies += 1; return false; },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const out = await sender.send({ liveId: '9001', content: '欢迎光临' });
+  equal(out.state, 'sent');
+  equal(sends, 1, '成功只发一次');
+  equal(verifies, 0, '明确成功不需要回查');
+});
+
+// ---------- 结果未知：只读回查，绝不重发 ----------
+await testAsync('结果未知 + 回查查到：state=sent，只发一次，回查一次', async () => {
+  const env = mkEnv();
+  let sends = 0;
+  let verifies = 0;
+  const sender = createCommentSender({
+    send: async () => { sends += 1; return appError(ERROR_CODES.INDETERMINATE_WRITE, '写请求结果未知'); },
+    verify: async () => { verifies += 1; return true; },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const out = await sender.send({ liveId: '9001', content: '欢迎光临' });
+  equal(out.state, 'sent');
+  equal(out.verified, true);
+  equal(sends, 1, '结果未知绝不重发');
+  equal(verifies, 1, '只读回查恰好一次');
+});
+
+await testAsync('结果未知 + 回查查不到：state=needs_confirm（待人工确认），只发一次', async () => {
+  const env = mkEnv();
+  let sends = 0;
+  let verifies = 0;
+  const sender = createCommentSender({
+    send: async () => { sends += 1; return appError(ERROR_CODES.INDETERMINATE_WRITE, '写请求结果未知'); },
+    verify: async () => { verifies += 1; return false; },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const out = await sender.send({ liveId: '9001', content: '欢迎光临' });
+  equal(out.state, 'needs_confirm');
+  assert(/人工/.test(out.message), '文案要说清是待人工确认：' + out.message);
+  equal(sends, 1, '查不到也不重发');
+  equal(verifies, 1);
+});
+
+await testAsync('结果未知 + 无回查能力：保守标 needs_confirm，不重发', async () => {
+  const env = mkEnv();
+  let sends = 0;
+  const sender = createCommentSender({
+    send: async () => { sends += 1; return appError(ERROR_CODES.INDETERMINATE_WRITE, '写请求结果未知'); },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const out = await sender.send({ liveId: '9001', content: '欢迎光临' });
+  equal(out.state, 'needs_confirm');
+  equal(sends, 1);
+});
+
+await testAsync('回查本身抛错：按查不到处理，绝不重发', async () => {
+  const env = mkEnv();
+  let sends = 0;
+  const sender = createCommentSender({
+    send: async () => { sends += 1; return appError(ERROR_CODES.INDETERMINATE_WRITE, '未知'); },
+    verify: async () => { throw new Error('回查接口挂了'); },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const out = await sender.send({ liveId: '9001', content: '欢迎光临' });
+  equal(out.state, 'needs_confirm');
+  equal(sends, 1, '回查失败也不重发');
+});
+
+// ---------- 明确失败：归还配额 ----------
+await testAsync('平台明确拒绝：state=rejected，归还配额（下一次不等待）', async () => {
+  const env = mkEnv();
+  const sender = createCommentSender({
+    send: async () => appError(ERROR_CODES.PLATFORM_ERROR, '内容违规'),
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const out = await sender.send({ liveId: '9001', content: 'A' });
+  equal(out.state, 'rejected');
+  equal(out.quotaReturned, true, '明确失败要归还配额');
+  const out2 = await sender.send({ liveId: '9001', content: 'B' });
+  equal(out2.waitedMs, 0, '归还配额后下一次不必等待');
+});
+
+await testAsync('登录态失效：state=rejected，不回查、不重发', async () => {
+  const env = mkEnv();
+  let verifies = 0;
+  const sender = createCommentSender({
+    send: async () => appError(ERROR_CODES.SESSION_INVALID, '登录失效'),
+    verify: async () => { verifies += 1; return false; },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const out = await sender.send({ liveId: '9001', content: 'A' });
+  equal(out.state, 'rejected');
+  equal(verifies, 0, '登录失效不需要回查');
+});
+
+// ---------- 节流 ----------
+await testAsync('节流：间隔不足时等待补齐，并把等待写进 waitedMs', async () => {
+  const env = mkEnv();
+  const sender = createCommentSender({
+    send: async () => ok({ result: 1 }),
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  await sender.send({ liveId: '9001', content: 'A' });
+  equal(env.sleepCalls.length, 0, '首次发送不等待');
+  const out2 = await sender.send({ liveId: '9001', content: 'B' });
+  equal(out2.waitedMs, 3000, '第二次要补齐 3 秒');
+  assert(env.sleepCalls.some((ms) => ms >= 3000), '真的 sleep 了补齐时长');
+});
+
+await testAsync('结果未知消耗配额：下一次发送仍要等完整间隔', async () => {
+  const env = mkEnv();
+  const sender = createCommentSender({
+    send: async () => appError(ERROR_CODES.INDETERMINATE_WRITE, '未知'),
+    verify: async () => false,
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  await sender.send({ liveId: '9001', content: 'A' });
+  const out2 = await sender.send({ liveId: '9001', content: 'B' });
+  equal(out2.waitedMs, 3000, '结果未知按「可能已发出」消耗配额，下一次仍等满间隔');
+});
+
+// ---------- 40 字截断 ----------
+await testAsync('超长内容截断到 40 字再发，out.truncated=true', async () => {
+  const env = mkEnv();
+  let sentContent = '';
+  const sender = createCommentSender({
+    send: async (p) => { sentContent = p.content; return ok({ result: 1 }); },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: env.interval,
+  });
+  const long = 'x'.repeat(100);
+  const out = await sender.send({ liveId: '9001', content: long });
+  equal(sentContent.length, COMMENT_MAX_LEN);
+  equal(out.truncated, true);
+});
+
+test('COMMENT_MAX_LEN 为 40', () => {
+  equal(COMMENT_MAX_LEN, 40);
+});
+
+summary();

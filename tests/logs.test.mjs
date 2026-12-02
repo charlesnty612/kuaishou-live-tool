@@ -1,0 +1,95 @@
+// I1 日志：分账号、按水位裁剪、写入即脱敏、水位线可查。
+import path from 'node:path';
+import { LogStore, logFileKey, DEFAULT_RETENTION_ROWS } from '../miniapp/node/lib/logs.mjs';
+import { test, testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
+
+const t = tempDir('ks-logs-');
+
+await testAsync('分账号：两个账号的日志互不混入', async () => {
+  const store = new LogStore({ dir: t.dir });
+  await store.append('账号_A0000001', { kind: 'boot', message: 'A 的第一条' });
+  await store.append('账号_B0000002', { kind: 'boot', message: 'B 的第一条' });
+  await store.append('账号_A0000001', { kind: 'check', message: 'A 的第二条' });
+  const a = await store.recent('账号_A0000001');
+  const b = await store.recent('账号_B0000002');
+  equal(a.length, 2);
+  equal(b.length, 1);
+  assert(a.every((r) => !String(r.msg).includes('B 的')), 'A 的日志混入了 B');
+});
+
+await testAsync('文件名：非 ASCII 账号落到不同文件（含稳定 hash）', async () => {
+  const k1 = logFileKey('账号_甲');
+  const k2 = logFileKey('账号_乙');
+  assert(k1 !== k2, '不同账号落到同一文件');
+  assert(/^[A-Za-z0-9_-]+__[0-9a-f]{12}$/.test(k1), '文件名形态不符：' + k1);
+});
+
+await testAsync('写入即脱敏：账号名与 cookie 值不落盘', async () => {
+  const store = new LogStore({ dir: t.dir });
+  await store.append('账号_C0000003', {
+    kind: 'check',
+    message: '账号_1234567890 校验失败 passToken=secret-value',
+    fields: { sid: 'cookie-secret', note: '账号_9876543210' },
+  });
+  const rows = await store.recent('账号_C0000003');
+  const text = JSON.stringify(rows);
+  assert(!text.includes('1234567890'), '账号名未脱敏：' + text);
+  assert(!text.includes('secret-value'), '凭据值未脱敏：' + text);
+  assert(!text.includes('9876543210'), '字段里的账号名未脱敏：' + text);
+});
+
+await testAsync('裁剪：超过水位只保留最近 N 条，并记录裁剪边界', async () => {
+  const dir = path.join(t.dir, 'trim');
+  const store = new LogStore({ dir, retentionRows: 5, trimSlack: 0 });
+  let lastTs = 0;
+  for (let i = 0; i < 12; i++) {
+    lastTs = 1_700_000_000_000 + i * 1000;
+    await store.append('账号_D0000004', { ts: lastTs, message: 'm' + i });
+  }
+  const rows = await store.recent('账号_D0000004', 100);
+  equal(rows.length, 5);
+  equal(rows[rows.length - 1].msg, 'm11');
+  equal(rows[0].msg, 'm7');
+  const stats = await store.stats('账号_D0000004');
+  equal(stats.retentionRows, 5);
+  equal(stats.droppedTotal, 7);
+  assert(stats.prunedBefore > 0, '没有记录裁剪水位');
+});
+
+await testAsync('裁剪：先追加后裁剪，任何时刻都能读到最新一条', async () => {
+  const dir = path.join(t.dir, 'append-first');
+  const store = new LogStore({ dir, retentionRows: 2, trimSlack: 0 });
+  await store.append('账号_E0000005', { message: 'first' });
+  await store.append('账号_E0000005', { message: 'second' });
+  await store.append('账号_E0000005', { message: 'third' });
+  const rows = await store.recent('账号_E0000005', 10);
+  equal(rows.map((r) => r.msg), ['second', 'third']);
+});
+
+await testAsync('并发追加：全部落盘且顺序不丢', async () => {
+  const store = new LogStore({ dir: path.join(t.dir, 'concurrent'), retentionRows: 1000 });
+  await Promise.all(Array.from({ length: 25 }, (_, i) => store.append('账号_F0000006', { message: 'p' + i })));
+  const rows = await store.recent('账号_F0000006', 100);
+  equal(rows.length, 25);
+});
+
+await testAsync('未知级别按 info 记（不吞日志）', async () => {
+  const store = new LogStore({ dir: path.join(t.dir, 'level') });
+  await store.append('账号_G0000007', { level: 'nonsense', message: 'x' });
+  const rows = await store.recent('账号_G0000007');
+  equal(rows[0].level, 'info');
+});
+
+await testAsync('读不存在的账号日志返回空数组，不抛错', async () => {
+  const store = new LogStore({ dir: path.join(t.dir, 'missing') });
+  equal(await store.recent('账号_H0000008'), []);
+  const stats = await store.stats('账号_H0000008');
+  equal(stats.rows, 0);
+});
+
+test('默认保留条数与设计口径一致', () => {
+  equal(DEFAULT_RETENTION_ROWS, 20000);
+});
+
+summary();
+t.cleanup();

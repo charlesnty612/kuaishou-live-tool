@@ -1,0 +1,7 @@
+# 本地运行数据（登录态、日志、统计、浏览器 profile），永不入库
+.local-data/
+node_modules/
+*.log
+
+# 内部文档，不入公开仓库
+docs/

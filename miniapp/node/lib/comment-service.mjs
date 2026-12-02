@@ -1,0 +1,109 @@
+// 发言发送编排：节流 + 40 字截断 + 配额结算 + 结果未知只读回查。
+//
+// 最重要的一条：发评论是非幂等写，任何路径都**不重发同一条**。
+//   - 明确成功（sent）：登记发送时刻（消耗配额）；
+//   - 平台明确拒绝（rejected）：归还配额，允许立即改词重试；
+//   - 结果未知（INDETERMINATE/网络/超时）：按「可能已发出」消耗配额，只做只读回查；
+//     回查查到算 sent，查不到标 needs_confirm（待人工确认），**绝不重发**。
+// 节流与登记的读-等-写在同一串行队列内完成，避免并发两条同时算出 wait≈0。
+import { isOk, isFail } from './result.mjs';
+import { ERROR_CODES } from './ks-errors.mjs';
+import { truncate } from './reply.mjs';
+
+export const COMMENT_MAX_LEN = 40;
+export const DEFAULT_COMMENT_MIN_INTERVAL_MS = 3000;
+
+// 明确失败（平台已给出确定结论）→ 归还配额，不需要回查。
+const DEFINITE_FAILURE_CODES = new Set([
+  ERROR_CODES.PLATFORM_ERROR,
+  ERROR_CODES.HTTP_ERROR,
+  ERROR_CODES.SESSION_INVALID,
+  ERROR_CODES.RATE_LIMITED,
+  'BAD_REQUEST',
+]);
+
+/**
+ * 创建一个发言发送器（每账号一份，跨自动回复/手动回复/场控共享同一个节流时钟）。
+ * send/verify 都是注入的：send 调 KsClient.commentPublish，verify 做只读回查
+ * （例如按内容与时间窗在最新评论里找这条是否已出现）；测试用替身。
+ */
+export function createCommentSender({
+  send, verify = null, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  minIntervalMs = DEFAULT_COMMENT_MIN_INTERVAL_MS, maxLen = COMMENT_MAX_LEN,
+} = {}) {
+  if (typeof send !== 'function') throw new Error('CommentSender 需要 send 函数');
+  const interval = Math.max(0, Number(minIntervalMs) || 0);
+  const limit = Math.max(1, Number(maxLen) || COMMENT_MAX_LEN);
+  let lastTs = 0;                 // 上次「已登记发送」的时刻；0 = 从未发过
+  let queue = Promise.resolve();
+
+  const finalize = (out) => {
+    const p = queue.then(() => out, () => out);
+    queue = p.then(() => {}, () => {});
+    return p;
+  };
+
+  async function perform({ liveId, content, minIntervalMs: perCallInterval }) {
+    const body = truncate(content, limit);
+    const truncated = String(content === null || content === undefined ? '' : content).length > limit;
+    const gap = perCallInterval === undefined ? interval : Math.max(0, Number(perCallInterval) || 0);
+
+    // 1) 节流：读上次时刻 -> 等待补齐 -> 登记「本次发送时刻」。
+    // lastTs===0 表示从未发过，首条不等。读-等-写在同一串行队列内，避免并发失效。
+    const prevTs = lastTs;
+    const sendAt = now();
+    const wait = prevTs === 0 ? 0 : gap - (sendAt - prevTs);
+    const waitedMs = Math.max(0, wait);
+    if (waitedMs > 0) await sleep(waitedMs);
+    const registeredAt = now();
+    lastTs = registeredAt;
+
+    // 2) 发送，只调用一次；任何路径都不重发。
+    let r;
+    try {
+      r = await send({ liveId, content: body });
+    } catch (e) {
+      r = { ok: false, error: { code: ERROR_CODES.NETWORK_ERROR, message: String(e?.message || e) } };
+    }
+
+    const base = { truncated, waitedMs, liveId, content: body };
+
+    if (isOk(r)) {
+      return { ...base, state: 'sent', message: 'ok', verified: false, quotaReturned: false };
+    }
+    if (isFail(r)) {
+      const code = r.error && r.error.code;
+      const message = (r.error && r.error.message) || '发送失败';
+      if (DEFINITE_FAILURE_CODES.has(code)) {
+        // 平台明确拒绝：评论确实没发出去，归还配额到「发送前」，下次可立即重试。
+        lastTs = prevTs;
+        return { ...base, state: 'rejected', message, verified: false, quotaReturned: true, code };
+      }
+      // 结果未知：只读回查，绝不重发。配额保持「可能已发出」的登记时刻。
+      let verified = false;
+      if (typeof verify === 'function') {
+        try { verified = Boolean(await verify({ liveId, content: body })); }
+        catch { verified = false; }
+      }
+      return {
+        ...base,
+        state: verified ? 'sent' : 'needs_confirm',
+        message: verified ? 'ok（回查确认已发出）' : '结果未知，未重发；请人工确认这条是否已发出',
+        verified, quotaReturned: false, code,
+      };
+    }
+    // 非标准返回：保守按「结果未知」处理，不重发。
+    return {
+      ...base, state: 'needs_confirm',
+      message: '结果未知，未重发；请人工确认这条是否已发出',
+      verified: false, quotaReturned: false,
+    };
+  }
+
+  return {
+    send(args) { return finalize(perform(args)); },
+    /** 供测试/重置：清空节流时钟（例如账号换场）。 */
+    reset() { lastTs = 0; },
+    get lastTs() { return lastTs; },
+  };
+}

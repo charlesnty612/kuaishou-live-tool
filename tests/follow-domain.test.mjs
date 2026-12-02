@@ -1,0 +1,241 @@
+// F 组领域层集成：七项能力接同一套地基（账号单例/自身画像/共享节流）。
+// 全部用进程内替身：不连平台、不用真实账号、不落真实数据。
+import path from 'node:path';
+import { LiveAssistantDomain } from '../miniapp/node/lib/domain.mjs';
+import { Authorizer } from '../miniapp/node/lib/auth.mjs';
+import { dirs } from '../miniapp/node/lib/paths.mjs';
+import { ok, appError } from '../miniapp/node/lib/result.mjs';
+import { ERROR_CODES } from '../miniapp/node/lib/ks-errors.mjs';
+import { testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
+
+const t = tempDir('ks-follow-');
+
+const loginCookies = () => ([
+  { name: 'userId', value: '10010001', domain: '.kwaixiaodian.com' },
+  { name: 'passToken', value: 'pt', domain: '.kwaixiaodian.com' },
+  { name: 'sid', value: 's', domain: '.kwaixiaodian.com' },
+]);
+
+/** 平台替身：记录发评论次数与拉取次数，按脚本返回弹幕/发送结果。 */
+const makeClient = (script = {}) => {
+  const calls = { publish: [], fetch: 0 };
+  return {
+    calls,
+    async sysInfo() { return ok({ result: 1, data: { sellerName: '测试小店' } }); },
+    async waitOnSale() { return ok({ result: 1, data: { liveStreamId: 9001 } }); },
+    async fetchLatestComments() {
+      calls.fetch += 1;
+      const page = typeof script.comments === 'function' ? script.comments(calls.fetch) : (script.comments || []);
+      return ok(page);
+    },
+    async commentPublish(args) {
+      calls.publish.push(args);
+      return typeof script.publish === 'function'
+        ? script.publish(calls.publish.length - 1)
+        : (script.publish || ok({ result: 1 }));
+    },
+  };
+};
+
+/** 定时器替身：不自动跑，测试手动 flush 一拍，才能精确断言「发了几次」。 */
+const makeTimers = () => {
+  const q = [];
+  return {
+    q,
+    setTimeout(fn, ms) { q.push({ fn, ms }); return q.length; },
+    clearTimeout() {},
+    async flush(n = 1) {
+      for (let i = 0; i < n && q.length; i += 1) { const item = q.shift(); await item.fn(); }
+    },
+  };
+};
+
+const setup = async (dir, client) => {
+  const timers = makeTimers();
+  const authorizer = new Authorizer({
+    dataDir: dirs(dir).authProfiles,
+    launcherFactory: () => ({ async launch() { return { async cookies() { return loginCookies(); }, async close() {} }; } }),
+    timeoutMs: 5000, pollMs: 10,
+  });
+  const d = new LiveAssistantDomain({
+    dataDir: dir, authorizer, clientFactory: () => client,
+    checkTimeoutMs: 3000, rotationTimers: timers, followSleep: async () => {},
+  });
+  await d.init();
+  await d.authorize({});
+  return { d, timers };
+};
+
+const ACCOUNT = '账号_10010001';
+
+// ---------- 覆盖6：关键词库落盘、重启保留、不重复 ----------
+await testAsync('关键词回复库：增删改查落盘，重启后仍在，同一词不重复入库', async () => {
+  const dir = path.join(t.dir, 'kw');
+  const client = makeClient();
+  const { d } = await setup(dir, client);
+  const a = await d.addKeywordReply({ accountId: ACCOUNT, keyword: '拍了', replyContent: '催单' });
+  assert(a.ok);
+  const b = await d.addKeywordReply({ accountId: ACCOUNT, keyword: '拍了', replyContent: '另一句' });
+  equal(b.value.exists, true, '重复词不重复入库');
+  equal(d.listKeywordReplies({ accountId: ACCOUNT }).value.length, 1);
+  await d.toggleKeywordReply({ accountId: ACCOUNT, id: a.value.id, enabled: false });
+  equal(d.listKeywordReplies({ accountId: ACCOUNT }).value[0].enabled, 0);
+  await d.dispose();
+
+  // 重启：同目录新建实例，库还在
+  const d2 = new LiveAssistantDomain({
+    dataDir: dir, clientFactory: () => client, followSleep: async () => {},
+  });
+  await d2.init();
+  const rows = d2.listKeywordReplies({ accountId: ACCOUNT }).value;
+  equal(rows.length, 1, '重启后关键词还在');
+  equal(rows[0].replyContent, '催单', '内容也没变');
+  await d2.dispose();
+});
+
+// ---------- 覆盖4：手填 ID 非法输入 ----------
+await testAsync('手填直播间 ID：非法输入给可读提示，不静默失败', async () => {
+  const dir = path.join(t.dir, 'badid');
+  const { d } = await setup(dir, makeClient());
+  const r = await d.ensureLiveId({ accountId: ACCOUNT, liveId: 'abc123' });
+  assert(!r.ok);
+  equal(r.error.code, 'BAD_LIVE_ID');
+  assert(/纯数字/.test(r.error.message), r.error.message);
+  const r2 = await d.ensureLiveId({ accountId: ACCOUNT, liveId: '9001 2' });
+  assert(!r2.ok, '带空格也非法');
+  await d.dispose();
+});
+
+await testAsync('手填直播间 ID：合法数字串被接受并标记 manual', async () => {
+  const dir = path.join(t.dir, 'goodid');
+  const { d } = await setup(dir, makeClient());
+  const r = await d.ensureLiveId({ accountId: ACCOUNT, liveId: '9001' });
+  assert(r.ok);
+  equal(r.value.manual, true);
+  await d.dispose();
+});
+
+// ---------- 覆盖1：自身消息不触发自动回复（domain 全链） ----------
+await testAsync('自身弹幕命中关键词：domain 全链下不发任何回复', async () => {
+  const dir = path.join(t.dir, 'self');
+  const client = makeClient({
+    comments: () => [
+      { commentId: 's1', fromUserId: '10010001', fromUserName: '测试小店', commentContent: '优惠券' },
+    ],
+  });
+  const { d, timers } = await setup(dir, client);
+  await d.addKeywordReply({ accountId: ACCOUNT, keyword: '优惠券', replyContent: '点小黄车' });
+  const start = await d.startDanmaku({ accountId: ACCOUNT });
+  assert(start.ok, JSON.stringify(start));
+  await timers.flush(1);
+  equal(client.calls.publish.length, 0, '自己发的弹幕一条回复都不能发（自循环防护）');
+  const view = d.danmakuView(ACCOUNT);
+  equal(view.selfSkipped, 0, '计数器由引擎记录，domain 视图不虚报');
+  await d.dispose();
+});
+
+await testAsync('观众弹幕命中关键词：只发一次回复（命中去重+节流）', async () => {
+  const dir = path.join(t.dir, 'viewer');
+  const client = makeClient({
+    comments: (n) => n === 1
+      ? [{ commentId: 'v1', fromUserId: '999', fromUserName: '张三', commentContent: '有优惠券吗' }]
+      : [{ commentId: 'v1', fromUserId: '999', fromUserName: '张三', commentContent: '有优惠券吗' }],
+  });
+  const { d, timers } = await setup(dir, client);
+  await d.addKeywordReply({ accountId: ACCOUNT, keyword: '优惠券', replyContent: '点小黄车' });
+  await d.startDanmaku({ accountId: ACCOUNT });
+  await timers.flush(2); // 两拍都返回同一条弹幕
+  equal(client.calls.publish.length, 1, '同一条弹幕只回复一次');
+  equal(client.calls.publish[0].commentContent, '@张三 点小黄车', '@前缀完整');
+  await d.dispose();
+});
+
+// ---------- 覆盖2：发言结果未知不重发 ----------
+await testAsync('手动 @ 回复结果未知：只发一次，标待人工确认，不重发', async () => {
+  const dir = path.join(t.dir, 'unknown');
+  const client = makeClient({
+    comments: () => [{ commentId: 'm1', fromUserId: '999', fromUserName: '李四', commentContent: '在吗' }],
+    publish: () => appError(ERROR_CODES.INDETERMINATE_WRITE, '写请求结果未知'),
+  });
+  const { d, timers } = await setup(dir, client);
+  await d.startDanmaku({ accountId: ACCOUNT });
+  await timers.flush(1); // 喂一条弹幕进 lastComments（不命中关键词，不自动发）
+  const before = client.calls.publish.length;
+  equal(before, 0, '弹幕不命中关键词，没有自动发');
+  const r = await d.sendManualReply({ accountId: ACCOUNT, commentId: 'm1', content: '在的' });
+  assert(r.ok, JSON.stringify(r));
+  equal(r.value.state, 'needs_confirm', '结果未知标待人工确认');
+  equal(client.calls.publish.length, before + 1, '手动回复只发一次，绝不重发');
+  await d.dispose();
+});
+
+await testAsync('手动 @ 回复：选中弹幕不存在给可读提示，不静默失败', async () => {
+  const dir = path.join(t.dir, 'nocmt');
+  const { d } = await setup(dir, makeClient());
+  const r = await d.sendManualReply({ accountId: ACCOUNT, commentId: '不存在', content: '你好' });
+  assert(!r.ok);
+  equal(r.error.code, 'DANMAKU_NOT_FOUND');
+  await d.dispose();
+});
+
+// ---------- 覆盖5+7：场控暂停恢复与公共层三态 ----------
+await testAsync('定时场控：暂停带原因、从上次位置继续、停止是终态', async () => {
+  const dir = path.join(t.dir, 'field');
+  const client = makeClient();
+  const { d, timers } = await setup(dir, client);
+  await d.saveFieldMsgs({ accountId: ACCOUNT, text: '欢迎\n点关注\n小黄车' });
+  const s = await d.startFieldControl({ accountId: ACCOUNT });
+  assert(s.ok, JSON.stringify(s));
+  equal(s.value.status, 'running');
+  await timers.flush(1);
+  equal(s.value.idx, 0);
+  let v = d.fieldControlView(ACCOUNT);
+  equal(v.idx, 1, '发了一条，光标推进到 1');
+  await d.pauseFieldControl({ accountId: ACCOUNT, reason: '用户暂停' });
+  v = d.fieldControlView(ACCOUNT);
+  equal(v.status, 'paused');
+  assert(/暂停/.test(v.pauseReasonText || '') || v.pauseReason, '暂停原因可读');
+  const pausedIdx = v.idx;
+  await d.resumeFieldControl({ accountId: ACCOUNT });
+  v = d.fieldControlView(ACCOUNT);
+  equal(v.status, 'running');
+  equal(v.idx, pausedIdx, '从上次位置继续，不从开头重来');
+  await d.stopFieldControl({ accountId: ACCOUNT });
+  v = d.fieldControlView(ACCOUNT);
+  equal(v.status, 'stopped', '停止是终态');
+  await d.dispose();
+});
+
+await testAsync('公共层三态：danmaku 台账随暂停如实变化，异常退出不自动恢复', async () => {
+  const dir = path.join(t.dir, 'jobs3');
+  const client = makeClient();
+  const { d } = await setup(dir, client);
+  await d.addKeywordReply({ accountId: ACCOUNT, keyword: 'x', replyContent: 'y' });
+  await d.startDanmaku({ accountId: ACCOUNT });
+  let dj = d.jobView('danmaku', ACCOUNT);
+  equal(dj.status, 'running');
+  await d.pauseDanmaku({ accountId: ACCOUNT, reason: '测试暂停' });
+  dj = d.jobView('danmaku', ACCOUNT);
+  equal(dj.status, 'paused');
+  assert(dj.pauseReasonText && /暂停|关闭|测试/.test(dj.pauseReasonText + dj.message), '暂停原因可读：' + JSON.stringify(dj));
+  const before = dj;
+  await d.startDanmaku({ accountId: ACCOUNT }); // 暂停态允许重新 start（release 已放锁）
+  dj = d.jobView('danmaku', ACCOUNT);
+  equal(dj.status, 'running');
+  await d.dispose();
+});
+
+await testAsync('单例：同账号弹幕监听占用期间，场控抢不到锁要给可读原因', async () => {
+  const dir = path.join(t.dir, 'jobs4');
+  const client = makeClient();
+  const { d } = await setup(dir, client);
+  await d.saveFieldMsgs({ accountId: ACCOUNT, text: '欢迎' });
+  await d.addKeywordReply({ accountId: ACCOUNT, keyword: 'x', replyContent: 'y' });
+  await d.startDanmaku({ accountId: ACCOUNT });
+  const r = await d.startFieldControl({ accountId: ACCOUNT });
+  assert(!r.ok, '同账号第二个长驻任务必须被拒绝');
+  assert(/弹幕监听|任务链|只允许一条/.test(r.error.message), '要给可读原因：' + r.error.message);
+  await d.dispose();
+});
+
+summary();

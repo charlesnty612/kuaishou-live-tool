@@ -1,0 +1,173 @@
+// 备货（E5）判定层与执行层：积压优先、一步一写、结果未知不重发、上架职责互斥。
+//
+// 全部用进程内替身：不连平台、不碰真实账号。关键断言是「写了几次、写的是哪条」——
+// 备货最贵的错是同一条商品被两条线各写一次（两次真实写入），以及超时后重发。
+import {
+  STOCK_DEFAULTS, STOCK_STEP, SHELF_OWNER, shelfOwnerText, normalizeStockConfig,
+  idleBackoffMs, pickStockBacklogRow, countStockBacklog, nextSearchItem,
+  stockProgress, emptyStockCursor, stockShouldStop,
+} from '../miniapp/node/lib/stock.mjs';
+import { runStockStep } from '../miniapp/node/lib/stock-service.mjs';
+import { test, testAsync, assert, equal, summary } from './_harness.mjs';
+
+// ---------------------------------------------------------------------------
+// 判定层
+// ---------------------------------------------------------------------------
+test('参数归一：间隔低于 10 秒夹到 10 秒，need 不超上限', () => {
+  const cfg = normalizeStockConfig({ need: 999, intervalMs: 1, pageIntervalMs: -1, maxPages: 999 });
+  equal(cfg.need, STOCK_DEFAULTS.maxNeed);
+  equal(cfg.intervalMs, STOCK_DEFAULTS.minIntervalMs);
+  equal(cfg.maxPages, 100);
+  assert(cfg.pageIntervalMs >= 0);
+});
+
+test('空转退避：1x / 3x / 6x / 10x 四档，只升不降', () => {
+  const b = STOCK_DEFAULTS.intervalMs;
+  equal(idleBackoffMs({ idleRounds: 0, baseMs: b }), b);
+  equal(idleBackoffMs({ idleRounds: 2, baseMs: b }), b);
+  equal(idleBackoffMs({ idleRounds: 3, baseMs: b }), b * 3);
+  equal(idleBackoffMs({ idleRounds: 10, baseMs: b }), b * 6);
+  equal(idleBackoffMs({ idleRounds: 20, baseMs: b }), b * 10);
+});
+
+test('积压优先挑最新入库，且排除终态与已试过的', () => {
+  const rows = [
+    { relItemId: '1', shelvedAt: 0, shelfFails: 0 },
+    { relItemId: '2', shelvedAt: 0, shelfFails: 0 },
+    { relItemId: '3', shelvedAt: 1, shelfFails: 0 },
+    { relItemId: '4', shelvedAt: 0, shelfFails: 3 },
+    { relItemId: '5', shelvedAt: 0, shelfFails: 0, authBlocked: 1 },
+    { relItemId: '6', shelvedAt: 0, shelfFails: 0, shelfState: 'unknown' },
+  ];
+  equal(pickStockBacklogRow(rows), rows[1], '最新入库未上架的优先');
+  equal(pickStockBacklogRow(rows, { exclude: ['2'] }), rows[0], '排除集里的不再挑');
+  equal(pickStockBacklogRow(rows, { exclude: ['2', '1'] }), null);
+  equal(countStockBacklog(rows), 2, '终态不算剩余');
+});
+
+test('搜索取件：跳过已见、已在库、平台已加、缺分销 ID', () => {
+  const page = [
+    { relItemId: '1', distributeItemId: 'd1', isAdded: false },
+    { relItemId: '2', distributeItemId: 'd2', isAdded: true },
+    { relItemId: '3', distributeItemId: '', isAdded: false },
+    { relItemId: '4', distributeItemId: 'd4', isAdded: false },
+  ];
+  const r = nextSearchItem(page, { seen: [], localIds: ['1'] });
+  equal(r.item.relItemId, '4', '1 已在库、2 已加、3 缺分销，只剩 4');
+  equal(r.seenIds, ['1', '2', '3', '4'], '被跳过的也要记 seen，避免下页重复评估');
+  const again = nextSearchItem(page, { seen: r.seenIds, localIds: [] });
+  equal(again.item, null, '同一页已全见过，不再给出可写项');
+});
+
+test('上架职责归属文本讲清互斥：同一账号同一时刻只有一个', () => {
+  assert(shelfOwnerText(SHELF_OWNER.STOCK).includes('自动补上架要等备货结束'));
+  assert(shelfOwnerText(SHELF_OWNER.BACKLOG).includes('备货要等它结束'));
+  assert(shelfOwnerText(SHELF_OWNER.NONE).includes('没有任务在负责上架'));
+});
+
+test('备货进度与停止判定：备够 / 连续失败都停，且文案如实', () => {
+  const done = stockProgress({ need: 3, shelved: 3, skipped: 1, phase: 'done' });
+  assert(done.text.includes('备货完成'), done.text);
+  equal(done.remaining, 0);
+  const stopped = stockProgress({ need: 5, shelved: 2, failed: 1, phase: 'stopped', stopText: '登录态失效' });
+  assert(stopped.text.includes('中途停止'), stopped.text);
+  assert(stopped.text.includes('原因：登录态失效'), stopped.text);
+  equal(stockShouldStop({ need: 3, shelved: 3 }).reason, 'need_met');
+  equal(stockShouldStop({ need: 10, shelved: 1, consecutiveFailures: 5 }).reason, 'failures');
+  equal(stockShouldStop({ need: 10, shelved: 1, consecutiveFailures: 2 }).stop, false);
+});
+
+// ---------------------------------------------------------------------------
+// 执行层：一步一写
+// ---------------------------------------------------------------------------
+const shelfClient = () => ({
+  async searchItems() { return { ok: true, value: { result: 1, data: { itemList: [] } } }; },
+});
+
+await testAsync('一步只写一件：消化积压优先，且不碰搜索', async () => {
+  const writes = [];
+  const applyShelf = async (p) => { writes.push(p.relItemId); return { writeCalls: 1, state: 'success' }; };
+  const cursor = emptyStockCursor({ need: 2, keyword: '口红' });
+  const out = await runStockStep({
+    client: shelfClient(), cursor,
+    rows: [{ relItemId: '10', distributeItemId: 'd10', soldCount: 100, shelvedAt: 0, shelfFails: 0 }],
+    deps: { applyShelf }, sleep: async () => {},
+  });
+  equal(out.action, 'backlog');
+  equal(writes, ['10'], '一步只发一次加货架写');
+  equal(out.cursor.shelved, 1);
+  equal(out.writeCalls, 1);
+});
+
+await testAsync('缺分销 ID 不写请求：直接移出队列', async () => {
+  let wrote = 0;
+  const marked = [];
+  const out = await runStockStep({
+    client: shelfClient(), cursor: emptyStockCursor({ need: 2 }),
+    rows: [{ relItemId: '10', distributeItemId: '', shelvedAt: 0, shelfFails: 0 }],
+    deps: { applyShelf: async () => { wrote += 1; }, markResult: async (id, v) => marked.push([id, v]) },
+    sleep: async () => {},
+  });
+  equal(wrote, 0, '空分销 ID 绝不能发写请求');
+  equal(out.action, 'failed');
+  assert(marked[0][1].fatal === true, '必须移出自动队列');
+});
+
+await testAsync('结果未知标待确认、退出自动队列，绝不重发', async () => {
+  let writes = 0;
+  const marked = [];
+  const out = await runStockStep({
+    client: shelfClient(), cursor: emptyStockCursor({ need: 2 }),
+    rows: [{ relItemId: '10', distributeItemId: 'd10', soldCount: 100, shelvedAt: 0, shelfFails: 0 }],
+    deps: {
+      applyShelf: async () => { writes += 1; return { writeCalls: 1, state: 'unknown', detail: 'timeout' }; },
+      markResult: async (id, v) => marked.push([id, v]),
+    },
+    sleep: async () => {},
+  });
+  equal(writes, 1, 'unknown 时只允许一次写，不重发');
+  equal(out.action, 'backlog', 'action 表示这一步走的是积压线');
+  equal(out.cursor.lastStep, STOCK_STEP.UNKNOWN, '具体结果在 lastStep 里如实标待确认');
+  assert(out.message.includes('未重发写请求'), out.message);
+  assert(marked[0][1].state === 'unknown' && marked[0][1].fatal === true);
+});
+
+await testAsync('登录态失效 -> 立即停线，且不再写', async () => {
+  let writes = 0;
+  const out = await runStockStep({
+    client: shelfClient(), cursor: emptyStockCursor({ need: 5 }),
+    rows: [{ relItemId: '10', distributeItemId: 'd10', soldCount: 100, shelvedAt: 0, shelfFails: 0 }],
+    deps: { applyShelf: async () => { writes += 1; return { writeCalls: 1, sessionInvalid: true, state: 'failure' }; } },
+    sleep: async () => {},
+  });
+  equal(writes, 1);
+  equal(out.stop, true);
+  equal(out.stopReason, 'session');
+});
+
+await testAsync('搜索补货一步一写：写成功后记入本地库', async () => {
+  let ensured = 0;
+  const writes = [];
+  const client = {
+    async searchItems() {
+      return { ok: true, value: { result: 1, data: { itemList: [
+        { relItemId: '77', distributeItemId: 'd77', itemTitle: '新品', zkFinalPrice: '9', soldCountThirtyDays: '88' },
+      ] } } };
+    },
+  };
+  const out = await runStockStep({
+    client, cursor: emptyStockCursor({ need: 2, keyword: '新品' }), rows: [],
+    deps: {
+      applyShelf: async (p) => { writes.push(p.relItemId); return { writeCalls: 1, state: 'success' }; },
+      ensureLocal: async () => { ensured += 1; },
+      localIds: [],
+    },
+    sleep: async () => {},
+  });
+  equal(out.action, 'search');
+  equal(writes, ['77']);
+  equal(ensured, 1, '搜到的新品要记入本地库，下一轮走积压线');
+  equal(out.writeCalls, 1);
+});
+
+summary();

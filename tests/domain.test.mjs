@@ -1,0 +1,244 @@
+// 领域编排：A1→A3→B7 的整链，以及重启对账、单例、统计、删除。
+import { readFile, readdir, writeFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import { LiveAssistantDomain } from '../miniapp/node/lib/domain.mjs';
+import { Authorizer } from '../miniapp/node/lib/auth.mjs';
+import { SecretStore } from '../miniapp/node/lib/secrets.mjs';
+import { ERROR_CODES } from '../miniapp/node/lib/ks-errors.mjs';
+import { dirs } from '../miniapp/node/lib/paths.mjs';
+import { ok, fail, AppError } from '../miniapp/node/lib/result.mjs';
+import { testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
+
+const t = tempDir('ks-domain-');
+
+const loginCookies = () => ([
+  { name: 'userId', value: '10010001', domain: '.kwaixiaodian.com' },
+  { name: 'passToken', value: 'pt', domain: '.kwaixiaodian.com' },
+  { name: 'sid', value: 's', domain: '.kwaixiaodian.com' },
+]);
+
+const fakeLauncher = (cookies = loginCookies()) => () => ({
+  async launch() {
+    return { async cookies() { return cookies; }, async close() {} };
+  },
+});
+
+// clientFactory 只接收 ({accountId, cookies, signal})，返回带 sysInfo 的客户端；
+// probe 是"这次探测返回什么"的替身，不是客户端本身（别在这里多包一层）。
+const makeClientFactory = (probe) => () => ({ sysInfo: async () => probe() });
+
+const makeDomain = (dir, {
+  probe = async () => ok({ result: 1, data: { sellerName: '测试小店' } }),
+  cookies = loginCookies(),
+  authTimeoutMs = 5000,
+} = {}) => {
+  const authorizer = new Authorizer({
+    dataDir: dirs(dir).authProfiles,
+    launcherFactory: fakeLauncher(cookies),
+    timeoutMs: authTimeoutMs,
+    pollMs: 10,
+  });
+  return new LiveAssistantDomain({
+    dataDir: dir,
+    authorizer,
+    clientFactory: makeClientFactory(probe),
+    checkTimeoutMs: 3000,
+  });
+};
+
+await testAsync('启动：生成状态文件并写一条系统日志', async () => {
+  const dir = path.join(t.dir, 'boot');
+  const d = makeDomain(dir);
+  await d.init();
+  const p = dirs(dir);
+  const state = JSON.parse(await readFile(p.state, 'utf8'));
+  equal(state.accounts, []);
+  assert(state.bootCount >= 1, '没有记录启动次数');
+  const logs = await d.recentLogs('__system__');
+  assert(logs.value.rows.length >= 1, '没有启动日志');
+  assert(logs.value.rows[0].msg.includes('服务已启动'), logs.value.rows[0].msg);
+  await d.dispose();
+});
+
+await testAsync('授权→校验：落账号、落登录态、状态来自平台', async () => {
+  const dir = path.join(t.dir, 'authorize');
+  const d = makeDomain(dir);
+  await d.init();
+  const r = await d.authorize({});
+  assert(r.ok, '授权应成功：' + JSON.stringify(r));
+  equal(r.value.accountId, '账号_10010001');
+  equal(r.value.check.status, 'online');
+
+  const snap = d.snapshot();
+  equal(snap.accounts.length, 1);
+  const acc = snap.accounts[0];
+  equal(acc.status, 'online');
+  assert(acc.hasCookies, '账号没标为已有登录态');
+  equal(acc.loginCookieHits, 3);
+
+  const secrets = new SecretStore({ dir: dirs(dir).secrets });
+  const saved = await secrets.load('账号_10010001');
+  assert(Array.isArray(saved) && saved.length === 3, '登录态没有落盘');
+  await d.dispose();
+});
+
+await testAsync('同账号重复授权：更新原记录，不产生第二条', async () => {
+  const dir = path.join(t.dir, 'reauth');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  await d.authorize({});
+  equal(d.snapshot().accounts.length, 1);
+  await d.dispose();
+});
+
+await testAsync('授权但识别不出身份：不保存登录态，给出可读原因', async () => {
+  const dir = path.join(t.dir, 'no-identity');
+  // 凑够 3 个以上登录 cookie，但一个身份字段都没有：这是"扫了消费者账号"的真实形态。
+  const cookies = [
+    { name: 'passToken', value: 'x', domain: '.kwaixiaodian.com' },
+    { name: 'merchantSessionKey', value: 'm', domain: '.kwaixiaodian.com' },
+    { name: 'kuaishou.shop.b_st', value: 'b', domain: '.kwaixiaodian.com' },
+    { name: 'sid', value: 's', domain: '.kwaixiaodian.com' },
+  ];
+  const d = makeDomain(dir, { cookies, authTimeoutMs: 2000 });
+  await d.init();
+  const r = await d.authorize({});
+  assert(!r.ok, '应失败');
+  equal(r.error.code, 'NO_IDENTITY');
+  assert(r.error.message.includes('userId'), r.error.message);
+  const secrets = new SecretStore({ dir: dirs(dir).secrets });
+  const files = await readdir(dirs(dir).secrets).catch(() => []);
+  equal(files, []);
+  await d.dispose();
+});
+
+await testAsync('校验 401：账号转 expired 并进入失效清单', async () => {
+  const dir = path.join(t.dir, 'expired');
+  const d = makeDomain(dir, {
+    probe: async () => fail(new AppError(ERROR_CODES.SESSION_INVALID, '登录态已失效')),
+  });
+  await d.init();
+  // 先直接写入账号与登录态，跳过授权（授权会调用同一个假客户端，结果一样）
+  const secrets = new SecretStore({ dir: dirs(dir).secrets });
+  await secrets.save('账号_10010001', loginCookies());
+  const r = await d.authorize({});
+  assert(r.ok, JSON.stringify(r));
+  equal(r.value.check.status, 'expired');
+  const snap = d.snapshot();
+  equal(snap.accounts[0].status, 'expired');
+  assert(snap.sessionInvalid.length >= 1, '没进入失效清单');
+  equal(snap.sessionInvalid[0].accountId, '账号_10010001');
+  await d.dispose();
+});
+
+await testAsync('B7：失效触发一条 error 日志，且去重窗口内不重复刷屏', async () => {
+  const dir = path.join(t.dir, 'dedupe');
+  const d = makeDomain(dir, { probe: async () => fail(new AppError(ERROR_CODES.SESSION_INVALID, '登录态已失效')) });
+  await d.init();
+  await d.authorize({});
+  await d.checkAccount('账号_10010001');
+  await d.checkAccount('账号_10010001');
+  const logs = await d.recentLogs('账号_10010001', 200);
+  const invalidRows = logs.value.rows.filter((r) => r.kind === 'session_invalid');
+  equal(invalidRows.length, 1, '失效日志被重复写入：' + invalidRows.length);
+  equal(invalidRows[0].level, 'error');
+  await d.dispose();
+});
+
+await testAsync('A6：账号被占用时校验被拒，原因可读', async () => {
+  const dir = path.join(t.dir, 'busy');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const held = d.locks.acquire('账号_10010001', { label: '自动更换商品', taskId: 'x1' });
+  assert(held.ok, '预置占用失败');
+  const r = await d.checkAccount('账号_10010001');
+  assert(!r.ok, '应被拒绝');
+  equal(r.error.code, 'ACCOUNT_BUSY');
+  assert(r.error.message.includes('自动更换商品'), r.error.message);
+  d.locks.release('账号_10010001', 'x1');
+  await d.dispose();
+});
+
+await testAsync('重启对账：上次 running 的任务标记为 interrupted，不残留占用', async () => {
+  const dir = path.join(t.dir, 'restart');
+  const p = dirs(dir);
+  await mkdir(dir, { recursive: true });
+  await writeFile(p.state, JSON.stringify({
+    version: 1,
+    accounts: [{ id: '账号_10010001', label: '账号_10010001', status: 'online', hasCookies: true }],
+    tasks: [{ id: 't-old', accountId: '账号_10010001', label: '自动更换商品', status: 'running', startedAt: 1 }],
+    sessionInvalid: {},
+    bootCount: 3,
+  }, null, 2), 'utf8');
+
+  const d = makeDomain(dir);
+  await d.init();
+  const snap = d.snapshot();
+  equal(snap.tasks[0].status, 'interrupted');
+  assert(String(snap.tasks[0].error).includes('进程重启'), snap.tasks[0].error);
+  equal(snap.running, [], '重启后仍有残留占用');
+  assert(snap.accounts[0].hasCookies === false, '登录态不应被凭空认定存在');
+  // 占用可以立刻重新获取
+  assert(d.locks.acquire('账号_10010001', { label: 'x' }).ok, '重启后无法立即占用');
+  await d.dispose();
+});
+
+await testAsync('删除账号：必须显式确认，删后连带清掉登录态', async () => {
+  const dir = path.join(t.dir, 'remove');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const refused = await d.removeAccount('账号_10010001', {});
+  assert(!refused.ok, '未确认时应拒绝');
+  equal(refused.error.code, 'CONFIRM_REQUIRED');
+  equal(d.snapshot().accounts.length, 1);
+
+  const done = await d.removeAccount('账号_10010001', { confirm: true });
+  assert(done.ok, JSON.stringify(done));
+  equal(d.snapshot().accounts.length, 0);
+  const secrets = new SecretStore({ dir: dirs(dir).secrets });
+  equal(await secrets.load('账号_10010001'), null);
+  await d.dispose();
+});
+
+await testAsync('I3：本轮/累计/讲解计数可累加可清零', async () => {
+  const dir = path.join(t.dir, 'stats');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  await d.recordCartAdded('账号_10010001', 2);
+  await d.recordExplained('账号_10010001', 'item-1');
+  let snap = d.snapshot();
+  equal(snap.totals.roundCarted, 2);
+  equal(snap.totals.totalCarted, 2);
+  equal(snap.totals.explainedTotal, 1);
+
+  await d.startRound('账号_10010001');
+  await d.recordCartAdded('账号_10010001', 1);
+  snap = d.snapshot();
+  equal(snap.totals.roundCarted, 1);
+  equal(snap.totals.totalCarted, 3);
+  equal(snap.totals.explainedTotal, 1);
+
+  const statsView = await d.accountStats('账号_10010001');
+  assert(statsView.ok, JSON.stringify(statsView));
+  assert(statsView.value.log.rows > 0, '日志统计为空');
+  await d.dispose();
+});
+
+await testAsync('I1/I6：日志按账号可读，账号名在落盘文本里已脱敏', async () => {
+  const dir = path.join(t.dir, 'privacy-log');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const logs = await d.recentLogs('账号_10010001', 50);
+  assert(logs.value.rows.length > 0, '没有日志');
+  const raw = await readFile(logs.value.rows.length ? path.join(dirs(dir).logs, (await readdir(dirs(dir).logs)).find((f) => f.endsWith('.jsonl') && !f.startsWith('meta'))) : dirs(dir).logs, 'utf8').catch(() => '');
+  assert(!raw.includes('10010001'), '落盘日志里出现明文账号 ID');
+  await d.dispose();
+});
+
+summary();
+t.cleanup();
