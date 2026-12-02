@@ -92,6 +92,7 @@ import { createDanmakuService } from './services/danmaku.mjs';
 import { createLogsService } from './services/logs.mjs';
 import { createAccountsService, defaultState as accountsDefaultState } from './services/accounts.mjs';
 import { createLifecycleService } from './services/lifecycle.mjs';
+import { FACADE } from './facade.mjs';
 
 export const defaultState = accountsDefaultState;
 
@@ -442,20 +443,6 @@ export class LiveAssistantDomain {
     // 门面兼容层：测试与少量遗留调用仍走 domain.<method>()。这里用统一映射
     // 动态挂到实例上，不逐个写方法（省行数）；转发目标就是上面注册的那批服务
     // 实例，与 server 直调的是同一份，不复制状态。
-    const FACADE = {
-      accounts: 'init find sessionInvalidList snapshot accountView runExclusive openBackend authorize importCookies cancelAuthorize checkAccount checkAll removeAccount ensureLiveId registerAbort stopAccount',
-      logs: 'exportLogs recentLogs logAccounts accountStats',
-      catalog: 'searchCatalog refineCatalog addToLocal importIds addFixedOne listCatalog deleteLocal clearLocal deleteFixed retryAuth markAuthBlocked',
-      cart: 'probeLive clearLive shelveItems readCart addToCart removeFromCart explainItem readExplaining settleCart',
-      rotation: 'rotationView startRotation pauseRotation resumeRotation stopRotation rotationTick',
-      collection: 'collectionView collectionMeta listKeywords addKeywords removeKeyword startCollection pauseCollection resumeCollection stopCollection collectionTick',
-      backlog: 'backlogView backlogMeta startBacklog pauseBacklog resumeBacklog stopBacklog backlogTick',
-      rebatch: 'rebatchView rebatchMeta startRebatch pauseRebatch resumeRebatch stopRebatch rebatchTick',
-      stock: 'stockView stockMeta startStock pauseStock resumeStock stopStock stockTick',
-      follow: 'listKeywordReplies addKeywordReply importKeywordReplies updateKeywordReply deleteKeywordReply toggleKeywordReply listFieldMsgs saveFieldMsgs sendManualReply fieldControlView startFieldControl pauseFieldControl resumeFieldControl stopFieldControl fieldControlTick',
-      danmaku: 'danmakuView startDanmaku pauseDanmaku resumeDanmaku stopDanmaku',
-      lifecycle: 'dispose',
-    };
     for (const [svc, names] of Object.entries(FACADE)) {
       for (const name of names.split(' ')) {
         this[name] = (...args) => this.services[svc][name](...args);
