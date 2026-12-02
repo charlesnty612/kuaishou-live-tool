@@ -8,6 +8,12 @@ import { testAsync, test, assert, equal, tempDir, summary } from './_harness.mjs
 
 const t = tempDir('ks-log-export-');
 
+const postJson = (port, p, data = {}) => call({
+  port, method: 'POST', path: p,
+  headers: { 'content-type': 'application/json; charset=utf-8', 'x-miniapp-request': '1' },
+  body: JSON.stringify(data),
+});
+
 const call = ({ port, method = 'GET', path: p = '/', headers = {}, body = null }) => new Promise((resolve, reject) => {
   const req = httpRequest({ host: '127.0.0.1', port, method, path: p, headers }, (res) => {
     const chunks = [];
@@ -46,6 +52,12 @@ await domain.logs.append('__system__', {
     + ' token=' + SENSITIVE.token + ' sid=' + SENSITIVE.cookie,
   fields: { note: '账号_40040001' },
 });
+const imported = await postJson(port, '/api/account/import-cookie', { text: JSON.stringify([
+  { name: 'userId', value: '40040001', domain: '.kwaixiaodian.com' },
+  { name: 'passToken', value: 'pt', domain: '.kwaixiaodian.com' },
+  { name: 'sid', value: 's', domain: '.kwaixiaodian.com' },
+]) });
+equal(imported.status, 200, imported.raw);
 await domain.logs.append('账号_40040001', { kind: 'test', message: 'A 账号自己的日志' });
 
 await testAsync('导出：返回可下载文本 + 哈希文件名，头部四项齐全', async () => {

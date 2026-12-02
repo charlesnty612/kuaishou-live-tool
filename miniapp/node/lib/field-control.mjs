@@ -7,6 +7,31 @@ export const FIELD_CONTROL_DEFAULTS = Object.freeze({
   intervalMs: 15000,
   minIntervalMs: 3000,
 });
+// 桌面版间隔输入是 5~3600 秒；Mini App 保留原风控下限 3 秒，上限照桌面版 1 小时。
+export const FIELD_INTERVAL_LIMITS = Object.freeze({
+  minMs: FIELD_CONTROL_DEFAULTS.minIntervalMs,
+  maxMs: 3600000,
+});
+
+/**
+ * 校验并归一化用户填入的场控间隔（毫秒）。
+ * 返回 { ok, value, error }：非法值必须明确拒绝，不能悄悄夹到边界后照跑，
+ * 否则用户填了 1 秒却按 3 秒发，会以为"填了没生效"。
+ */
+export function normalizeFieldIntervalMs(value) {
+  if (value === undefined || value === null || value === '') {
+    return { ok: true, value: FIELD_CONTROL_DEFAULTS.intervalMs };
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    return { ok: false, error: '场控间隔必须是数字（单位：秒），请填入 3 到 3600 之间的数字。' };
+  }
+  if (n < FIELD_INTERVAL_LIMITS.minMs || n > FIELD_INTERVAL_LIMITS.maxMs) {
+    return { ok: false, error: '场控间隔需在 ' + (FIELD_INTERVAL_LIMITS.minMs / 1000)
+      + ' 到 ' + (FIELD_INTERVAL_LIMITS.maxMs / 1000) + ' 秒之间（当前填的是 ' + n / 1000 + ' 秒）。' };
+  }
+  return { ok: true, value: Math.round(n) };
+}
 
 export function createFieldController({
   liveId = '', accountId = '', job = null,

@@ -25,6 +25,14 @@ html, body {
 
 .app { max-width: 1180px; margin: 0 auto; padding: 20px 22px 40px; }
 
+/* I2 页内查看导出文本：等宽 + 可滚动，避免长日志撑破卡片 */
+.log-view-text {
+  max-height: 420px; overflow: auto; margin: 10px 0 0; padding: 12px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius);
+  color: var(--text); font: 12px/1.5 Consolas, "Courier New", monospace;
+  white-space: pre-wrap; word-break: break-all;
+}
+
 .topbar {
   display: flex; align-items: center; justify-content: space-between;
   gap: 16px; padding: 6px 2px 18px;

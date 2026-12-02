@@ -52,6 +52,7 @@ All durable data lives in the plugin data directory the Host hands to the Node e
 | `logs/` | Local operation logs | Append-only |
 | `secrets/` | Login cookies, one file per account | On authorization; stored in plaintext on this machine, isolated by file permissions |
 | `auth-profiles/` | Temporary browser profile for QR sign-in | During authorization, removed afterwards |
+| `backend-profiles/` | Per-account browser profile used to open the Kuaishou console, holding a copy of that account's login state | Created on first console open; delete the folder to clear it |
 
 - Read: the package's own files under `miniapp/` and the files above in the data directory.
 - Not read: workspace files, Host files, conversation history, or the system credential store.

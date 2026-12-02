@@ -39,9 +39,10 @@
         登录态只保存在本机（文件权限隔离，没有系统级加密），不会上传。
       </p>
       <p class="hint" id="backend-hint">
-        每个账号后的「CPS 后台 / ZS 后台」会用<strong>应用内浏览器</strong>打开对应中控页
-        （创作服务平台 / 商家小店后台）。<strong>该浏览器不复用这里的扫码登录态</strong>：
-        打开后若跳到快手登录页，请在那里用自己的账号登录一次；登录态只留在应用内浏览器，不会上传。
+        每个账号后的「CPS 后台 / ZS 后台」会用<strong>本工具自带的浏览器</strong>打开一个<strong>可见的浏览器窗口</strong>
+        （创作服务平台 / 商家小店后台），落点在该账号专属的浏览器配置里。
+        <strong>登录态直接复用该账号扫码保存的那一份</strong>，无需重新登录；若仍跳到快手登录页，说明该登录态已失效，请在账号列表点「重新授权」。
+        关闭 Mini App 时这些后台窗口会一起关闭。
       </p>
 
       <div id="auth-panel" class="auth hidden">
@@ -93,7 +94,7 @@
             <th style="width:150px">最近校验</th>
             <th style="width:120px">本轮 / 累计</th>
             <th style="width:110px">讲解次数</th>
-            <th style="width:220px">操作</th>
+            <th style="width:360px">操作</th>
           </tr>
         </thead>
         <tbody id="accounts-body"></tbody>
@@ -561,6 +562,11 @@
           </div>
 
           <div id="follow-tab-field" class="follow-tabpanel hidden">
+            <div class="row gap wrap">
+              <label class="field-label" for="field-interval">轮发间隔（秒，3–3600）</label>
+              <input id="field-interval" class="input narrow" type="number" min="3" max="3600" step="1" value="15">
+              <span class="muted small">每发一条文案后等待的秒数；超出范围会提示，不会悄悄改值。</span>
+            </div>
             <p class="small muted">场控文案 (一条一行)</p>
             <textarea id="field-msgs" class="textarea" rows="6" placeholder="欢迎来到直播间&#10;点关注不迷路&#10;小黄车 1 号链接"></textarea>
             <div class="row gap wrap actions">
@@ -703,6 +709,13 @@
       </div>
       <div id="log-meta" class="muted mono small"></div>
       <ul id="log-rows" class="logs"></ul>
+      <div id="log-view-panel" class="auth hidden">
+        <div class="row gap wrap">
+          <strong id="log-view-title">导出的日志</strong>
+          <button id="btn-log-view-close" class="btn ghost" type="button">关闭</button>
+        </div>
+        <pre id="log-view-text" class="log-view-text"></pre>
+      </div>
     </section>
   </main>
 

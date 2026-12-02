@@ -144,6 +144,8 @@ function renderAccounts(data) {
       + '<button class="btn small" data-act="check" data-id="' + escapeHtml(a.id) + '">校验</button>'
       + '<button class="btn small" data-act="round" data-id="' + escapeHtml(a.id) + '">新一轮</button>'
       + '<button class="btn small" data-act="scan" data-id="' + escapeHtml(a.id) + '">重新授权</button>'
+      + '<button class="btn small" data-act="cps" data-id="' + escapeHtml(a.id) + '">CPS 后台</button>'
+      + '<button class="btn small" data-act="zs" data-id="' + escapeHtml(a.id) + '">ZS 后台</button>'
       + '<button class="btn small danger-ghost" data-act="remove" data-id="' + escapeHtml(a.id) + '">删除</button>'
       + '</div></td>'
       + '</tr>';
@@ -1855,7 +1857,20 @@ function saveFieldMsgs() {
   const text = $('field-msgs').value;
   return followAction('/api/follow/field-msgs/save', { text }, '场控文案已保存').then((r) => { if (r) follow.fieldMsgsTouched = false; return r; });
 }
-function fieldStart() { return followAction('/api/follow/field-control/start', {}, '定时场控已开启'); }
+function fieldStart() {
+  const raw = $('field-interval').value.trim();
+  if (raw === '') {
+    toast('请填写场控间隔（3–3600 秒）', 'bad');
+    return Promise.resolve(null);
+  }
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds < 3 || seconds > 3600) {
+    toast('场控间隔需在 3 到 3600 秒之间（当前：' + raw + '）', 'bad');
+    return Promise.resolve(null);
+  }
+  // 界面填秒，接口收毫秒；服务端仍做同一口径校验，双重保险。
+  return followAction('/api/follow/field-control/start', { intervalMs: seconds * 1000 }, '定时场控已开启');
+}
 function fieldPause() { return followAction('/api/follow/field-control/pause', {}, '定时场控已暂停'); }
 function fieldResume() { return followAction('/api/follow/field-control/resume', {}, '定时场控已继续'); }
 function fieldStop() { return followAction('/api/follow/field-control/stop', {}, '定时场控已停止'); }
@@ -1972,6 +1987,82 @@ async function loadLogs() {
   }
 }
 
+// ---------- A2：导入 cookie ----------
+
+function openCookieImport() {
+  $('cookie-import-panel').classList.remove('hidden');
+  $('cookie-import-status').textContent = '';
+}
+
+function closeCookieImport() {
+  $('cookie-import-panel').classList.add('hidden');
+  $('cookie-text').value = '';
+  $('cookie-file').value = '';
+  $('cookie-file-name').textContent = '';
+  $('cookie-import-status').textContent = '';
+}
+
+async function importCookieFromText() {
+  const text = $('cookie-text').value.trim();
+  if (!text) {
+    $('cookie-import-status').textContent = '内容为空。请选择 cookie JSON 文件或粘贴 JSON 内容；也可以点上方「扫码添加账号」。';
+    toast('请先选择文件或粘贴 cookie JSON', 'bad');
+    return;
+  }
+  $('cookie-import-status').textContent = '正在导入并校验登录态…';
+  try {
+    const data = await api('/api/account/import-cookie', { method: 'POST', body: { text } });
+    const msg = data.check && data.check.message ? '；' + data.check.message : '';
+    $('cookie-import-status').textContent = '导入成功，账号 ' + data.accountId + ' 已可用' + msg;
+    toast('导入成功，已保存登录态' + msg, 'ok');
+    closeCookieImport();
+    await loadState();
+    await loadLogs();
+  } catch (e) {
+    // 服务端每条失败原因都写成了可执行的下一步；这里原样展示，不只弹一行错误码。
+    $('cookie-import-status').textContent = e.message;
+    toast('导入失败：' + e.message, 'bad');
+  }
+}
+
+// ---------- I2：导出日志 ----------
+
+async function exportLogFile() {
+  const account = $('log-account').value || '__system__';
+  try {
+    const data = await api('/api/logs/export?account=' + encodeURIComponent(account));
+    // text 已带 BOM，Blob 直接编码即可，不要再补一个 BOM。
+    const blob = new Blob([data.text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = data.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已导出 ' + data.filename + '（' + data.rows + ' 条，已脱敏）', 'ok');
+  } catch (e) {
+    toast('导出失败：' + e.message, 'bad');
+  }
+}
+
+async function viewLogFile() {
+  const account = $('log-account').value || '__system__';
+  try {
+    const data = await api('/api/logs/export?account=' + encodeURIComponent(account));
+    $('log-view-text').textContent = data.text.replace(/^\uFEFF/, '');
+    $('log-view-title').textContent = data.filename + '（' + data.rows + ' 条，已脱敏）';
+    $('log-view-panel').classList.remove('hidden');
+  } catch (e) {
+    toast('打开查看失败：' + e.message, 'bad');
+  }
+}
+
+function closeLogView() {
+  $('log-view-panel').classList.add('hidden');
+}
+
 async function withBusy(fn) {
   if (state.busy) return;
   state.busy = true;
@@ -2067,13 +2158,46 @@ function onPickChange(ev) {
   if (kind === 'local') syncRetryButton();
 }
 
+// A5：用该账号扫码保存的登录态，在本工具自带浏览器里打开中控后台。
+// 服务端 domain.openBackend 从 secrets 读该账号 cookie，注入到账号专属的 playwright
+// 持久化 profile（launchPersistentContext，headless=false 可见窗口），再打开后台页。
+// URL 只写在服务端（backend.mjs），前端不硬编码外域地址。
+function openBackend(accountId, which) {
+  return withBusy(async () => {
+    try {
+      const data = await api('/api/backend/open', {
+        method: 'POST', body: { accountId, which },
+      });
+      const label = which === 'zs' ? '商家小店后台' : '创作服务平台后台';
+      if (data.atLogin) {
+        toast(label + '：登录态已失效，跳到了登录页，请点「重新授权」', 'bad');
+      } else {
+        toast('已在浏览器窗口打开' + label + '（复用该账号登录态）', 'ok');
+      }
+    } catch (e) { toast('打开后台失败：' + e.message, 'bad'); }
+  });
+}
+
 function bind() {
   $('btn-refresh').addEventListener('click', async () => { await loadState(); await loadCatalog(); await loadLogs(); });
   $('btn-scan').addEventListener('click', () => { void startAuthorize(''); });
   $('btn-auth-cancel').addEventListener('click', () => { void cancelAuthorize(); });
   $('btn-check-all').addEventListener('click', () => { void checkAll(); });
   $('btn-log-refresh').addEventListener('click', () => { void loadLogs(); });
+  $('btn-log-export').addEventListener('click', () => { void exportLogFile(); });
+  $('btn-log-view').addEventListener('click', () => { void viewLogFile(); });
+  $('btn-log-view-close').addEventListener('click', () => { closeLogView(); });
   $('log-account').addEventListener('change', () => { void loadLogs(); });
+  $('btn-cookie-import').addEventListener('click', () => { openCookieImport(); });
+  $('btn-cookie-import-cancel').addEventListener('click', () => { closeCookieImport(); });
+  $('btn-cookie-import-run').addEventListener('click', () => { void importCookieFromText(); });
+  $('cookie-file').addEventListener('change', async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    $('cookie-file-name').textContent = file.name;
+    $('cookie-text').value = await file.text();
+    $('cookie-import-status').textContent = '已读取文件，请点「确认导入」。';
+  });
 
   $('accounts-body').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-act]');
@@ -2083,6 +2207,8 @@ function bind() {
     if (act === 'check') void checkAccount(id);
     else if (act === 'round') void startRound(id);
     else if (act === 'scan') void startAuthorize(id);
+    else if (act === 'cps') void openBackend(id, 'cps');
+    else if (act === 'zs') void openBackend(id, 'zs');
     else if (act === 'remove') void removeAccount(id);
   });
 

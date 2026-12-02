@@ -200,6 +200,13 @@ export async function start(context) {
         const r = await domain.importCookies({ text: String(body.text || ''), label: String(body.label || '') });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
+      if (req.method === 'POST' && p === '/api/backend/open') {
+        const body = await readBody(req);
+        const r = await domain.openBackend({
+          accountId: readAccountId(body), which: String(body.which || ''),
+        });
+        return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
+      }
       if (req.method === 'POST' && p === '/api/authorize') {
         const body = await readBody(req);
         const r = await domain.authorize({ label: String(body.label || '') });
@@ -630,7 +637,11 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/follow/field-control/start') {
         const body = await readBody(req);
-        const r = await domain.startFieldControl({ accountId: readAccountId(body) });
+        const r = await domain.startFieldControl({
+          accountId: readAccountId(body),
+          // 只在用户真的填了值时透传；没填交给领域层用默认 15s。
+          ...(body.intervalMs === undefined || body.intervalMs === '' ? {} : { intervalMs: body.intervalMs }),
+        });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/follow/field-control/pause') {

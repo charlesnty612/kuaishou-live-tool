@@ -1,0 +1,115 @@
+// A5：把该账号的中控后台页开在 Mini App 自带的 playwright 浏览器里。
+//
+// 与宿主 FilePanel 浏览器是两套东西：这里用的是随包 vendor 的 playwright-core 驱动本机
+// Chrome/Edge 的持久化上下文（launchPersistentContext），也就是扫码授权用的同一类浏览器。
+// 登录态来源：账号扫码后 cookie 落在 dataDir/secrets/<account>.json（浏览器 profile 用完即删），
+// 本模块把这些 cookie 注入到账号专属的持久化 profile，再打开后台页，登录态天然带上。
+//
+// 形态如实说明：headless=false，会弹出一个可见的浏览器窗口，用户在该窗口里自己操作。
+// 实测（2026-12-03）：新 profile 无 cookie 时 CPS/ZS 都跳 login.kwaixiaodian.com；
+// context.addCookies 注入的 cookie 会被浏览器带到目标域（探针回显验证）。
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { fail, ok, AppError } from './result.mjs';
+
+export const BACKEND_URLS = Object.freeze({
+  cps: 'https://cps.kwaixiaodian.com/pc/promoter/selection-center/home',
+  zs: 'https://zs.kwaixiaodian.com/page/helper',
+});
+export const BACKEND_LABELS = Object.freeze({ cps: '创作服务平台（CPS）', zs: '商家小店后台（ZS）' });
+
+/** 账号专属、持久化 profile 目录：同一账号的后台窗口共享登录态与 cookie。 */
+export function profileDirFor(baseDir, accountId) {
+  const h = createHash('sha256').update(String(accountId)).digest('hex').slice(0, 16);
+  return path.join(baseDir, 'backend-profiles', h);
+}
+
+/** secrets 里的 cookie -> playwright addCookies 入参。expires 毫秒转秒，session cookie 不传。 */
+export function toPlaywrightCookies(cookies) {
+  const out = [];
+  for (const c of Array.isArray(cookies) ? cookies : []) {
+    if (!c || typeof c.name !== 'string' || !c.name) continue;
+    const item = { name: c.name, value: String(c.value ?? '') };
+    if (typeof c.domain === 'string' && c.domain) item.domain = c.domain;
+    else item.url = BACKEND_URLS.cps;
+    if (typeof c.path === 'string' && c.path) item.path = c.path;
+    else item.path = '/';
+    if (typeof c.httpOnly === 'boolean') item.httpOnly = c.httpOnly;
+    if (typeof c.secure === 'boolean') item.secure = c.secure;
+    if (['Strict', 'Lax', 'None'].includes(c.sameSite)) item.sameSite = c.sameSite;
+    const exp = Number(c.expires);
+    if (Number.isFinite(exp) && exp > 0) item.expires = exp > 1e12 ? Math.floor(exp / 1000) : exp;
+    out.push(item);
+  }
+  return out;
+}
+
+export class BackendOpener {
+  constructor({ dataDir, launcherFactory, logger = null } = {}) {
+    if (!dataDir || typeof launcherFactory !== 'function') {
+      throw new Error('BackendOpener 需要 dataDir 与 launcherFactory');
+    }
+    this.dataDir = path.resolve(dataDir);
+    this.launcherFactory = launcherFactory;
+    this.logger = logger;
+    this.contexts = new Map(); // accountId -> context（保持打开，用户自己操作）
+  }
+
+  /** 打开后台页。返回 { url, title, reused, cookieCount }，均为可回显的非敏感字段。 */
+  async open({ accountId, which, cookies }) {
+    if (!BACKEND_URLS[which]) return fail(new AppError('BAD_BACKEND', '未知后台类型：' + which));
+    if (!Array.isArray(cookies) || !cookies.length) {
+      return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
+    }
+    const url = BACKEND_URLS[which];
+    const pwCookies = toPlaywrightCookies(cookies);
+    if (!pwCookies.length) return fail(new AppError('NO_COOKIES', '登录态里没有可用 cookie'));
+
+    let entry = this.contexts.get(accountId);
+    let reused = false;
+    if (!entry || entry.closed) {
+      const launcher = this.launcherFactory();
+      if (!launcher) return fail(new AppError('BROWSER_NOT_FOUND', '未找到可用的本机浏览器（Chrome/Edge）'));
+      const userDataDir = profileDirFor(this.dataDir, accountId);
+      let context;
+      try {
+        context = await launcher.launch({ userDataDir, headless: false });
+      } catch (e) {
+        return fail(new AppError('BROWSER_LAUNCH_FAILED', '浏览器启动失败：' + (e?.message || String(e))));
+      }
+      context.on?.('close', () => {
+        const cur = this.contexts.get(accountId);
+        if (cur && cur.context === context) cur.closed = true;
+      });
+      entry = { context, closed: false };
+      this.contexts.set(accountId, entry);
+    } else {
+      reused = true;
+    }
+
+    try {
+      await entry.context.addCookies(pwCookies);
+      const page = entry.context.pages()[0] || await entry.context.newPage();
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      // 等一小段时间让登录态相关的异步跳转发生，回报的是用户实际会看到的落点。
+      await page.waitForTimeout(1500);
+      const finalUrl = page.url();
+      const title = await page.title().catch(() => '');
+      return ok({
+        url: finalUrl, title, reused, cookieCount: pwCookies.length,
+        atLogin: /login\.kwaixiaodian\.com/.test(finalUrl),
+      });
+    } catch (e) {
+      return fail(new AppError('BACKEND_OPEN_FAILED', '打开后台页失败：' + (e?.message || String(e))));
+    }
+  }
+
+  /** 关闭所有由本模块打开的浏览器窗口。dispose 要求 2 秒内完成，故并发关闭。 */
+  async dispose() {
+    const entries = [...this.contexts.values()];
+    this.contexts.clear();
+    await Promise.all(entries.map(async (entry) => {
+      try { await Promise.race([entry.context.close(), new Promise((r) => setTimeout(r, 1500))]); } catch {}
+    }));
+  }
+}

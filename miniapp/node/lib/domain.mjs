@@ -12,6 +12,7 @@ import { StatsStore } from './stats.mjs';
 import { SecretStore } from './secrets.mjs';
 import { AccountLocks } from './lock.mjs';
 import { Authorizer, MIN_LOGIN_COOKIE_HITS, loginCookieHits } from './auth.mjs';
+import { BackendOpener } from './backend.mjs';
 import { parseCookieJson } from './cookie-import.mjs';
 import { AccountChecker, CHECK_TIMEOUT_MS } from './check.mjs';
 import { SessionInvalidNotifier, ERROR_CODES, businessMessage } from './ks-errors.mjs';
@@ -79,7 +80,7 @@ import {
 } from './reply.mjs';
 import { createCommentSender } from './comment-service.mjs';
 import { createDanmakuPoller } from './danmaku.mjs';
-import { createFieldController } from './field-control.mjs';
+import { createFieldController, normalizeFieldIntervalMs, FIELD_CONTROL_DEFAULTS } from './field-control.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -244,6 +245,12 @@ export class LiveAssistantDomain {
       });
     });
     this.checker = checker || new AccountChecker({ clientFactory: this.clientFactory, timeoutMs: checkTimeoutMs });
+    // A5：用该账号 cookie 在 playwright 持久化 profile 里打开中控后台（可见浏览器窗口）。
+    this.backendOpener = new BackendOpener({
+      dataDir: this.dataDir,
+      launcherFactory: launcherFactory || (() => null),
+      logger: this.logger,
+    });
     this.authorizer = authorizer || new Authorizer({
       dataDir: this.paths.authProfiles, launcherFactory, emit, logger, now,
     });
@@ -416,7 +423,7 @@ export class LiveAssistantDomain {
         commentMaxLen: 40,
         seenMax: 2000,
         liveStoppedThreshold: 5,
-        fieldControlIntervalMs: 15000,
+        fieldControlIntervalMs: FIELD_CONTROL_DEFAULTS.intervalMs,
       },
       // 谁在负责上架（备货 / 自动补上架 / 都没有）：两条线共用同一个写动作，界面必须能看见。
       shelfOwner: this.state.accounts.length
@@ -485,6 +492,23 @@ export class LiveAssistantDomain {
       await this.#persist();
       this.emit('tasks', this.snapshot().tasks);
     }
+  }
+
+  // ---------- A5：打开账号对应的中控后台 ----------
+
+  async openBackend({ accountId, which }) {
+    const id = String(accountId || '');
+    if (!id) return fail(new AppError('NO_ACCOUNT', '请先选择账号'));
+    const rec = this.#find(id);
+    if (rec.error) return fail(rec.error);
+    const cookies = await this.#cookiesFor(id);
+    const res = await this.backendOpener.open({ accountId: id, which, cookies: cookies || [] });
+    if (isOk(res)) {
+      await this.#log(id, 'info', 'backend_open',
+        '已在内置浏览器打开' + (which === 'zs' ? '商家小店后台' : '创作服务平台后台'),
+        { which, reused: res.value.reused, atLogin: res.value.atLogin, cookieCount: res.value.cookieCount });
+    }
+    return res;
   }
 
   // ---------- A1：扫码授权 ----------
@@ -4554,7 +4578,8 @@ export class LiveAssistantDomain {
     if (!entry && !rec) return null;
     if (entry && entry.ctrl) {
       const v = entry.ctrl.view();
-      return { ...v, accountId: id, newMessages: this.replyStore.listFieldMsgs(id).filter((m) => Number(m.enabled) === 1).length };
+      return { ...v, accountId: id, intervalMs: entry.intervalMs,
+        newMessages: this.replyStore.listFieldMsgs(id).filter((m) => Number(m.enabled) === 1).length };
     }
     const base = rec || {};
     const c = base.cursor || {};
@@ -4574,6 +4599,10 @@ export class LiveAssistantDomain {
   async startFieldControl({ accountId, intervalMs = undefined } = {}) {
     const { id, error } = this.#requireAccount(accountId);
     if (error) return fail(error);
+    // 先校验再动任何状态：非法值不许悄悄夹到边界后照跑。
+    const interval = normalizeFieldIntervalMs(intervalMs);
+    if (!interval.ok) return fail(new AppError('BAD_REQUEST', interval.error, { field: 'intervalMs' }));
+    const effectiveMs = interval.value;
     const existing = this.fieldControls.get(id);
     if (existing && existing.running) {
       return fail(new AppError('FIELD_CONTROL_RUNNING', '该账号的定时场控已在运行：先停止再重新开始'));
@@ -4600,7 +4629,7 @@ export class LiveAssistantDomain {
         round: Number(resumeCursor && resumeCursor.round) || 0,
         sent: Number(resumeCursor && resumeCursor.sent) || 0,
         failed: Number(resumeCursor && resumeCursor.failed) || 0,
-        lastState: '', liveStreamId: live.id, msgs: msgs.map((m) => m.content),
+        lastState: '', liveStreamId: live.id, msgs: msgs.map((m) => m.content), intervalMs: effectiveMs,
       });
       const sender = this.#commentSenderFor(id);
       const ctrl = createFieldController({
@@ -4610,14 +4639,13 @@ export class LiveAssistantDomain {
         onWarn: (m) => { void this.#log(id, 'warn', 'field_warn', String(m)); },
         onLog: (m) => { void this.#log(id, 'info', 'field_log', String(m)); },
         onSent: (e) => { this.emit('fieldControl', { accountId: id, kind: 'sent', ...e }); },
-        now: this.now, sleep: this.followSleep || undefined,
-        ...(intervalMs === undefined ? {} : { intervalMs }),
+        now: this.now, sleep: this.followSleep || undefined, intervalMs: effectiveMs,
       });
       // 把台账恢复的 cursor 灌回 controller（它有自己独立的 cursor 副本）。
       if (resumeCursor) ctrl.restoreCursor(resumeCursor);
       const entry = {
         job, ctrl, client, taskId: claim.taskId, record: claim.record, released: false,
-        running: true, timer: null, hasTimer: false,
+        running: true, timer: null, hasTimer: false, intervalMs: effectiveMs,
       };
       this.fieldControls.set(id, entry);
       await this.jobs.upsert({
@@ -4628,10 +4656,12 @@ export class LiveAssistantDomain {
         if (!entry.running) return;
         await ctrl.tick();
         try { await this.jobs.syncCursor(JOB_KINDS.field_control.kind, id, ctrl.cursor); } catch {}
-        if (entry.running) this.#followSchedule(entry, loop, 15000);
+        if (entry.running) this.#followSchedule(entry, loop, entry.intervalMs);
       };
       this.#followSchedule(entry, loop, 0);
-      await this.#log(id, 'info', 'field_control_start', '定时场控已启动（直播间 ' + maskLiveStreamId(live.id) + '，' + msgs.length + ' 条文案）');
+      await this.#log(id, 'info', 'field_control_start', '定时场控已启动（直播间 ' + maskLiveStreamId(live.id)
+        + '，' + msgs.length + ' 条文案，间隔 ' + Math.round(effectiveMs / 1000) + ' 秒）',
+        { intervalMs: effectiveMs });
       this.emit('fieldControl', { accountId: id, view: this.fieldControlView(id) });
       return ok(this.fieldControlView(id));
     } catch (e) {
@@ -4705,6 +4735,7 @@ export class LiveAssistantDomain {
   }
 
   async dispose() {
+    try { await this.backendOpener.dispose(); } catch {}
     try { this.authorizer.cancel(); } catch {}
     // 定时器必须在退出前摘掉：否则进程被 dispose 之后还会有一拍在后台发讲解请求。
     for (const [id, entry] of this.rotations) {
