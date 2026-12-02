@@ -131,7 +131,11 @@ export async function start(context) {
   };
 
   const clientHtml = await readFile(join(pluginRoot, 'miniapp/client/index.html'));
-  const clientJs = await readFile(join(pluginRoot, 'miniapp/client/app.js'));
+  // 前端已按能力拆成 api.mjs + views/*.mjs + 瘦入口 app.js；拼装顺序由 miniapp/client/parts.json 统一登记，
+  // server 与 tests/_client-source.mjs 共读同一份清单，消除两处顺序表漂移。
+  // 对浏览器 URL（/app.js）与行为零变更；登记守卫见 tests/client-parts.test.mjs。
+  const CLIENT_PARTS = JSON.parse(await readFile(join(pluginRoot, 'miniapp/client/parts.json'), 'utf8'));
+  const clientJs = (await Promise.all(CLIENT_PARTS.map(f => readFile(join(pluginRoot, 'miniapp/client', f))))).join('');
   const clientCss = await readFile(join(pluginRoot, 'miniapp/client/app.css'));
 
   const readAccountId = (body) => String((body && body.accountId) || '');

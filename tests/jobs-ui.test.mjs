@@ -6,13 +6,14 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, assert, equal, summary } from './_harness.mjs';
+import { clientSource } from './_client-source.mjs'; // 取法：前端已拆片，改从拼接源读取，断言不变
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const read = (rel) => readFileSync(path.join(ROOT, rel), 'utf8');
 
 const html = read('miniapp/client/index.html');
-const js = read('miniapp/client/app.js');
+const js = clientSource(); // 取法变更：原为 read(app.js)，现按 server 顺序拼接分片
 const css = read('miniapp/client/app.css');
 const server = read('miniapp/node/server.mjs');
 

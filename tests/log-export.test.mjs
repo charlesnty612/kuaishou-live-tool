@@ -5,6 +5,7 @@ import { start } from '../miniapp/node/server.mjs';
 import { redactForLog } from '../miniapp/node/lib/privacy.mjs';
 import { ok } from '../miniapp/node/lib/result.mjs';
 import { testAsync, test, assert, equal, tempDir, summary } from './_harness.mjs';
+import { clientSource } from './_client-source.mjs'; // 取法：前端已拆片，改从拼接源读取，断言不变
 
 const t = tempDir('ks-log-export-');
 
@@ -119,7 +120,7 @@ await testAsync('界面：日志卡有导出与查看两个入口，服务端有
   const { readFileSync } = await import('node:fs');
   const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
   const html = readFileSync(path.join(ROOT, 'miniapp/client/index.html'), 'utf8');
-  const js = readFileSync(path.join(ROOT, 'miniapp/client/app.js'), 'utf8');
+  const js = clientSource(); // 取法变更：原为 readFileSync(app.js)，现按 server 顺序拼接分片
   const server = readFileSync(path.join(ROOT, 'miniapp/node/server.mjs'), 'utf8');
   assert(html.includes('btn-log-export'), '缺少导出按钮');
   assert(html.includes('btn-log-view'), '缺少查看按钮');
