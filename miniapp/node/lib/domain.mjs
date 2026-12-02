@@ -89,6 +89,7 @@ import { createRebatchService } from './services/rebatch.mjs';
 import { createStockService } from './services/stock.mjs';
 import { createFollowService } from './services/follow.mjs';
 import { createDanmakuService } from './services/danmaku.mjs';
+import { createLogsService } from './services/logs.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -115,6 +116,7 @@ export class LiveAssistantDomain {
   #stockService = null;
   #followService = null;
   #danmakuService = null;
+  #logsService = null;
 
   constructor({
     dataDir, logger = null, emit = () => {}, now = () => Date.now(),
@@ -377,6 +379,10 @@ export class LiveAssistantDomain {
       jobView: (k, id) => self.jobView(k, id), jobs: self.jobs, jobsRuntime: self.jobsRuntime,
       followSchedule: (entry, tick, waitMs) => self.#followSchedule(entry, tick, waitMs),
       now: (...args) => self.now(...args),
+    });
+    this.#logsService = createLogsService({
+      logs: self.logs, statsStore: self.stats, find: (id) => self.#find(id),
+      accounts: () => self.state.accounts, log: (...args) => self.#log(...args), now: self.now,
     });
   }
 
@@ -795,17 +801,7 @@ export class LiveAssistantDomain {
 
   // ---------- I2：导出运行日志 ----------
 
-  async exportLogs(accountId) {
-    const id = String(accountId ?? '');
-    if (id !== SYSTEM_ACCOUNT_ID && !this.#find(id)) {
-      return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
-    }
-    const out = await this.logs.exportText(id, { now: this.now });
-    await this.#log(SYSTEM_ACCOUNT_ID, 'info', 'log_export',
-      '已导出 ' + maskAccountLabel(id) + ' 的运行日志（' + out.rows + ' 条）',
-      { rows: out.rows, prunedBefore: out.stats.prunedBefore });
-    return ok(out);
-  }
+  async exportLogs(accountId) { return this.#logsService.exportLogs(accountId); }
 
   // ---------- 账号删除 ----------
 
@@ -924,24 +920,9 @@ export class LiveAssistantDomain {
 
   // ---------- I1 / I3：日志与统计 ----------
 
-  async recentLogs(accountId, limit = 200) {
-    const rows = await this.logs.recent(String(accountId), limit);
-    const stats = await this.logs.stats(String(accountId));
-    return ok({ rows, stats });
-  }
-
-  async logAccounts() {
-    const ids = [...this.state.accounts.map((a) => a.id), SYSTEM_ACCOUNT_ID];
-    return ok(ids.map((id) => ({ id, label: id === SYSTEM_ACCOUNT_ID ? '系统' : id })));
-  }
-
-  async accountStats(accountId) {
-    const id = String(accountId);
-    if (id !== SYSTEM_ACCOUNT_ID && !this.#find(id)) {
-      return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
-    }
-    return ok({ stats: this.stats.snapshot(id), log: await this.logs.stats(id) });
-  }
+  async recentLogs(accountId, limit = 200) { return this.#logsService.recentLogs(accountId, limit); }
+  async logAccounts() { return this.#logsService.logAccounts(); }
+  async accountStats(accountId) { return this.#logsService.accountStats(accountId); }
 
   async startRound(accountId) {
     const id = String(accountId);
