@@ -90,23 +90,18 @@ import { createStockService } from './services/stock.mjs';
 import { createFollowService } from './services/follow.mjs';
 import { createDanmakuService } from './services/danmaku.mjs';
 import { createLogsService } from './services/logs.mjs';
+import { createAccountsService, defaultState as accountsDefaultState } from './services/accounts.mjs';
 
-export const defaultState = () => ({
-  version: 1,
-  accounts: [],
-  tasks: [],
-  sessionInvalid: {},
-  bootCount: 0,
-});
+export const defaultState = accountsDefaultState;
 
 const MAX_TASKS = 60;
 
 /** 逐条验证导入时每条之间的等待（毫秒）：平台对高频搜索有风控，宁可慢一点。 */
 export const IMPORT_THROTTLE_MS = 1000;
 
-
 export class LiveAssistantDomain {
   #unregisterNotifier = null;
+  #accountsService = null;
   #catalogService = null;
   #cartService = null;
   #rotationService = null;
@@ -306,8 +301,46 @@ export class LiveAssistantDomain {
     this.authorizer = authorizer || new Authorizer({
       dataDir: this.paths.authProfiles, launcherFactory, emit, logger, now,
     });
-    this.#unregisterNotifier = this.notifier.register((accountId) => this.#onSessionInvalid(accountId));
     const self = this;
+    this.#accountsService = createAccountsService({
+      getState: () => self.state, setState: (s) => { self.state = s; },
+      getLastError: () => self.lastError, setLastError: (e) => { self.lastError = e; },
+      nextSeq: () => (++self.seq),
+      store: self.store, locks: self.locks, secrets: self.secrets, stats: self.stats,
+      jobs: self.jobs, catalog: self.catalog, collectionStore: self.collectionStore,
+      replyStore: self.replyStore, logs: self.logs,
+      authorizer: self.authorizer, backendOpener: self.backendOpener, checker: self.checker,
+      notifier: self.notifier, clientFactory: (...args) => self.clientFactory(...args),
+      aborts: self.aborts, liveSessions: self.liveSessions, rotations: self.rotations,
+      collections: self.collections, backlogs: self.backlogs, rebatches: self.rebatches,
+      stocks: self.stocks, danmakuPollers: self.danmakuPollers, fieldControls: self.fieldControls,
+      commentSenders: self.commentSenders, searchStates: self.searchStates,
+      explainThrottles: self.explainThrottles, snapshotTrackers: self.snapshotTrackers,
+      now: (...args) => self.now(...args), log: (...args) => self.#log(...args),
+      persist: () => self.#persist(), emit: (...args) => self.emit(...args), logger: self.logger,
+      requireAccount: (a) => self.#requireAccount(a), cookiesFor: (id) => self.#cookiesFor(id),
+      liveView: (id) => self.#liveView(id),
+      rotationView: (id) => self.#rotationService.rotationView(id),
+      collectionView: (id) => self.#collectionService.collectionView(id),
+      backlogView: (id) => self.#backlogService.backlogView(id),
+      rebatchView: (id) => self.#rebatchService.rebatchView(id),
+      stockView: (id) => self.#stockService.stockView(id),
+      danmakuView: (id) => self.#danmakuService.danmakuView(id),
+      fieldControlView: (id) => self.#followService.fieldControlView(id),
+      shelfOwnerView: (id) => self.shelfOwnerView(id),
+      collectionMeta: () => self.#collectionService.collectionMeta(),
+      backlogMeta: () => self.#backlogService.backlogMeta(),
+      rebatchMeta: () => self.#rebatchService.rebatchMeta(),
+      stockMeta: () => self.#stockService.stockMeta(),
+      jobViews: () => self.jobs.views(),
+      rotationEntry: (id) => self.#rotationEntry(id), jobsRuntime: self.jobsRuntime,
+      stopCollectionOffline: (id, msg) => self.#stopCollectionOffline(id, msg),
+      stopBacklogOffline: (id, msg) => self.#stopBacklogOffline(id, msg),
+      stopRebatchOffline: (id, msg) => self.#stopRebatchOffline(id, msg),
+      stopStockOffline: (id, msg) => self.#stopStockOffline(id, msg),
+      maxTasks: MAX_TASKS,
+    });
+    this.#unregisterNotifier = this.notifier.register((accountId) => this.#accountsService.onSessionInvalid(accountId));
     this.#catalogService = createCatalogService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), emit: (...args) => self.emit(...args), importSleep: self.importSleep, importThrottleMs: self.importThrottleMs, log: (...args) => self.#log(...args), now: self.now, registerAbort: (id, fn) => self.registerAbort(id, fn), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.runExclusive(id, label, fn), searchStates: self.searchStates });
     this.#cartService = createCartService({ catalogStore: self.catalog, clientFactory: (...args) => self.clientFactory(...args), cookiesFor: (id) => self.#cookiesFor(id), ensureLiveId: (id, client) => self.#ensureLiveId(id, client), explainSleep: self.explainSleep, explainThrottleFor: (id) => self.#explainThrottleFor(id), liveSessions: self.liveSessions, liveView: (id) => self.#liveView(id), log: (...args) => self.#log(...args), now: self.now, recordCartAdded: (id, n) => self.recordCartAdded(id, n), recordExplained: (id, item) => self.recordExplained(id, item), requireAccount: (a) => self.#requireAccount(a), runExclusive: (id, label, fn) => self.runExclusive(id, label, fn), snapshotTrackerFor: (id) => self.#snapshotTrackerFor(id), stats: self.stats });
     this.#rotationService = createRotationService({
@@ -398,527 +431,39 @@ export class LiveAssistantDomain {
     return next;
   }
 
-  async init() {
-    const loaded = await this.store.load();
-    const base = defaultState();
-    if (loaded.value && typeof loaded.value === 'object') {
-      base.accounts = Array.isArray(loaded.value.accounts) ? loaded.value.accounts : [];
-      base.tasks = Array.isArray(loaded.value.tasks) ? loaded.value.tasks : [];
-      base.sessionInvalid = loaded.value.sessionInvalid && typeof loaded.value.sessionInvalid === 'object'
-        ? loaded.value.sessionInvalid : {};
-    }
-    base.accounts = base.accounts
-      .filter((a) => a && typeof a.id === 'string' && a.id)
-      .map((a) => normalizeAccountRecord(a, this.now()));
-    base.bootCount = (Number(loaded.value?.bootCount) || 0) + 1;
-    base.startedAt = this.now();
+  async init() { await this.#accountsService.init(); return this; }
 
-    // 启动对账：上次进程留下的 running 任务一律中断。内存单例本身不残留占用，
-    // 但任务记录会残留——不处理的话界面会显示一个永远不会结束的"进行中"。
-    let interrupted = 0;
-    for (const t of base.tasks) {
-      if (t && t.status === 'running') {
-        t.status = 'interrupted';
-        t.endedAt = this.now();
-        t.error = '进程重启，任务已中断（不会保留占用）';
-        interrupted += 1;
-      }
-    }
-    this.state = base;
-    this.locks.clear();
-    // 登录态是否存在以磁盘为准（state.json 只是记录，不能拿它当"有 cookie"的证据）。
-    for (const a of this.state.accounts) {
-      a.hasCookies = await this.secrets.has(a.id);
-    }
+  #find(accountId) { return this.#accountsService.find(accountId); }
 
-    // 长驻任务：读台账 + 启动对账。上次进程留下的「运行中」在这里转成
-    // 「已暂停（进程已退出）」，界面重开看到的是真实状态，不会残留幽灵运行态。
-    const jobLoad = await this.jobs.load();
-    if (jobLoad.recovered > 0) {
-      await this.#log(SYSTEM_ACCOUNT_ID, 'warn', 'job_recovered',
-        '上次进程退出时有 ' + jobLoad.recovered + ' 个长驻任务仍在运行，已转为暂停（可从断点继续）',
-        { recovered: jobLoad.recovered, torn: jobLoad.torn });
-    }
-    if (jobLoad.torn > 0) {
-      await this.#log(SYSTEM_ACCOUNT_ID, 'warn', 'job_journal_torn',
-        '任务台账有 ' + jobLoad.torn + ' 行是写入中断留下的半截记录，已丢弃（不会当作完整记录使用）',
-        { torn: jobLoad.torn });
-    }
+  sessionInvalidList() { return this.#accountsService.sessionInvalidList(); }
 
-    await this.catalog.load();
-    if (this.catalog.corrupt) {
-      // 本地库损坏不能静默当成"空库"：用户会以为几百件商品凭空消失。
-      await this.#log(SYSTEM_ACCOUNT_ID, 'warn', 'catalog_corrupt',
-        '本地商品库文件损坏，已备份原文件并按空库启动：' + String(this.catalog.corruptReason || '').slice(0, 160));
-    }
+  snapshot() { return this.#accountsService.snapshot(); }
 
-    // 关键词库：损坏同样如实提示。丢关键词的后果是「采集跑起来却一个词都没有」，
-    // 用户只会以为软件坏了，所以这条日志必须留。
-    await this.collectionStore.load();
-    if (this.collectionStore.corrupt) {
-      await this.#log(SYSTEM_ACCOUNT_ID, 'warn', 'collection_corrupt',
-        '关键词库文件损坏，已备份原文件并按空库启动：' + String(this.collectionStore.corruptReason || '').slice(0, 160));
-    }
+  async accountView(accountId) { return this.#accountsService.accountView(accountId); }
 
-    // 跟播配置库：关键词回复与场控文案，损坏也要如实提示（否则规则会「凭空消失」）。
-    await this.replyStore.init();
+  async runExclusive(...args) { return this.#accountsService.runExclusive(...args); }
 
-    const statsLoaded = await this.stats.load();
-    if (loaded.corrupt) {
-      this.lastError = { code: 'STATE_CORRUPT', message: loaded.reason, at: this.now() };
-    } else if (statsLoaded.corrupt) {
-      this.lastError = { code: 'STATS_CORRUPT', message: statsLoaded.reason, at: this.now() };
-    }
+  async openBackend(...args) { return this.#accountsService.openBackend(...args); }
 
-    await this.#persist();
-    await this.#log(SYSTEM_ACCOUNT_ID, interrupted ? 'warn' : 'info', 'boot',
-      '服务已启动；账号 ' + this.state.accounts.length + ' 个'
-      + (interrupted ? '；上次未结束的任务 ' + interrupted + ' 个已标记为中断' : ''),
-      { accounts: this.state.accounts.length, interrupted });
-    return this;
-  }
+  async authorize(...args) { return this.#accountsService.authorize(...args); }
 
-  // ---------- 查询 ----------
+  async importCookies(...args) { return this.#accountsService.importCookies(...args); }
 
-  #find(accountId) {
-    return this.state.accounts.find((a) => a.id === String(accountId)) || null;
-  }
+  async cancelAuthorize() { return this.#accountsService.cancelAuthorize(); }
 
-  #aggregateStats() {
-    const totals = { roundCarted: 0, totalCarted: 0, explainedTotal: 0 };
-    for (const a of this.state.accounts) {
-      const s = this.stats.snapshot(a.id);
-      totals.roundCarted += s.roundCarted;
-      totals.totalCarted += s.totalCarted;
-      totals.explainedTotal += s.explainedTotal;
-    }
-    return totals;
-  }
+  async checkAccount(...args) { return this.#accountsService.checkAccount(...args); }
 
-  sessionInvalidList() {
-    return Object.entries(this.state.sessionInvalid || {})
-      .map(([accountId, v]) => ({ accountId, account: maskAccountLabel(accountId), at: Number(v?.at) || 0, reason: String(v?.reason || '') }))
-      .sort((a, b) => b.at - a.at);
-  }
-
-  snapshot() {
-    return {
-      version: 1,
-      accounts: this.state.accounts.map((a) => toAccountView(a, this.stats.snapshot(a.id))),
-      running: this.locks.snapshot().map((r) => ({ ...r, account: maskAccountLabel(r.accountId) })),
-      tasks: this.state.tasks.slice(-12).reverse(),
-      auth: this.authorizer.status(),
-      sessionInvalid: this.sessionInvalidList(),
-      totals: this.#aggregateStats(),
-      lastError: this.lastError,
-      // 选品控件所需的常量由服务端下发：界面不自己抄一份类目/属性表，
-      // 否则协议一改就要同时改两处，且一定会漏。
-      live: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.#liveView(a.id)]))
-        : {},
-      // 轮换视图与 live 同形：按账号下发，界面不需要自己拼状态。
-      rotation: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.rotationView(a.id)]))
-        : {},
-      // 采集与补上架：同样按账号下发；界面不做任何「推导状态」，只照画。
-      collection: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.collectionView(a.id)]))
-        : {},
-      backlog: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.backlogView(a.id)]))
-        : {},
-      // 整批换车与备货：同样按账号下发，界面不做任何「推导状态」，只照画。
-      rebatch: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.rebatchView(a.id)]))
-        : {},
-      stock: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.stockView(a.id)]))
-        : {},
-      // 跟播（F 组）：自身画像/关键词回复库/弹幕监听/场控，按账号下发，界面照画。
-      replyKeywords: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.replyStore.snapshot(a.id).keywordReplies]))
-        : {},
-      fieldMsgs: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.replyStore.snapshot(a.id).fieldMsgs]))
-        : {},
-      danmaku: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.danmakuView(a.id)]))
-        : {},
-      fieldControl: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.fieldControlView(a.id)]))
-        : {},
-      followMeta: {
-        commentMinIntervalMs: 3000,
-        commentMaxLen: 40,
-        seenMax: 2000,
-        liveStoppedThreshold: 5,
-        fieldControlIntervalMs: FIELD_CONTROL_DEFAULTS.intervalMs,
-      },
-      // 谁在负责上架（备货 / 自动补上架 / 都没有）：两条线共用同一个写动作，界面必须能看见。
-      shelfOwner: this.state.accounts.length
-        ? Object.fromEntries(this.state.accounts.map((a) => [a.id, this.shelfOwnerView(a.id)]))
-        : {},
-      // 采集的参数表与上限由服务端下发：界面不自己抄一份预订/档位/节奏，
-      // 否则协议一改就要同时改两处，且一定会漏。
-      collectionMeta: this.collectionMeta(),
-      backlogMeta: this.backlogMeta(),
-      rebatchMeta: this.rebatchMeta(),
-      stockMeta: this.stockMeta(),
-      // 长驻任务的现状（含暂停原因与「从哪继续」）：界面直接照画，不自己猜。
-      jobs: this.jobs.views().map((v) => ({ ...v, account: maskAccountLabel(v.accountId) })),
-      cartMeta: { target: CART_TARGET, batch: CART_BATCH, explainMinIntervalMs: EXPLAIN_MIN_INTERVAL_MS },
-      catalogMeta: {
-        categories: CATEGORIES.map((c) => ({ name: c.name, channelId: c.channelId })),
-        tags: ITEM_TAGS.map((t) => ({ name: t.name })),
-        sorts: SORTS.map((s) => ({ label: s.label })),
-        localSorts: LOCAL_SORTS,
-        minSold: MIN_SOLD_DEFAULT,
-        fixedMax: FIXED_MAX,
-      },
-      limits: {
-        minLoginCookieHits: MIN_LOGIN_COOKIE_HITS,
-        checkTimeoutMs: this.checker.timeoutMs,
-        logRetentionRows: this.logs.retentionRows,
-      },
-      startedAt: this.state.startedAt || null,
-    };
-  }
-
-  async accountView(accountId) {
-    const rec = this.#find(accountId);
-    if (!rec) return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + String(accountId)));
-    return ok(toAccountView(rec, this.stats.snapshot(rec.id)));
-  }
-
-  // ---------- A6：单账号单例 ----------
-
-  async runExclusive(accountId, { label }, fn) {
-    const taskId = 't' + (++this.seq) + '-' + this.now();
-    const got = this.locks.acquire(accountId, { label, taskId });
-    if (!isOk(got)) {
-      await this.#log(accountId, 'warn', 'task_rejected', got.error.message);
-      return got;
-    }
-    const record = {
-      id: taskId, accountId: String(accountId), account: maskAccountLabel(accountId),
-      label: String(label), status: 'running', startedAt: this.now(), endedAt: 0, error: '',
-    };
-    this.state.tasks.push(record);
-    if (this.state.tasks.length > MAX_TASKS) this.state.tasks = this.state.tasks.slice(-MAX_TASKS);
-    await this.#persist();
-    try {
-      const out = await fn({ taskId });
-      record.status = isOk(out) ? 'done' : 'failed';
-      record.error = isOk(out) ? '' : String(out.error?.message || '').slice(0, 200);
-      return out;
-    } catch (e) {
-      record.status = 'failed';
-      record.error = String(e?.message || e).slice(0, 200);
-      throw e;
-    } finally {
-      record.endedAt = this.now();
-      this.locks.release(accountId, taskId);
-      await this.#persist();
-      this.emit('tasks', this.snapshot().tasks);
-    }
-  }
-
-  // ---------- A5：打开账号对应的中控后台 ----------
-
-  async openBackend({ accountId, which }) {
-    const id = String(accountId || '');
-    if (!id) return fail(new AppError('NO_ACCOUNT', '请先选择账号'));
-    const rec = this.#find(id);
-    if (rec.error) return fail(rec.error);
-    const cookies = await this.#cookiesFor(id);
-    const res = await this.backendOpener.open({ accountId: id, which, cookies: cookies || [] });
-    if (isOk(res)) {
-      await this.#log(id, 'info', 'backend_open',
-        '已在内置浏览器打开' + (which === 'zs' ? '商家小店后台' : '创作服务平台后台'),
-        { which, reused: res.value.reused, atLogin: res.value.atLogin, cookieCount: res.value.cookieCount });
-    }
-    return res;
-  }
-
-  // ---------- A1：扫码授权 ----------
-
-  async authorize({ label = '' } = {}) {
-    if (this.authorizer.isRunning()) {
-      return fail(new AppError('AUTH_RUNNING', '已有扫码授权正在进行，请先完成扫码或点取消'));
-    }
-    const res = await this.authorizer.start({ label });
-    if (!isOk(res)) {
-      await this.#log(SYSTEM_ACCOUNT_ID, 'warn', 'auth_failed', res.error.message);
-      return res;
-    }
-    const { cookies, hits, keys } = res.value;
-    const accountId = accountIdFromCookies(cookies);
-    if (!accountId) {
-      const id = cookieIdentity(cookies);
-      await this.#log(SYSTEM_ACCOUNT_ID, 'error', 'auth_no_identity',
-        '扫码完成但未识别出账号身份字段，未保存登录态',
-        { identityKeys: Object.keys(id) });
-      return fail(new AppError('NO_IDENTITY',
-        '已读到登录态，但没有识别出账号身份字段（需含 userId/sellerId/merchantSellerId 之一）。'
-        + '请确认扫码的是商家/达人账号，而不是普通消费者账号。'));
-    }
-    await this.secrets.save(accountId, cookies);
-    const existing = this.#find(accountId);
-    const record = normalizeAccountRecord({
-      ...(existing || { id: accountId }),
-      id: accountId,
-      label: (existing && existing.label) || label || accountId,
-      status: existing ? existing.status : 'unknown',
-      lastMessage: '已保存登录态，正在校验',
-      cookieCount: cookies.length,
-      loginCookieHits: hits,
-      hasCookies: true,
-      updatedAt: this.now(),
-    }, this.now());
-    if (existing) Object.assign(existing, record);
-    else this.state.accounts.push(record);
-    delete this.state.sessionInvalid[accountId];
-    this.notifier.reset(accountId);
-    await this.#persist();
-    await this.#log(accountId, 'info', 'auth_ok',
-      '扫码授权成功，已保存登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
-      { hits, keys: keys.length, cookieCount: cookies.length });
-
-    // 授权后立刻校验一次：状态必须来自平台，而不是"刚读到 cookie 就算在线"。
-    const checked = await this.checkAccount(accountId);
-    return ok({ accountId, check: isOk(checked) ? checked.value : { status: 'unknown', message: checked.error.message } });
-  }
-
-  // ---------- A2：导入 cookie JSON ----------
-
-  async importCookies({ text = '', label = '' } = {}) {
-    const parsed = parseCookieJson(text, { now: this.now });
-    if (!isOk(parsed)) {
-      await this.#log(SYSTEM_ACCOUNT_ID, 'warn', 'cookie_import_invalid', parsed.error.message);
-      return parsed;
-    }
-    const { cookies, accountId, hits, keys, missing, dropped, expiredCount } = parsed.value;
-    if (this.locks.get(accountId)) {
-      return fail(new AppError('ACCOUNT_BUSY',
-        '该账号正在执行任务，请等它结束或先停止后再导入；直接覆盖登录态会让在途请求用新旧两套 cookie。'));
-    }
-    await this.secrets.save(accountId, cookies);
-    const existing = this.#find(accountId);
-    const record = normalizeAccountRecord({
-      ...(existing || { id: accountId }),
-      id: accountId,
-      label: (existing && existing.label) || label || accountId,
-      status: existing ? existing.status : 'checking',
-      lastMessage: '已导入登录态，正在校验',
-      cookieCount: cookies.length,
-      loginCookieHits: hits,
-      hasCookies: true,
-      updatedAt: this.now(),
-    }, this.now());
-    if (existing) Object.assign(existing, record);
-    else this.state.accounts.push(record);
-    delete this.state.sessionInvalid[accountId];
-    this.notifier.reset(accountId);
-    await this.#persist();
-    await this.#log(accountId, 'info', 'cookie_import_ok',
-      '已导入 cookie 登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
-      { hits, keys: keys.length, cookieCount: cookies.length, dropped, expiredCount, missing: missing.length });
-    const checked = await this.checkAccount(accountId);
-    const check = isOk(checked)
-      ? checked.value
-      : { status: 'unknown', message: checked.error.message };
-    return ok({ accountId, hits, keys, missing, check });
-  }
-
-  async cancelAuthorize() {
-    const cancelled = this.authorizer.cancel();
-    return ok({ cancelled });
-  }
-
-  // ---------- A3：登录态校验 ----------
-
-  async checkAccount(accountId) {
-    const id = String(accountId);
-    const rec = this.#find(id);
-    if (!rec) return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
-    return this.runExclusive(id, { label: '登录态校验' }, async () => {
-      const cookies = await this.secrets.load(id);
-      rec.status = 'checking';
-      rec.updatedAt = this.now();
-      this.emit('accounts', this.snapshot().accounts);
-      const startedAt = this.now();
-      const res = await this.checker.check({ accountId: id, cookies });
-      if (!isOk(res)) {
-        rec.status = 'offline';
-        rec.lastMessage = res.error.message;
-        rec.lastCheckedAt = this.now();
-        rec.updatedAt = this.now();
-        await this.#persist();
-        await this.#log(id, 'error', 'check_failed', res.error.message);
-        return res;
-      }
-      const v = res.value;
-      // 校验自己判出"失效"时也要走停线通道：否则界面显示已失效、日志里却没有
-      // 停线记录，用户排查时看不到"什么时候停的、为什么停"。
-      // 用 notifier 触发（而不是直接写状态）保证两条入口共用同一个去重窗口：
-      // 请求层已经报过失效时，这里是一次空操作，不会重复写日志。
-      if (v.status === 'expired') this.notifier.notify(id);
-
-      const invalid = this.state.sessionInvalid[id];
-      if (invalid && Number(invalid.at) >= startedAt) {
-        // 校验期间已触发停线：以停线结论为准，不要被这次结果覆盖成在线。
-        rec.status = 'expired';
-        rec.lastMessage = '登录态已失效，请重新扫码授权';
-      } else {
-        rec.status = v.status === 'online' ? 'online' : (v.status === 'expired' ? 'expired' : 'offline');
-        rec.lastMessage = v.message;
-        if (v.nickname) rec.nickname = v.nickname;
-        if (rec.status === 'online') {
-          delete this.state.sessionInvalid[id];
-          this.notifier.reset(id);
-        }
-      }
-      rec.lastCheckedAt = this.now();
-      rec.updatedAt = this.now();
-      rec.cookieCount = Array.isArray(cookies) ? cookies.length : 0;
-      rec.loginCookieHits = Array.isArray(cookies) ? loginCookieHits(cookies).hits : 0;
-      await this.#persist();
-      await this.#log(id, rec.status === 'online' ? 'info' : 'warn', 'check',
-        '登录态校验：' + rec.lastMessage, { status: rec.status });
-      this.emit('accounts', this.snapshot().accounts);
-      return ok({ ...v, status: rec.status, message: rec.lastMessage });
-    });
-  }
-
-  async checkAll() {
-    const results = [];
-    for (const a of [...this.state.accounts]) {
-      const r = await this.checkAccount(a.id);
-      results.push({ accountId: a.id, ok: isOk(r), message: isOk(r) ? r.value.message : r.error.message });
-    }
-    return ok({ results, totals: this.#aggregateStats() });
-  }
-
-  // ---------- I2：导出运行日志 ----------
+  async checkAll() { return this.#accountsService.checkAll(); }
 
   async exportLogs(accountId) { return this.#logsService.exportLogs(accountId); }
 
   // ---------- 账号删除 ----------
 
-  async removeAccount(accountId, { confirm = false } = {}) {
-    const id = String(accountId);
-    const rec = this.#find(id);
-    if (!rec) return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
-    if (confirm !== true) {
-      return fail(new AppError('CONFIRM_REQUIRED', '删除账号会同时清掉本机登录态与统计，请确认后再执行'));
-    }
-    const held = this.locks.get(id);
-    if (held) {
-      return fail(new AppError('ACCOUNT_BUSY',
-        '该账号正在执行「' + held.label + '」，请先等它结束或停止后再删除'));
-    }
-    // 清理范围严格按账号主键分桶，绝不清整个文件或其它账号的分桶。
-    // 桌面版删的是 data/<safe>.db + .lock + wal/shm；Mini App 没有文件锁
-    // （见 lock.mjs：内存单例 + 进程退出即消失），对应的是这里释放内存占用，
-    // 以及把下面这些按账号落盘的运行库分桶逐一键删掉。
-    const cleaned = [];
-    const clean = async (name, fn) => {
-      try { await fn(); cleaned.push(name); } catch (e) {
-        this.logger?.warn?.('account_cleanup_failed', { account: maskAccountLabel(id), part: name, error: e?.message || String(e) });
-      }
-    };
+  async removeAccount(...args) { return this.#accountsService.removeAccount(...args); }
 
-    this.state.accounts = this.state.accounts.filter((a) => a.id !== id);
-    delete this.state.sessionInvalid[id];
-    this.notifier.reset(id);
-    this.locks.release(id);
-    for (const map of [this.aborts, this.liveSessions, this.rotations, this.collections,
-      this.backlogs, this.rebatches, this.stocks, this.danmakuPollers, this.fieldControls,
-      this.commentSenders, this.searchStates, this.explainThrottles, this.snapshotTrackers]) {
-      map.delete(id);
-    }
-    await clean('state', () => this.#persist());
-    await clean('secrets', () => this.secrets.remove(id));
-    await clean('stats', () => this.stats.remove(id));
-    await clean('catalog', () => this.catalog.removeAccount(id));
-    await clean('collection', () => this.collectionStore.removeAccount(id));
-    await clean('reply', () => this.replyStore.removeAccount(id));
-    await clean('logs', () => this.logs.removeAccount(id));
-    await clean('jobs', () => this.jobs.removeAccount(id));
-    await this.#log(SYSTEM_ACCOUNT_ID, 'warn', 'account_removed',
-      '已删除账号及其本机运行库/登录态/任务记录：' + maskAccountLabel(id),
-      { cleaned, failed: ['state', 'secrets', 'stats', 'catalog', 'collection', 'reply', 'logs', 'jobs'].filter((p) => !cleaned.includes(p)) });
-    return ok({ removed: id, cleaned });
-  }
+  registerAbort(...args) { return this.#accountsService.registerAbort(...args); }
 
-  // ---------- B7：失效停线 ----------
-
-  #onSessionInvalid(accountId, reason = '接口返回登录失效（401/403 或业务鉴权码/登录文案）') {
-    const id = String(accountId);
-    const rec = this.#find(id);
-    const at = this.now();
-    this.state.sessionInvalid[id] = { at, reason };
-    if (rec) {
-      rec.status = 'expired';
-      rec.lastMessage = '登录态已失效，请重新扫码授权';
-      rec.updatedAt = at;
-    }
-    // 停掉该账号在跑的任务：先中止在途请求，再让任务自己收尾（不在这里强删锁）。
-    const stops = this.aborts.get(id);
-    if (stops) for (const stop of [...stops]) { try { stop(); } catch { /* 单个中止失败不阻塞其它 */ } }
-    // 讲解轮换也必须停：登录态失效后每一次 start 都只会失败，
-    // 留着它跑就是持续撞平台、并在日志里刷满同样的错误。
-    const rot = this.#rotationEntry(id);
-    if (rot) {
-      rot.rotation.stop(STOP_REASON.SESSION_INVALID, '登录态已失效，讲解轮换已停止');
-      this.jobsRuntime.clear(rot);
-      if (!rot.released) {
-        this.jobsRuntime.release({ taskId: rot.taskId, record: rot.record }, {
-          accountId: id, status: 'failed', error: '登录态已失效',
-        });
-        rot.released = true;
-      }
-      this.emit('rotation', { accountId: id, view: this.rotationView(id) });
-    }
-    // 采集与补上架同理：登录态失效后每一次搜索/加货架都只会失败，
-    // 留着它们跑就是持续撞平台、并把同样的错误刷满日志。
-    // 这里用「停」而不是「暂停」：失效不能靠点「继续」恢复，必须先重新扫码授权。
-    // 收口本身要写台账，失败不能变成未处理的 Promise 拒绝（那会让进程打一堆无意义告警）。
-    void this.#stopCollectionOffline(id, '登录态已失效，自动采集已停止')
-      .catch((err) => this.logger?.warn?.('collection_stop_offline_failed', { error: err?.message || String(err) }));
-    void this.#stopBacklogOffline(id, '登录态已失效，自动补上架已停止')
-      .catch((err) => this.logger?.warn?.('backlog_stop_offline_failed', { error: err?.message || String(err) }));
-    // 换车与备货同样停线：它们都在写平台（整车增删 / 加货架），失效后继续跑只会把
-    // 同样的错误刷满日志，并让「停在中间态」的真相被噪声埋掉。
-    void this.#stopRebatchOffline(id, '登录态已失效，整批换车已停止')
-      .catch((err) => this.logger?.warn?.('rebatch_stop_offline_failed', { error: err?.message || String(err) }));
-    void this.#stopStockOffline(id, '登录态已失效，备货已停止')
-      .catch((err) => this.logger?.warn?.('stock_stop_offline_failed', { error: err?.message || String(err) }));
-    this.#persist().catch(() => {});
-    void this.#log(id, 'error', 'session_invalid',
-      '登录态已失效，已停止该账号正在跑的任务；请重新扫码授权（5 分钟内不重复提示）');
-    this.emit('session-invalid', { accountId: id, at, reason: this.state.sessionInvalid[id].reason });
-    this.emit('accounts', this.snapshot().accounts);
-  }
-
-  registerAbort(accountId, stop) {
-    const id = String(accountId);
-    if (!this.aborts.has(id)) this.aborts.set(id, new Set());
-    const set = this.aborts.get(id);
-    set.add(stop);
-    return () => set.delete(stop);
-  }
-
-  /** 手动停线入口（供后续任务链与界面使用）。 */
-  async stopAccount(accountId, reason = '手动停止') {
-    const id = String(accountId);
-    this.notifier.reset(id);
-    const triggered = this.notifier.notify(id);
-    await this.#log(id, 'warn', 'stop_requested', '已请求停止该账号的任务：' + reason);
-    return ok({ triggered });
-  }
-
-  // ---------- I1 / I3：日志与统计 ----------
+  async stopAccount(...args) { return this.#accountsService.stopAccount(...args); }
 
   async recentLogs(accountId, limit = 200) { return this.#logsService.recentLogs(accountId, limit); }
   async logAccounts() { return this.#logsService.logAccounts(); }
@@ -978,7 +523,6 @@ export class LiveAssistantDomain {
   async deleteFixed({ accountId, ids = [] } = {}) { return this.#catalogService.deleteFixed({ accountId, ids }); }
   async retryAuth({ accountId, ids = [] } = {}) { return this.#catalogService.retryAuth({ accountId, ids }); }
   async markAuthBlocked({ accountId, ids = [] } = {}) { return this.#catalogService.markAuthBlocked({ accountId, ids }); }
-
 
   // ---------- C8–C12：货架、小黄车、讲解、读车与成交 ----------
   //
@@ -1127,13 +671,6 @@ export class LiveAssistantDomain {
     return { paused: paused.length, jobs: this.jobViews() };
   }
 
-
-
-
-
-
-
-
   rotationView(accountId) { return this.#rotationService.rotationView(accountId); }
 
   async startRotation({ accountId } = {}) { return this.#rotationService.startRotation({ accountId }); }
@@ -1180,14 +717,6 @@ export class LiveAssistantDomain {
   async addKeywords({ accountId, text = '', keywords = null } = {}) { return this.#collectionService.addKeywords({ accountId, text, keywords }); }
 
   async removeKeyword({ accountId, keyword = '' } = {}) { return this.#collectionService.removeKeyword({ accountId, keyword }); }
-
-
-
-
-
-
-
-
 
   async startCollection({ accountId, hours = undefined, preset = PRESET.OFF } = {}) { return this.#collectionService.startCollection({ accountId, hours, preset }); }
 
@@ -1334,11 +863,6 @@ export class LiveAssistantDomain {
 
   stockView(accountId) { return this.#stockService.stockView(accountId); }
 
-
-
-
-
-
   async startRebatch({ accountId, batchSize, batchIntervalMs, maxCount } = {}) { return this.#rebatchService.startRebatch({ accountId, batchSize, batchIntervalMs, maxCount }); }
 
   async pauseRebatch({ accountId, reason = '用户暂停换车', reasonCode = JOB_PAUSE_REASON.USER } = {}) { return this.#rebatchService.pauseRebatch({ accountId, reason, reasonCode }); }
@@ -1357,7 +881,6 @@ export class LiveAssistantDomain {
   //   - 两者共用「加推广货架」这一个写动作，所以**同一账号同一时刻只允许一个**在跑
   //     （见 #shelfOwner）。冲突时给可读原因，不静默让两条线一起写同一条商品。
   //   - 关键词是显式参数/任务配置（不再读另一个页面的共享状态），默认取本账号关键词库的第一个。
-
 
   async startStock({ accountId, keyword, need, intervalMs } = {}) { return this.#stockService.startStock({ accountId, keyword, need, intervalMs }); }
 
@@ -1447,33 +970,7 @@ export class LiveAssistantDomain {
    * 校验手填的直播间 ID：格式非法给可读提示；合法则以「手填值优先、探测兜底」
    * 落这一场的 liveSessions（不落盘，跨场即失效）。ID 必须是十进制数字串。
    */
-  async ensureLiveId({ accountId, liveId = '' } = {}) {
-    const { id, error } = this.#requireAccount(accountId);
-    if (error) return fail(error);
-    const hint = String(liveId || '').trim();
-    if (hint && !/^\d+$/.test(hint)) {
-      return fail(new AppError('BAD_LIVE_ID', '直播间 ID 必须是纯数字（不含字母、空格或符号），请检查后重试'));
-    }
-    const cookies = await this.#cookiesFor(id);
-    if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
-    return this.runExclusive(id, { label: '校验直播间 ID' }, async () => {
-      const client = this.clientFactory({ accountId: id, cookies, signal: undefined });
-      const probe = await detectLiveStreamId(client);
-      const finalId = hint || probe.id;
-      if (!finalId) {
-        this.liveSessions.delete(id);
-        return fail(new AppError('NO_LIVE_STREAM', probe.reason || '没有读到当前直播间，请先开播或点「探测直播间」'));
-      }
-      this.liveSessions.set(id, { id: String(finalId), at: this.now(), manual: Boolean(hint) });
-      await this.#log(id, 'info', 'live_id_ensure',
-        (hint ? '手填直播间 ID 已校验通过：' : '探测到直播间：') + maskLiveStreamId(finalId));
-      return ok({ ...this.#liveView(id), manual: Boolean(hint) });
-    });
-  }
-
-  // ---------- F1/F2/F5：弹幕监听（长驻任务，接公共层四态） ----------
-
-
+  async ensureLiveId(...args) { return this.#accountsService.ensureLiveId(...args); }
 
   #followSchedule(entry, tick, waitMs) {
     // 业务差异：跟播要求 entry.running 才排、不写 scheduledAt，且回调返回 tick 的 promise。
