@@ -1,7 +1,8 @@
 // 前端行为测试：在 vm 沙箱里真正执行拼接后的前端源码，驱动交互并断言可见副作用。
 // 静态正则测试只能证明「文案在源码里」，这类测试证明「点了按钮真的会发请求/刷新」。
-import { testAsync, assert, equal, summary } from './_harness.mjs';
+import { test, testAsync, assert, equal, summary } from './_harness.mjs';
 import { createClientEnv, flush } from './_client-vm.mjs';
+import { clientSource } from './_client-source.mjs'; // 取法：前端已拆片，改从拼接源读取
 
 const LOCAL_ROWS = [
   { relItemId: 101, title: '商品101', soldCount: '9' },
@@ -240,6 +241,36 @@ await testAsync('P2-10 首次连接不重复拉全页状态（不刷屏）', asy
   es.onopen(); // 首次连接（此前没断过）
   await flush();
   equal(env.calls('/api/state').length, 0, '首次连接就重复拉了一次全页状态');
+});
+
+// ---------------------------------------------------------------------------
+// P2-15：长驻任务状态变更要实时推到界面（不再等用户手动刷新）
+// ---------------------------------------------------------------------------
+await testAsync('P2-15 收到 jobs 推送后任务列表与状态灯立即更新', async () => {
+  const env = await envWith({});
+  const es = env.eventSources[0];
+  const jobs = [
+    { kind: 'rotation', accountId: 'a1', status: 'running', account: '账号_01' },
+    { kind: 'stock', accountId: 'a2', status: 'paused', account: '账号_02' },
+  ];
+  env.fetchCalls.length = 0;
+  es.onmessage({ data: JSON.stringify({ type: 'jobs', payload: jobs }) });
+  await flush();
+  const list = env.el('jobs-list');
+  equal(list.children.length, 2, 'jobs 推送后列表没有立即重画（实际 ' + list.children.length + ' 行）');
+  assert(env.el('jobs-state').textContent.includes('1 个在跑'),
+    '状态灯没有按推送更新：' + env.el('jobs-state').textContent);
+  equal(env.calls('/api/state').length, 0, 'jobs 推送不该整页重拉（会把输入框刷掉）');
+});
+
+// ---------------------------------------------------------------------------
+// P3-3：上车确认文案不得再声称"自动重试"（与 P0-1 止血逻辑矛盾）
+// ---------------------------------------------------------------------------
+test('P3-3 上车确认文案写明"不可撤销的写操作"与"不会自动重发写请求"', () => {
+  const src = clientSource();
+  assert(src.includes('不可撤销的写操作'), '文案没有写明这是不可撤销的写操作');
+  assert(src.includes('不会自动重发写请求'), '文案没有写明结果未知时不会自动重发写请求');
+  assert(!src.includes('不可撤销的自动重试'), '旧文案"不可撤销的自动重试"仍在，与只读回查的止血逻辑矛盾');
 });
 
 summary();

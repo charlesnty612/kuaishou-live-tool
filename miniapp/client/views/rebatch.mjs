@@ -155,6 +155,7 @@ async function rebatchAction(path, okText, confirmText) {
     renderRebatch();
     toast(okText, 'ok');
     await loadLogs();
+    void loadState(); // SSE 不可用时的兜底：任务卡片也能追平
   } catch (e) {
     toast(e.message, 'bad');
     const note = $('rb-note');
@@ -199,6 +200,7 @@ async function stockAction(path, okText, confirmText) {
     renderStock();
     toast(okText, 'ok');
     await loadLogs();
+    void loadState(); // SSE 不可用时的兜底：任务卡片也能追平
   } catch (e) {
     toast(e.message, 'bad');
     const note = $('st-note');

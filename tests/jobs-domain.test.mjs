@@ -84,6 +84,7 @@ const makeDomain = async (dir, client, extra = {}) => {
     explainHoldMs: 1000, explainBackoffMaxMs: 4000, explainTooFastLimit: 3,
     rotationTimers: timers,
     runtimeId: extra.runtimeId,
+    emit: extra.emit,
   });
   await d.init();
   return { d, timers };
@@ -404,6 +405,41 @@ await testAsync('S5 写入中断：半截记录被丢弃，不会把半截数据
   const again = await latestOnDisk(dir);
   equal(again.torn, 0, '加载后应压实，半截行不再残留');
   await second.d.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// P2-15：台账变化要广播 jobs 事件，界面才能实时刷新任务卡片
+// ---------------------------------------------------------------------------
+await testAsync('P2-15 任务状态变更推送 jobs 事件；每拍游标微调不刷屏', async () => {
+  const dir = t.dir + '-emit';
+  const client = makeClient();
+  const events = [];
+  const { d } = await makeDomain(dir, client, { emit: (ev, payload) => events.push({ ev, payload }) });
+  const accountId = await seed(d);
+
+  events.length = 0;
+  await d.startRotation({ accountId });
+  const started = events.filter((e) => e.ev === 'jobs');
+  assert(started.length >= 1, '开始轮换后没有推送 jobs 事件');
+  const last = started[started.length - 1].payload;
+  assert(Array.isArray(last), 'jobs 推送的 payload 必须是任务数组');
+  assert(last.some((j) => j.status === JOB_STATUS.RUNNING), '推送里没有运行中的任务');
+
+  events.length = 0;
+  await d.pauseRotation({ accountId, reason: '用户暂停轮换' });
+  assert(events.filter((e) => e.ev === 'jobs').length >= 1, '暂停后没有推送 jobs 事件');
+
+  // 口径：只有状态/暂停原因/提示语变化才广播；运行中每拍仅推进游标，不该反复推。
+  events.length = 0;
+  await d.resumeRotation({ accountId });
+  events.length = 0;
+  const before = d.jobView('rotation', accountId).status;
+  await d.rotationTick({ accountId });
+  const after = d.jobView('rotation', accountId).status;
+  equal(after, before, '本用例只验证游标微调：这一拍不应该改变任务状态');
+  equal(events.filter((e) => e.ev === 'jobs').length, 0, '状态未变的纯游标写入不该推 jobs（会每拍刷屏）');
+
+  await d.dispose();
 });
 
 summary();

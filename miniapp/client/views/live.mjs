@@ -220,7 +220,7 @@ async function addPickToCart() {
   if (!picked.length) { toast('请先在本地库勾选要上车的商品', 'bad'); return; }
   if (!ensureSameCatalogLiveAccount()) return;
   const stack = window.confirm('把选中的 ' + picked.length + ' 件商品挂到小黄车？\n\n这是对平台真实状态的修改，'
-    + '上车是不可撤销的自动重试：如果平台没有确认，只会做一次只读回查，不会重复挂。');
+    + '上车是不可撤销的写操作：如果平台没有确认，只会做一次只读回查，不会自动重发写请求。');
   if (!stack) return;
   state.busy = true;
   try {

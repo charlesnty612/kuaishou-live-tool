@@ -239,6 +239,11 @@ function bind() {
         // 关键词/文案变更：重拉状态（数据小，且要保证表格与库一致）。
         void loadState();
       }
+      if (msg.type === 'jobs' && Array.isArray(msg.payload)) {
+        // 长驻任务台账变了：只重画任务区，不整页重拉（会把输入框刷掉）。
+        if (state.data) state.data.jobs = msg.payload;
+        renderJobs(state.data || { jobs: msg.payload });
+      }
       if (msg.type === 'accounts') void loadState();
     };
     es.onerror = () => { sseBroken = true; setConn(false, '事件流中断'); };

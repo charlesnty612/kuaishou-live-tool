@@ -10,9 +10,21 @@ import {
   JOB_STATUS, JOB_PAUSE_REASON, jobViewOf, recoverRunningRecord, jobKindMeta,
 } from './jobs.mjs';
 
+// 只有「界面真正看得出来」的字段变化才值得广播：状态、暂停原因、提示语、记录增删。
+// 每拍的游标微调（syncCursor）不算，否则每拍都推一次会把 SSE 刷爆。
+const SHOWN_FIELDS = ['status', 'pauseReason', 'message'];
+
+const shownChanged = (prev, next) => {
+  if (!prev) return true;
+  return SHOWN_FIELDS.some((k) => String(prev[k] ?? '') !== String(next[k] ?? ''));
+};
+
 export class JobLedger {
-  constructor({ store, now = () => Date.now(), runtimeId = 'runtime' } = {}) {
+  constructor({
+    store, now = () => Date.now(), runtimeId = 'runtime', onChange = null,
+  } = {}) {
     if (!store) throw new Error('JobLedger 需要 store');
+    this.onChange = typeof onChange === 'function' ? onChange : null;
     this.store = store;
     this.now = now;
     this.runtimeId = String(runtimeId || 'runtime');
@@ -75,7 +87,10 @@ export class JobLedger {
     for (const [key, rec] of [...this.records.entries()]) {
       if (String(rec.accountId) === id) { this.records.delete(key); removed += 1; }
     }
-    if (removed) await this.store.compact([...this.records.values()]);
+    if (removed) {
+      await this.store.compact([...this.records.values()]);
+      if (this.onChange) { try { this.onChange(); } catch { /* 通知失败不影响台账 */ } }
+    }
     return { removed };
   }
 
@@ -90,7 +105,13 @@ export class JobLedger {
 
   #save(record) {
     const key = recordKey(record.kind, record.accountId);
+    const prev = this.records.get(key) || null;
     this.records.set(key, record);
+    // 广播放在落盘之前：界面能先看到「要发生什么」，而落盘失败也不该吞掉这次变化。
+    // 广播本身失败绝不能影响台账（它只是「顺手通知一声」）。
+    if (this.onChange && shownChanged(prev, record)) {
+      try { this.onChange(); } catch { /* 通知失败不影响台账 */ }
+    }
     return this.store.put(record);
   }
 

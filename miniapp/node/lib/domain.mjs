@@ -198,11 +198,7 @@ export class LiveAssistantDomain {
     // runtimeId 是「本实例」的身份，异常退出的判据就是记录里的 owner 与它不一致。
     this.runtimeId = String(runtimeId || ('rt-' + process.pid + '-' + this.now().toString(36)
       + '-' + Math.random().toString(36).slice(2, 8)));
-    this.jobs = jobLedger || new JobLedger({
-      store: jobStore || new JobStore({ file: this.paths.jobs, now }),
-      now,
-      runtimeId: this.runtimeId,
-    });
+    this.jobs = jobLedger || new JobLedger({ store: jobStore || new JobStore({ file: this.paths.jobs, now }), now, runtimeId: this.runtimeId, onChange: () => this.emit('jobs', this.#accountsService.snapshot().jobs) });
 
     // 共享基座：占位/定时器/游标/暂停原因的唯一收口点。业务差异以钩子注入，
     // 基座只守两条不变量（同账号单长驻任务、暂停原因与游标一起落盘）。

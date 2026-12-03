@@ -195,6 +195,7 @@ async function rotationAction(path, okText, confirmText) {
     renderRotation();
     toast(okText, 'ok');
     await loadLogs();
+    void loadState(); // SSE 不可用时的兜底：任务卡片也能追平
   } catch (e) {
     toast(e.message, 'bad');
     const note = $('rot-note');
