@@ -40,18 +40,18 @@ await testAsync('翻页：满页继续，不满页即到底', async () => {
   equal(client.calls[1].pcursor, PAGE_SIZE);
 });
 
-await testAsync('翻页：撞上翻页上限时判为截断，不再声称"还有更多"', async () => {
+await testAsync('翻页：撞上翻页上限且末页满页 → 仍有更多（截断可续抓）', async () => {
   const client = fakeClient(() => ok(page(Array.from({ length: PAGE_SIZE }, (_, i) => 'x' + i))));
   const r = await paginateSearch({ client, keyword: '杯', maxPages: 2 });
   equal(r.value.fetchedPages, 2);
-  equal(r.value.hasMore, false);
+  equal(r.value.hasMore, true);
   equal(client.calls.length, 2);
 });
 
-await testAsync('翻页：maxPages=1 且满页 → 没有更多（截断不续）', async () => {
+await testAsync('翻页：maxPages=1 且满页 → 仍有更多（截断可续抓）', async () => {
   const client = fakeClient(() => ok(page(Array.from({ length: PAGE_SIZE }, (_, i) => 'y' + i))));
   const r = await paginateSearch({ client, keyword: '杯', maxPages: 1 });
-  equal(r.value.hasMore, false);
+  equal(r.value.hasMore, true);
 });
 
 await testAsync('翻页：空页按平台"真无结果"分类，不伪装成成功搜到货', async () => {

@@ -16,11 +16,10 @@ import {
 /**
  * 按页抓取搜索结果，抓完再做一次本地兜底过滤。
  *
- * 翻页结束判定（三条都必须同时满足续抓条件，缺一条都会出现"看着到底了其实还有"或
- * "翻到天荒地老"）：
+ * hasMore 判定（三条必须同时满足，缺一条即到底）：
  *   - 本页原始条数必须满一页（不满即到底）；
- *   - 没有撞上翻页上限（撞上说明是截断，不再续抓）；
- *   - 至少抓到了一页。
+ *   - 至少抓到了一页；
+ *   - 撞上翻页上限不算到底：maxPages 只是单次上限，游标已推进，仍可续抓。
  *
  * 返回：
  *   ok({ items, fetchedPages, hasMore, nextCursor, emptyKind, emptyNote, rawCount })
@@ -41,7 +40,6 @@ export async function paginateSearch({
   let cursor = Math.max(0, Math.trunc(Number(startCursor) || 0));
   let fetchedPages = 0;
   let lastPageCount = 0;
-  let hitPageCap = false;
   let emptyKind = '';
   let emptyNote = '';
 
@@ -69,11 +67,10 @@ export async function paginateSearch({
     fetchedPages += 1;
     if (items.length < size) break;
     cursor += items.length;
-    if (page === cap - 1) hitPageCap = true;
   }
 
   const filtered = filterItems(all, { priceMin, priceMax, commissionMin, commissionMax, soldMin, soldMax });
-  const hasMore = lastPageCount >= size && !hitPageCap && fetchedPages >= 1;
+  const hasMore = lastPageCount >= size && fetchedPages >= 1;
   return ok({
     items: filtered,
     rawCount: all.length,
