@@ -32,6 +32,9 @@ import {
   planRebatchStep, rebatchProgress, stopVerdict, toIdList, unpairedIds,
 } from './rebatch.mjs';
 import { waitSlice } from './collection-service.mjs';
+import {
+  removeFailedText, addFailedText, stoppedAt, progressTail, buildStepResult,
+} from './shared/rebatch-text.mjs';
 
 const defaultSleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
@@ -79,42 +82,26 @@ export async function runRebatchStep({
     step: Math.max(0, Math.trunc(Number(cursor.step) || 0)),
   };
 
-  const finish = (patch = {}) => {
-    const next = {
-      ...base,
-      plan, evictCursor, addCursor, cur, evicted, added, failed,
-      capacityFull,
-      ...patch,
-    };
-    next.unpaired = unpairedIds(next);
-    next.progress = rebatchProgress(next);
-    return {
-      action: patch.action || 'idle',
-      stop: Boolean(patch.stop),
-      stopReason: String(patch.stopReason || ''),
-      waitMs: Math.max(0, Number(patch.waitMs) || 0),
-      cursor: next,
-      message: String(patch.message || next.progress.text),
-      writeCalls,
-      addedIds,
-      notOnShelfIds,
-    };
-  };
+  const finish = (patch = {}) => buildStepResult({
+    // 快照字段按调用时刻取值（闭包变量在这一步可能已被段 1/段 2 改写）。
+    base, plan, evictCursor, addCursor, cur, evicted, added, failed, capacityFull,
+    patch, writeCalls, addedIds, notOnShelfIds, unpairedIds, rebatchProgress,
+  });
 
   if (step.done) {
     return finish({ action: 'done', stop: true, phase: 'done', stopReason: '', message: rebatchProgress({ ...base, phase: 'done' }).text });
   }
   // 硬步数兜底：正常永远到不了，到了就是有异常的往复，必须停并留痕。
   if (base.step >= Math.max(1, Number(cursor.hardStepCap) || 1)) {
-    const text = '步数达到上限（' + cursor.hardStepCap + '），停止换车；已下车 ' + evicted.length + ' / 已上车 ' + added.length;
+    const text = '步数达到上限（' + cursor.hardStepCap + '），停止换车；' + progressTail(evicted.length, added.length);
     log('rebatch_hard_cap', text, { step: base.step });
-    return finish({ action: 'stopped', stop: true, phase: 'stopped', stopReason: 'hard_cap', stopText: text, message: text });
+    return finish(stoppedAt('hard_cap', text));
   }
   // 只下车、没有配对的上车候选：参考实现把这种情形当「必须可见」的边界并停住。
   if (step.unpaired) {
     const text = '本步有 ' + step.evBatch.length + ' 件可下车但没有配对的上车候选，停止换车（避免只下不上）；车保留 ' + cur.length + ' 个';
     log('rebatch_unpaired', text, { evBatch: step.evBatch.length });
-    return finish({ action: 'stopped', stop: true, phase: 'stopped', stopReason: 'unpaired', stopText: text, message: text });
+    return finish(stoppedAt('unpaired', text));
   }
   if (!step.evBatch.length && !step.adBatch.length) {
     return finish({ action: 'done', stop: true, phase: 'done', message: rebatchProgress({ ...base, phase: 'done' }).text });
@@ -126,7 +113,7 @@ export async function runRebatchStep({
   if (step.evBatch.length) {
     if (isStopped()) {
       const text = '收到停止信号，本步未下车（已下车 ' + evicted.length + ' / 已上车 ' + added.length + '）';
-      return finish({ action: 'stopped', stop: true, phase: 'stopped', stopReason: 'user', stopText: text, message: text });
+      return finish(stoppedAt('user', text));
     }
     const out = await writeCart({
       client, liveStreamId, opType: CART_OP.REMOVE, beforeIds: cur, afterIds: step.evBatch, sleep, log,
@@ -140,8 +127,9 @@ export async function runRebatchStep({
         detail: out.errText || '下车未成功', verdict: out.outcome,
       }));
       const verdict = stopVerdict({ outcome: out.outcome, detail: out.errText });
-      const text = 'REMOVE 批失败，立即停止（已下 ' + evicted.length + ' / 已上 ' + added.length
-        + '）；车保留 ' + cur.length + ' 个。' + (verdict ? verdict.text : '');
+      const text = removeFailedText({
+        evictedCount: evicted.length, addedCount: added.length, cur: cur.length, verdict,
+      });
       log('rebatch_remove_failed', text, { outcome: out.outcome, errText: out.errText });
       return finish({
         action: 'stopped', stop: true, phase: 'stopped', stopReason: verdict ? verdict.reason : 'failed',
@@ -190,7 +178,7 @@ export async function runRebatchStep({
         if (!slept) {
           mustStop = {
             reason: 'user',
-            text: '降额重试期间收到停止信号，立即停止（已下 ' + evicted.length + ' / 已上 ' + added.length + '）',
+            text: '降额重试期间收到停止信号，立即停止（' + progressTail(evicted.length, added.length) + '）',
           };
           break;
         }
@@ -251,7 +239,7 @@ export async function runRebatchStep({
         });
       }
       if (!mustStop) {
-        mustStop = { reason: 'capacity', text: 'ADD 撞容量满且无可再砍的批，本批放弃（已下 ' + evicted.length + ' / 已上 ' + added.length + '）' };
+        mustStop = { reason: 'capacity', text: 'ADD 撞容量满且无可再砍的批，本批放弃（' + progressTail(evicted.length, added.length) + '）' };
       }
     } else {
       if (out.notOnShelf && out.notOnShelf.length) {
@@ -273,7 +261,9 @@ export async function runRebatchStep({
     failed.push(failureOf({
       phase: 'add', ids: step.adBatch, detail: mustStop.text, verdict: mustStop.reason,
     }));
-    const text = mustStop.text + '（已下 ' + evicted.length + ' / 已上 ' + added.length + '，车保留 ' + cur.length + ' 个）';
+    const text = addFailedText({
+      evictedCount: evicted.length, addedCount: added.length, cur: cur.length, stopText: mustStop.text,
+    });
     log('rebatch_stopped', text, { reason: mustStop.reason });
     return finish({
       action: 'stopped', stop: true, phase: 'stopped', stopReason: mustStop.reason,

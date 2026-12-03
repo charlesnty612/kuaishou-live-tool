@@ -17,7 +17,8 @@
     "shared/id-list.mjs": 18,
     "shared/backlog-view.mjs": 38,
     "shared/rotation-view.mjs": 34,
-    "shared/field-control-view.mjs": 36
+    "shared/field-control-view.mjs": 36,
+    "shared/rebatch-text.mjs": 53
   },
   "services": {
     "backlog-service.mjs": 132,
@@ -25,7 +26,7 @@
     "catalog-service.mjs": 256,
     "collection-service.mjs": 176,
     "comment-service.mjs": 107,
-    "rebatch-service.mjs": 306,
+    "rebatch-service.mjs": 296,
     "rotation-service.mjs": 148,
     "services/backlog.mjs": 394,
     "services/cart.mjs": 408,
