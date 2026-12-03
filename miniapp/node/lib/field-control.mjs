@@ -41,8 +41,9 @@ export function createFieldController({
   intervalMs = FIELD_CONTROL_DEFAULTS.intervalMs,
 } = {}) {
   if (!job) throw new Error('FieldController 需要公共层 job 实例');
-  const gap = Math.max(FIELD_CONTROL_DEFAULTS.minIntervalMs, Number(intervalMs) || 0);
-  let cursor = { msgs: [], idx: 0, round: 0, sent: 0, failed: 0, lastState: '', liveStreamId: String(liveId) };
+  let gap = Math.max(FIELD_CONTROL_DEFAULTS.minIntervalMs, Number(intervalMs) || 0);
+  // P1-29：间隔是用户配置，跟着游标一起落盘，暂停/重启后才有得恢复。
+  let cursor = { msgs: [], idx: 0, round: 0, sent: 0, failed: 0, lastState: '', liveStreamId: String(liveId), intervalMs: gap };
 
   const sync = () => { job.setCursor({ ...cursor }); };
 
@@ -116,6 +117,8 @@ export function createFieldController({
       if (Number.isFinite(Number(c.failed))) cursor.failed = Number(c.failed);
       cursor.lastState = String(c.lastState || '');
       if (Array.isArray(c.msgs)) cursor.msgs = c.msgs.slice();
+      if (Number(c.intervalMs) > 0) gap = Math.max(FIELD_CONTROL_DEFAULTS.minIntervalMs, Number(c.intervalMs));
+      cursor.intervalMs = gap;
       sync();
     },
     markExited() { return job.markExited({ message: '进程已退出，场控已暂停；从上次位置继续' }); },

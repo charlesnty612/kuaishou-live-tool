@@ -250,8 +250,10 @@ export function createFollowService(deps) {
       return fail(new AppError('FIELD_CONTROL_NOT_PAUSED', '当前没有暂停中的定时场控，不能继续'));
     }
     const entry = fieldControls.get(id);
+    // P1-29：间隔是用户配置，必须跟着暂停记录一起恢复，不能回落到默认 15 秒。
+    const intervalMs = Number((entry && entry.intervalMs) || (view.cursor && view.cursor.intervalMs)) || undefined;
     if (entry) { entry.running = false; jobsRuntime.clear(entry); fieldControls.delete(id); }
-    return svc_startFieldControl({ accountId: id });
+    return svc_startFieldControl({ accountId: id, intervalMs });
   }
 
   async function svc_stopFieldControl({ accountId, reason = '用户停止' } = {}) {

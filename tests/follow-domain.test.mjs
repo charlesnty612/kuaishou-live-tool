@@ -461,4 +461,39 @@ await testAsync('P0-13 重新授权后清掉非活跃 entry 的旧 client', asyn
   await d.dispose();
 });
 
+// ---------- P1-29：场控间隔必须在暂停/恢复之间活下来 ----------
+await testAsync('P1-29 自定义间隔 60s：暂停后恢复仍是 60s，不从默认 15s 重来', async () => {
+  const dir = path.join(t.dir, 'interval-60');
+  const { d, timers } = await setup(dir, makeClient());
+  await d.saveFieldMsgs({ accountId: ACCOUNT, text: '欢迎\n点关注' });
+  const s = await d.startFieldControl({ accountId: ACCOUNT, intervalMs: 60000 });
+  assert(s.ok, JSON.stringify(s));
+  equal(d.fieldControlView(ACCOUNT).intervalMs, 60000);
+  await timers.flush(1);
+  await d.pauseFieldControl({ accountId: ACCOUNT, reason: '测试暂停' });
+  equal(d.jobView('field_control', ACCOUNT).cursor.intervalMs, 60000, '暂停时要把间隔一起落盘');
+  timers.q.length = 0; // 替身的 clearTimeout 是空实现：丢掉暂停前残留的那条排拍，只留恢复自己排的
+  const r = await d.resumeFieldControl({ accountId: ACCOUNT });
+  assert(r.ok, JSON.stringify(r));
+  equal(d.fieldControlView(ACCOUNT).intervalMs, 60000, '恢复后必须沿用用户配的 60 秒');
+  await timers.flush(1); // 恢复先排 0ms 的一拍，它跑完才排下一拍
+  const pending = timers.q[timers.q.length - 1];
+  assert(pending && pending.ms === 60000, '下一拍要按 60 秒排，实际 ' + (pending && pending.ms));
+  await d.dispose();
+});
+
+await testAsync('P1-29 自定义间隔 300s：间隔一路带到恢复后的排拍上', async () => {
+  const dir = path.join(t.dir, 'interval-300');
+  const { d, timers } = await setup(dir, makeClient());
+  await d.saveFieldMsgs({ accountId: ACCOUNT, text: '欢迎' });
+  const s = await d.startFieldControl({ accountId: ACCOUNT, intervalMs: 300000 });
+  assert(s.ok, JSON.stringify(s));
+  await timers.flush(1);
+  await d.pauseFieldControl({ accountId: ACCOUNT, reason: '测试暂停' });
+  const r = await d.resumeFieldControl({ accountId: ACCOUNT });
+  assert(r.ok, JSON.stringify(r));
+  equal(d.fieldControlView(ACCOUNT).intervalMs, 300000);
+  await d.dispose();
+});
+
 summary();

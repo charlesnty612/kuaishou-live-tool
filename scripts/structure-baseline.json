@@ -38,7 +38,7 @@
     "services/catalog.mjs": 362,
     "services/collection.mjs": 563,
     "services/danmaku.mjs": 193,
-    "services/follow.mjs": 307,
+    "services/follow.mjs": 309,
     "services/logs.mjs": 71,
     "services/rebatch.mjs": 448,
     "services/rotation.mjs": 383,
