@@ -151,4 +151,42 @@ await testAsync('P2-3 同毫秒批量生成 ID 互不相同，重启后续接最
   } finally { t.cleanup(); }
 });
 
+// ---------- P2-9：更新时也要守住非空与唯一，不能把规则改成死规则 ----------
+await testAsync('P2-9 更新拒绝空关键词与空回复，原行不变', async () => {
+  const t = tempDir('ks-reply-update-empty-');
+  try {
+    const s = new ReplyStore({ file: t.dir + '/reply.json' });
+    await s.init();
+    const a = await s.addKeywordReply('账号_1', '拍了', '催单');
+    const emptyKw = await s.updateKeywordReply('账号_1', a.id, { keyword: '   ' });
+    equal(emptyKw.ok, false);
+    equal(emptyKw.reason, 'empty');
+    const emptyReply = await s.updateKeywordReply('账号_1', a.id, { replyContent: '' });
+    equal(emptyReply.ok, false);
+    equal(emptyReply.reason, 'empty');
+    const row = s.snapshot('账号_1').keywordReplies[0];
+    equal(row.keyword, '拍了', '非法更新不能改写原行');
+    equal(row.replyContent, '催单');
+  } finally { t.cleanup(); }
+});
+
+await testAsync('P2-9 更新拒绝与别条重复（忽略大小写），但允许改回自己', async () => {
+  const t = tempDir('ks-reply-update-dup-');
+  try {
+    const s = new ReplyStore({ file: t.dir + '/reply.json' });
+    await s.init();
+    const a = await s.addKeywordReply('账号_1', '拍了', '催单');
+    const b = await s.addKeywordReply('账号_1', '加急', '优先');
+    await s.addKeywordReply('账号_1', 'VIP', '尊享');
+    const dup = await s.updateKeywordReply('账号_1', a.id, { keyword: '  VIp ' });
+    equal(dup.ok, false);
+    const dup2 = await s.updateKeywordReply('账号_1', a.id, { keyword: '拍了', replyContent: '换个说法' });
+    equal(dup2.ok, true, '改成自己原来的词不算重复');
+    const dup3 = await s.updateKeywordReply('账号_1', b.id, { keyword: 'vip' });
+    equal(dup3.ok, false, '与别的行大小写不同也算重复');
+    equal(dup3.reason, 'exists');
+    equal(s.snapshot('账号_1').keywordReplies[1].keyword, '加急', '非法更新不能改写原行');
+  } finally { t.cleanup(); }
+});
+
 summary();

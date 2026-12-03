@@ -142,19 +142,29 @@ export class ReplyStore {
     return { added, exists, dups: Math.max(0, (pairs?.length || 0) - seen.size) };
   }
 
+  /** P2-9：更新也要过非空与唯一校验；返回 { ok, reason }，reason 为 not_found / empty / exists。 */
   async updateKeywordReply(accountId, id, patch = {}) {
     const b = bucket(this.data, accountId);
     const row = b.keywordReplies.find((r) => String(r.id) === String(id));
-    if (!row) return false;
-    if (patch.replyContent !== undefined) row.replyContent = String(patch.replyContent).trim();
+    if (!row) return { ok: false, reason: 'not_found' };
+    const kw = patch.keyword === undefined ? String(row.keyword) : String(patch.keyword).trim();
+    const reply = patch.replyContent === undefined ? String(row.replyContent) : String(patch.replyContent).trim();
+    if (!kw || !reply) return { ok: false, reason: 'empty' };
+    // 与 addKeywordReply 同口径：trim + 小写；忽略自身，否则「改回自己」会被误判重复。
+    if (b.keywordReplies.some((r) => String(r.id) !== String(id)
+      && String(r.keyword).trim().toLowerCase() === kw.toLowerCase())) {
+      return { ok: false, reason: 'exists' };
+    }
+    row.keyword = kw;
+    row.replyContent = reply;
     if (patch.enabled !== undefined) row.enabled = Number(patch.enabled) ? 1 : 0;
-    if (patch.keyword !== undefined) row.keyword = String(patch.keyword).trim();
     await this.#save();
-    return true;
+    return { ok: true };
   }
 
   async toggleKeywordReply(accountId, id, enabled) {
-    return this.updateKeywordReply(accountId, id, { enabled: Number(enabled) ? 1 : 0 });
+    const out = await this.updateKeywordReply(accountId, id, { enabled: Number(enabled) ? 1 : 0 });
+    return out.ok;
   }
 
   async deleteKeywordReply(accountId, id) {

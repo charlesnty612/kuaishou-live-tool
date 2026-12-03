@@ -510,4 +510,21 @@ await testAsync('P1-32 文本内部重复词：dups 报出来，界面与日志�
   await d.dispose();
 });
 
+// ---------- P2-9：服务层把 store 的拒绝原因映射成可读错误码 ----------
+await testAsync('P2-9 更新成重复词/空词：服务返回明确错误码，库里原行不变', async () => {
+  const dir = path.join(t.dir, 'kw-update-invalid');
+  const { d } = await setup(dir, makeClient());
+  const a = await d.addKeywordReply({ accountId: ACCOUNT, keyword: '拍了', replyContent: '催单' });
+  await d.addKeywordReply({ accountId: ACCOUNT, keyword: 'VIP', replyContent: '尊享' });
+  const dup = await d.updateKeywordReply({ accountId: ACCOUNT, id: a.value.id, replyContent: '催单', enabled: true });
+  // 只改 replyContent 不涉及关键词，应当成功（看守正常路径不被误伤）
+  assert(dup.ok, JSON.stringify(dup));
+  const empty = await d.updateKeywordReply({ accountId: ACCOUNT, id: a.value.id, replyContent: '   ' });
+  assert(!empty.ok);
+  equal(empty.error.code, 'BAD_REQUEST');
+  const rows = d.listKeywordReplies({ accountId: ACCOUNT }).value;
+  equal(rows.find((r) => r.id === a.value.id).replyContent, '催单', '非法更新不改原行');
+  await d.dispose();
+});
+
 summary();

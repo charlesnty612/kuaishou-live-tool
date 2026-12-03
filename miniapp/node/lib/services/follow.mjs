@@ -63,8 +63,12 @@ export function createFollowService(deps) {
     const patch = {};
     if (replyContent !== undefined) patch.replyContent = replyContent;
     if (enabled !== undefined) patch.enabled = enabled;
-    const okUpdate = await replyStore.updateKeywordReply(id, kwId, patch);
-    if (!okUpdate) return fail(new AppError('KEYWORD_NOT_FOUND', '关键词规则不存在（可能已被删除）'));
+    const out = await replyStore.updateKeywordReply(id, kwId, patch);
+    if (!out.ok) {
+      if (out.reason === 'not_found') return fail(new AppError('KEYWORD_NOT_FOUND', '关键词规则不存在（可能已被删除）'));
+      if (out.reason === 'empty') return fail(new AppError('BAD_REQUEST', '关键词和回复内容都不能为空'));
+      return fail(new AppError('KEYWORD_EXISTS', '关键词「' + String(patch.keyword) + '」已存在，不能重复'));
+    }
     emit('reply', { accountId: id, kind: 'keywords' });
     return ok({ keywords: replyStore.listKeywordReplies(id) });
   }
