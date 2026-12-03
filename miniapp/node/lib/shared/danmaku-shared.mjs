@@ -54,7 +54,7 @@ export async function fetchCommentsWithRetry(client, liveStreamId) {
 
 /**
  * 跑一拍监听：拉一轮 → 交给 poller 处理 → 累计计数 → 写台账游标。
- * 返回 true 表示「这一拍应当就地停线」（poller 判定直播间已停），调用方负责收尾；
+ * 返回 true 表示「这一拍应当就地停线」：游标已落盘，随后按 poller 记下的现场原因 await onShouldStop；
  * 返回 false 表示可继续排下一拍（是否真的排由调用方决定，本函数不排拍、不持状态）。
  */
 export async function runDanmakuTick({
@@ -78,7 +78,7 @@ export async function runDanmakuTick({
     // pause/stop 写台账用的是 entry.job.cursor，同步成最新避免覆盖 recentIds。
     entry.job.setCursor(cursor);
   } catch { /* 台账写入失败不阻断监听 */ }
-  if (out.shouldStop && entry.running) { await onShouldStop(); return true; }
+  if (out.shouldStop && entry.running) { await onShouldStop(entry.stopReasonMsg || ''); return true; }
   return false;
 }
 
@@ -87,7 +87,7 @@ export async function runDanmakuTick({
  * 统一挂到调用方的 entry 与注入的 log/emit/sender 上。纯装配，不持状态。
  */
 export function buildDanmakuPoller(argv) {
-  const { liveId, accountId, profile, entry, replyStore, emit, log, pause, sender, warmup, initialSeen, now, sleep } = argv;
+  const { liveId, accountId, profile, entry, replyStore, emit, log, sender, warmup, initialSeen, now, sleep } = argv;
   return createDanmakuPoller({
     liveId, accountId, profile,
     getKeywords: () => replyStore.listKeywordReplies(accountId).filter((r) => Number(r.enabled) === 1),
@@ -103,7 +103,7 @@ export function buildDanmakuPoller(argv) {
     },
     emitLog: (m) => { void log('info', 'danmaku', String(m)); },
     emitError: (m) => { void log('warn', 'danmaku_error', String(m)); },
-    emitLiveStopped: (m) => { void pause(String(m)); },
+    emitLiveStopped: (m) => { entry.stopReasonMsg = String(m); },
     sendReply: async (q) => sender.send({ liveId: q.liveId, content: q.content }),
     warmup, initialSeen,
     now, sleep,

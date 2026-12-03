@@ -46,7 +46,6 @@ export function createDanmakuService(deps) {
       const poller = buildDanmakuPoller({
         liveId: live.id, accountId: id, profile, entry, replyStore, emit,
         log: (level, kind, message) => log(id, level, kind, message),
-        pause: (reason) => svc_pauseDanmaku({ accountId: id, reason, reasonCode: JOB_PAUSE_REASON.RECONCILE }),
         sender, warmup, initialSeen, now: now, sleep: followSleep || undefined,
       });
       entry.poller = poller;
@@ -60,9 +59,9 @@ export function createDanmakuService(deps) {
         const stopNow = await runDanmakuTick({
           id, entry, poller, client, liveId: live.id, jobsRuntime,
           log: (level, kind, message) => log(id, level, kind, message),
-          // emitLiveStopped 已触发 pause；这里仅当仍在跑时才兜一次，避免重复停线。
-          onShouldStop: () => svc_pauseDanmaku({
-            accountId: id, reason: '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE,
+          // P1-27：poller 只记原因，停线在这里做——此时游标已经落盘。
+          onShouldStop: (msg) => svc_pauseDanmaku({
+            accountId: id, reason: msg || '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE,
           }),
         });
         if (stopNow) return;
