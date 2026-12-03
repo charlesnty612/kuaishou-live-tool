@@ -263,6 +263,18 @@ await testAsync('P2-13 未预期异常：500 + INTERNAL 稳定结构，不泄露
   assert(r.json.error.includes('服务内部异常'), r.json.error);
   assert(!r.raw.includes('SECRET_STACK_MARKER_9f3a'), '不能把异常原文/堆栈泄给前端');
 });
+await testAsync('P1-6 请求体不是对象（null/数组/数字/字符串）：400 bad_json，不报 500', async () => {
+  for (const body of ['null', '[]', '123', '"x"']) {
+    const r = await call({
+      port, method: 'POST', path: '/api/check',
+      headers: { 'content-type': 'application/json; charset=utf-8', 'x-miniapp-request': '1' },
+      body,
+    });
+    equal(r.status, 400, body + ' 的状态不对：' + r.raw);
+    assert(r.json && r.json.code === 'bad_json', body + ' 的错误码不对：' + r.raw);
+  }
+});
+
 await testAsync('dispose 后端口关闭（不把进程留在后台）', async () => {
   await dispose();
   let failed = false;

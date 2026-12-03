@@ -56,7 +56,14 @@ async function readBody(req) {
   }
   const raw = Buffer.concat(chunks).toString('utf8');
   if (!raw) return {};
-  try { return JSON.parse(raw); } catch { throw new HttpError(400, 'bad_json', '请求体不是合法 JSON'); }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { throw new HttpError(400, 'bad_json', '请求体不是合法 JSON'); }
+  // 顶层必须是对象：null / 数组 / 数字 / 字符串 都能通过 JSON.parse，但路由里 body.xxx
+  // 取值会抛 TypeError 变成 500（"服务内部异常"），把客户端的格式错误报成服务端故障。
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'bad_json', '请求体必须是 JSON 对象');
+  }
+  return parsed;
 }
 
 export function guardRequest(req) {
