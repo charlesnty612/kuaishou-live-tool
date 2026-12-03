@@ -172,4 +172,51 @@ await testAsync('P0-15 场控：每拍结束发一次带 view 的快照（不带
   equal(snapshots[0].payload.view.round, 1, '发完一条后应进入下一轮');
 });
 
+// ---------- P1-38：auth SSE 的等待态与计时基准 ----------
+
+await testAsync('P1-38 waiting_scan：进入等待态即置位，面板与进度就位', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.probe.state.data = {};
+  dispatch(env, { type: 'auth', payload: { phase: 'waiting_scan', hits: 1, required: 3 } });
+  await flush();
+  equal(env.probe.state.authRunning, true, '扫码等待期间 authRunning 必须置位（计时器靠它启动）');
+  equal(env.el('auth-progress').textContent, '1/3 个关键 cookie');
+  equal(env.el('auth-panel').classList.contains('hidden'), false, '面板要显示');
+  equal(env.el('auth-elapsed').textContent, '已等待 0 秒');
+  equal(env.probe.state.data.auth.running, true, '计时器还要求 state.data.auth.running 为真');
+  assert(Number.isFinite(env.probe.state.data.auth.elapsedSec), 'elapsedSec 必须是数字，否则计时器会算出 NaN');
+});
+
+await testAsync('P1-38 重复 waiting_scan：不重置计时基准（已等待秒数继续累加）', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.probe.state.data = {};
+  dispatch(env, { type: 'auth', payload: { phase: 'waiting_scan', hits: 1, required: 3 } });
+  await flush();
+  // 模拟已经等了 5 秒：把基准往前挪，再推一次轮询事件。
+  env.probe.state.pulledAt = Date.now() - 5000;
+  const base = env.probe.state.pulledAt;
+  dispatch(env, { type: 'auth', payload: { phase: 'waiting_scan', hits: 2, required: 3 } });
+  await flush();
+  equal(env.probe.state.pulledAt, base, '重复轮询不得重置计时基准');
+  assert(env.el('auth-elapsed').textContent.includes('5 秒'), '已等待秒数应继续累加：' + env.el('auth-elapsed').textContent);
+  equal(env.el('auth-progress').textContent, '2/3 个关键 cookie', '轮询要刷新命中数');
+});
+
+await testAsync('P1-38 idle：等待态彻底复位（计时停、面板收、按钮可用）', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.probe.state.data = {};
+  dispatch(env, { type: 'auth', payload: { phase: 'waiting_scan', hits: 1, required: 3 } });
+  await flush();
+  dispatch(env, { type: 'auth', payload: { phase: 'idle' } });
+  await flush();
+  equal(env.probe.state.authRunning, false, 'idle 必须停掉计时');
+  equal(env.el('auth-panel').classList.contains('hidden'), true, 'idle 要收起面板');
+  equal(env.el('btn-scan').disabled, false, 'idle 要让「扫码添加账号」可用');
+  equal(env.el('auth-progress').textContent, '');
+  equal(env.el('auth-elapsed').textContent, '');
+});
+
 summary();

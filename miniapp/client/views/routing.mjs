@@ -61,12 +61,32 @@ function handleEventMessage(ev) {
   if (!msg) return;
   if (msg.type === 'state' && msg.payload) render(msg.payload);
   if (msg.type === 'auth') {
-    const phase = msg.payload && msg.payload.phase;
-    if (phase === 'waiting_scan') {
+    const p = msg.payload || {};
+    if (p.phase === 'waiting_scan') {
+      // P1-38：authorizer 每轮询都会推一次 waiting_scan，计时基准只能在「从非等待态进入」
+      // 时初始化一次；每次都重置会把已等待秒数清零，看起来永远刚开始等。
+      const prevAuth = (state.data && state.data.auth) || {};
+      if (!state.authRunning) { state.authRunning = true; state.pulledAt = Date.now(); }
+      state.data = state.data || {};
+      state.data.auth = {
+        ...prevAuth, running: true, phase: 'waiting_scan',
+        hits: p.hits || 0, required: p.required || 3, elapsedSec: Number(prevAuth.elapsedSec) || 0,
+      };
       $('auth-panel').classList.remove('hidden');
-      $('auth-progress').textContent = (msg.payload.hits || 0) + '/' + (msg.payload.required || 3) + ' 个关键 cookie';
+      $('auth-progress').textContent = (p.hits || 0) + '/' + (p.required || 3) + ' 个关键 cookie';
+      $('auth-elapsed').textContent = '已等待 ' + Math.max(0, Math.round((Date.now() - state.pulledAt) / 1000)) + ' 秒';
     }
-    if (phase === 'authorized') $('auth-progress').textContent = '已读取登录态，正在保存…';
+    if (p.phase === 'authorized') $('auth-progress').textContent = '已读取登录态，正在保存…';
+    if (p.phase === 'idle') {
+      // P1-38：多标签页扫码结束会广播 idle。等待态要彻底复位，否则计时器继续空跳、面板挂着。
+      state.authRunning = false;
+      state.data = state.data || {};
+      state.data.auth = { running: false };
+      $('auth-progress').textContent = '';
+      $('auth-elapsed').textContent = '';
+      $('auth-panel').classList.add('hidden');
+      $('btn-scan').disabled = false;
+    }
   }
   if (msg.type === 'catalog-progress' && msg.payload) {
     $('import-status').textContent = msg.payload.message || '';
