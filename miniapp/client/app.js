@@ -149,6 +149,8 @@ function bind() {
   window.addEventListener('pagehide', suspendJobsOnLeave);
 
   // SSE：auth 进度需要实时，其余状态变更也可借此刷新
+  // sseBroken：记住这条流断过没有。断线重连后追平一次全页状态；首次连接不追平（不刷屏）。
+  let sseBroken = false;
   try {
     const es = new EventSource('/api/events');
     es.onmessage = (ev) => {
@@ -239,7 +241,8 @@ function bind() {
       }
       if (msg.type === 'accounts') void loadState();
     };
-    es.onerror = () => setConn(false, '事件流中断');
+    es.onerror = () => { sseBroken = true; setConn(false, '事件流中断'); };
+    es.onopen = () => { setConn(true, '服务正常'); if (sseBroken) { sseBroken = false; void loadState(); } };
   } catch { /* 事件流不可用时仍可手动刷新 */ }
 }
 

@@ -202,4 +202,44 @@ await testAsync('P2-9 同一账号内编辑后保存照常发出（不误拦）'
   equal(env.calls('/api/follow/field-msgs/save').length, 1, '同账号编辑后保存被误拦了');
 });
 
+// ---------------------------------------------------------------------------
+// P2-10：SSE 断线重连后要自动追平全页状态
+// ---------------------------------------------------------------------------
+await testAsync('P2-10 SSE 断开后连接态置为异常', async () => {
+  const env = await envWith({});
+  const es = env.eventSources[0];
+  assert(es, '没有创建 EventSource');
+  es.onerror();
+  assert(env.el('conn').textContent.includes('中断'), '断线后连接提示没有变成中断：' + env.el('conn').textContent);
+  assert(env.el('conn').className.includes('pill-bad'), '断线后连接态没有标红：' + env.el('conn').className);
+});
+
+await testAsync('P2-10 SSE 重连成功后连接态恢复为正常', async () => {
+  const env = await envWith({});
+  const es = env.eventSources[0];
+  es.onerror();
+  es.onopen();
+  assert(env.el('conn').textContent.includes('正常'), '重连后连接提示没有恢复：' + env.el('conn').textContent);
+  assert(env.el('conn').className.includes('pill-ok'), '重连后连接态没有标绿：' + env.el('conn').className);
+});
+
+await testAsync('P2-10 断线重连后自动追平全页状态（重新拉 /api/state）', async () => {
+  const env = await envWith({});
+  const es = env.eventSources[0];
+  env.fetchCalls.length = 0;
+  es.onerror();
+  es.onopen();
+  await flush();
+  assert(env.calls('/api/state').length >= 1, '重连后没有追平全页状态（未重新拉 /api/state）');
+});
+
+await testAsync('P2-10 首次连接不重复拉全页状态（不刷屏）', async () => {
+  const env = await envWith({});
+  const es = env.eventSources[0];
+  env.fetchCalls.length = 0;
+  es.onopen(); // 首次连接（此前没断过）
+  await flush();
+  equal(env.calls('/api/state').length, 0, '首次连接就重复拉了一次全页状态');
+});
+
 summary();
