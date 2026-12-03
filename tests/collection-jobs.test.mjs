@@ -814,5 +814,92 @@ await testAsync('P0-10 备货 resume 遇 STOP：内存条目转 stopped，可直
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// P1-22 在途暂停：pause 立即返回但不放锁，锁由在途 tick 的 finally 收口。
+// ---------------------------------------------------------------------------
+const gateOn = (client, method) => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const orig = client[method].bind(client);
+  client[method] = async (payload) => { await gate; return orig(payload); };
+  return () => release();
+};
+
+await testAsync('P1-22 采集在途暂停：锁延后到 tick finally，收尾后释放', async () => {
+  const dir = t.dir + '-p122c';
+  const client = makeClient({ search: () => searchPage([item(1)]) });
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seedAccount(d);
+  await d.addKeywords({ accountId, text: '保温杯' });
+  await d.startCollection({ accountId, hours: 1, preset: 'off' });
+  const open = gateOn(client, 'searchItems');
+  const tickP = d.collectionTick({ accountId });
+  const paused = await d.pauseCollection({ accountId, reason: '在途暂停' });
+  assert(paused.ok, paused.error && paused.error.message);
+  assert(d.locks.get(accountId) !== null, '在途 tick 未收尾前不得放锁');
+  open();
+  await tickP;
+  equal(d.locks.get(accountId), null, 'tick finally 必须收口释放');
+  await d.dispose();
+});
+
+await testAsync('P1-22 补上架在途暂停：锁延后到 tick finally，收尾后释放', async () => {
+  const dir = t.dir + '-p122b';
+  const client = makeClient({ shelf: () => ok({ pickSuccess: true }) });
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seedAccount(d);
+  await seedBacklog(d, accountId, [1]);
+  await d.startBacklog({ accountId });
+  const open = gateOn(client, 'saveShelfItem');
+  const tickP = d.backlogTick({ accountId });
+  const paused = await d.pauseBacklog({ accountId, reason: '在途暂停' });
+  assert(paused.ok, paused.error && paused.error.message);
+  assert(d.locks.get(accountId) !== null, '在途 tick 未收尾前不得放锁');
+  open();
+  await tickP;
+  equal(d.locks.get(accountId), null, 'tick finally 必须收口释放');
+  await d.dispose();
+});
+
+await testAsync('P1-22 备货在途暂停：锁延后到 tick finally，收尾后释放', async () => {
+  const dir = t.dir + '-p122s';
+  const client = makeClient({ search: () => searchPage([item(1)]), shelf: () => ok({ pickSuccess: true }) });
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seedAccount(d);
+  await d.services.stock.startStock({ accountId, keyword: '保温杯', need: 3 });
+  const open = gateOn(client, 'searchItems');
+  const tickP = d.services.stock.stockTick({ accountId });
+  const paused = await d.services.stock.pauseStock({ accountId, reason: '在途暂停' });
+  assert(paused.ok, paused.error && paused.error.message);
+  assert(d.locks.get(accountId) !== null, '在途 tick 未收尾前不得放锁');
+  open();
+  await tickP;
+  equal(d.locks.get(accountId), null, 'tick finally 必须收口释放');
+  await d.dispose();
+});
+
+await testAsync('P1-22 旧 tick 收尾前句柄已被替换：不写台账、不排下一拍', async () => {
+  const dir = t.dir + '-p122h';
+  const client = makeClient({ search: () => searchPage([item(1)]), shelf: () => ok({ pickSuccess: true }) });
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seedAccount(d);
+  await d.services.stock.startStock({ accountId, keyword: '旧词', need: 3 });
+  const open = gateOn(client, 'searchItems');
+  const staleTick = d.services.stock.stockTick({ accountId });
+  const stopped = await d.services.stock.stopStock({ accountId, reason: '换任务' });
+  assert(stopped.ok, stopped.error && stopped.error.message);
+  // 在途 stop 会延后放锁；此时同账号不可能再 start（ACCOUNT_BUSY）。条目被替换
+  // 只能来自 dispose / 外部重载这类路径，这里直接模拟：句柄已不是 Map 里的当前条目。
+  d.stocks.set(accountId, { ...d.stocks.get(accountId), status: 'running', message: '新任务', released: true, busy: false });
+  let writes = 0;
+  const origSyncCursor = d.jobsRuntime.syncCursor;
+  d.jobsRuntime.syncCursor = (...args) => { writes += 1; return origSyncCursor(...args); };
+  open();
+  await staleTick;
+  equal(writes, 0, '旧 tick 收尾不得再写台账（句柄已不是当前条目）');
+  equal(d.stocks.get(accountId).message, '新任务', '旧 tick 不得改写当前条目的消息');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

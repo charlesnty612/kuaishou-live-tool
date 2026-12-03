@@ -22,7 +22,8 @@
     "shared/catalog-view.mjs": 42,
     "shared/halt-jobs.mjs": 115,
     "shared/defer-release.mjs": 27,
-    "shared/resume-stop.mjs": 20
+    "shared/resume-stop.mjs": 20,
+    "shared/job-release.mjs": 18
   },
   "services": {
     "backlog-service.mjs": 132,

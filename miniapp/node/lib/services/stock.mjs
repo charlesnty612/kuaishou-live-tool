@@ -10,6 +10,7 @@ import { runStockStep } from '../stock-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planStockResume, RESUME_ACTION } from '../job-reconcile.mjs';
 import { applyResumeStop } from '../shared/resume-stop.mjs';
+import { pauseRelease, releaseInFinally } from '../shared/job-release.mjs';
 
 export function createStockService(deps) {
   const { requireAccount, cookiesFor, log, emit, clientFactory, jobView, now, stockEntry, collectionEntry, shelfOwner, catalog, collectionStore, jobs, jobsRuntime, stocks, stockDefaults, stockPageSize, backlogMaxRetries, collectionSleep } = deps;
@@ -156,10 +157,7 @@ export function createStockService(deps) {
     entry.status = COLLECTION_STATUS.PAUSED;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' }); // 在途则延后到 tick finally
     await jobsRuntime.pause(JOB_KINDS.stock.kind, id, { reason: reasonCode, message: String(reason), cursor: entry.cursor });
     await log(id, 'info', 'stock_pause', '备货已暂停：' + String(reason), { reason: reasonCode });
     emit('stock', { accountId: id, view: svc_stockView(id) });
@@ -285,10 +283,7 @@ export function createStockService(deps) {
     entry.status = COLLECTION_STATUS.STOPPED;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(reason) });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: String(reason) }); // 在途则延后到 tick finally
     const progress = stockProgress({ ...entry.cursor, phase: 'stopped', stopText: String(reason) });
     await jobs.stop(JOB_KINDS.stock.kind, id, { message: String(reason), cursor: entry.cursor });
     await log(id, 'warn', 'stock_stop', '备货已停止：' + String(reason) + '；' + progress.text, {
@@ -323,6 +318,8 @@ export function createStockService(deps) {
           localIds: Array.from(catalog.localIds(id)),
         },
       });
+      // P1-22：旧 tick 收尾前校验句柄仍是当前条目，否则不写台账、不排下一拍。
+      if (stockEntry(id) !== entry) return { action: 'stale', stop: false, waitMs: 0 };
       entry.cursor = out.cursor;
       entry.message = out.message;
       entry.cursor.pending = backlogBuckets(catalog.listLocal(id), { maxRetries: backlogMaxRetries }).pending;
@@ -371,6 +368,7 @@ export function createStockService(deps) {
       emit('stock', { accountId: id, view: svc_stockView(id) });
       return { action: 'paused', stop: true, message, waitMs: 0 };
     } finally {
+      releaseInFinally({ entry, current: stockEntry(id), jobsRuntime });
       entry.busy = false;
     }
   }

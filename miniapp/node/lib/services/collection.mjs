@@ -7,6 +7,7 @@ import { buildCollectionMeta } from '../shared/snapshot-meta.mjs';
 import { collectOneGroup, mergeGroupCounts, describeGroup, GROUP_RESULT } from '../collection-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planCollectionResume, RESUME_ACTION } from '../job-reconcile.mjs';
+import { pauseRelease, releaseInFinally } from '../shared/job-release.mjs';
 
 export function createCollectionService(deps) {
   const { requireAccount, cookiesFor, log, emit, clientFactory, now, jobView, collectionEntry, collections, backlogView, stopCollectionOffline, notifier, catalog, collectionStore, jobs, jobsRuntime, collectionHours, collectionMaxEmptyRounds, collectionMaxErrors, collectionPagesPerGroup, collectionRhythm, collectionSleep } = deps;
@@ -186,10 +187,7 @@ export function createCollectionService(deps) {
         '当前采集状态是「' + entry.run.view().status + '」，不能暂停；只有运行中才能暂停'));
     }
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' }); // 在途则延后到 tick finally
     await jobsRuntime.pause(JOB_KINDS.collection.kind, id, { reason: reasonCode, message: String(reason) });
     await log(id, 'info', 'collection_pause', '自动采集已暂停：' + String(reason), { reason: reasonCode });
     emit('collection', { accountId: id, view: svc_collectionView(id) });
@@ -330,12 +328,7 @@ export function createCollectionService(deps) {
       return fail(new AppError('COLLECTION_NOT_RUNNING', '当前采集状态不能停止'));
     }
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-        accountId: id, status: 'done', error: String(reason),
-      });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: String(reason) }); // 在途则延后到 tick finally
     await jobs.stop(JOB_KINDS.collection.kind, id, { message: String(reason) });
     await log(id, 'warn', 'collection_stop', '自动采集已停止：' + String(reason));
     emit('collection', { accountId: id, view: svc_collectionView(id) });
@@ -360,6 +353,8 @@ export function createCollectionService(deps) {
       // 收尾：await 之后用户可能已暂停/停止。此时只能沿用台账原状态（不传 status 即沿用），
       // 绝不写回 RUNNING、也不再排下一拍；否则界面显示在跑、磁盘也记 running，停止终态会被降级。
       const settleTail = async (waitMs) => {
+        // P1-22：旧 tick 不再写台账/排拍（条目已被新任务替换时）。
+        if (collectionEntry(id) !== entry) return;
         // 复读 entry.run（不闭包 tick 开头的 run）：暂停→继续会换新 run 对象，
         // 旧对象的状态已过期，用它判断会把「刚继续」误判成已停。
         const live = entry.run && entry.run.status === COLLECTION_STATUS.RUNNING;
@@ -544,6 +539,7 @@ export function createCollectionService(deps) {
       emit('collection', { accountId: id, view: svc_collectionView(id) });
       return { action: 'stopped', stop: true, waitMs: 0, message };
     } finally {
+      releaseInFinally({ entry, current: collectionEntry(id), jobsRuntime });
       entry.busy = false;
     }
   }

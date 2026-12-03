@@ -9,6 +9,7 @@ import { COLLECTION_STATUS, errorBackoffMs } from '../collection.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planBacklogResume, RESUME_ACTION } from '../job-reconcile.mjs';
 import { applyResumeStop } from '../shared/resume-stop.mjs';
+import { pauseRelease, releaseInFinally } from '../shared/job-release.mjs';
 import { buildBacklogView } from '../shared/backlog-view.mjs';
 
 export function createBacklogService(deps) {
@@ -103,10 +104,7 @@ export function createBacklogService(deps) {
     entry.status = COLLECTION_STATUS.PAUSED;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' }); // 在途则延后到 tick finally
     await jobsRuntime.pause(JOB_KINDS.backlog.kind, id, { reason: reasonCode, message: String(reason) });
     await log(id, 'info', 'backlog_pause', '自动补上架已暂停：' + String(reason), { reason: reasonCode });
     emit('backlog', { accountId: id, view: svc_backlogView(id) });
@@ -224,12 +222,7 @@ export function createBacklogService(deps) {
     entry.status = COLLECTION_STATUS.STOPPED;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
-        accountId: id, status: 'done', error: String(reason),
-      });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: String(reason) }); // 在途则延后到 tick finally
     await jobs.stop(JOB_KINDS.backlog.kind, id, { message: String(reason) });
     await log(id, 'warn', 'backlog_stop', '自动补上架已停止：' + String(reason));
     emit('backlog', { accountId: id, view: svc_backlogView(id) });
@@ -378,6 +371,7 @@ export function createBacklogService(deps) {
       emit('backlog', { accountId: id, view: svc_backlogView(id) });
       return { action: 'paused', stop: true, message, waitMs: 0 };
     } finally {
+      releaseInFinally({ entry, current: backlogEntry(id), jobsRuntime });
       entry.busy = false;
     }
   }
