@@ -9,6 +9,7 @@ import { applyShelfOne } from '../shelf-service.mjs';
 import { runStockStep } from '../stock-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planStockResume, RESUME_ACTION } from '../job-reconcile.mjs';
+import { applyResumeStop } from '../shared/resume-stop.mjs';
 
 export function createStockService(deps) {
   const { requireAccount, cookiesFor, log, emit, clientFactory, jobView, now, stockEntry, collectionEntry, shelfOwner, catalog, collectionStore, jobs, jobsRuntime, stocks, stockDefaults, stockPageSize, backlogMaxRetries, collectionSleep } = deps;
@@ -228,9 +229,8 @@ export function createStockService(deps) {
       return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
     }
     if (decision.action === RESUME_ACTION.STOP) {
-      await jobs.stop(JOB_KINDS.stock.kind, id, { message: decision.message });
-      await log(id, 'warn', 'stock_resume_stopped', decision.message, { verdict: decision.verdict });
-      emit('stock', { accountId: id, view: svc_stockView(id) });
+      // P0-10：内存条目一并落终态，别让视图停在「已暂停」把重开挡死。
+      await applyResumeStop(entry, id, decision, { jobs, jobsRuntime, log, emit, kind: JOB_KINDS.stock.kind, channel: 'stock', view: svc_stockView, logKind: 'stock_resume_stopped', stoppedStatus: COLLECTION_STATUS.STOPPED });
       return fail(new AppError('STOCK_DONE', decision.message));
     }
 

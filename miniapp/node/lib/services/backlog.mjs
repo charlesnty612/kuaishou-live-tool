@@ -8,6 +8,7 @@ import { SHELF_OWNER, shelfOwnerText } from '../stock.mjs';
 import { COLLECTION_STATUS, errorBackoffMs } from '../collection.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planBacklogResume, RESUME_ACTION } from '../job-reconcile.mjs';
+import { applyResumeStop } from '../shared/resume-stop.mjs';
 import { buildBacklogView } from '../shared/backlog-view.mjs';
 
 export function createBacklogService(deps) {
@@ -172,9 +173,8 @@ export function createBacklogService(deps) {
       return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
     }
     if (decision.action === RESUME_ACTION.STOP) {
-      await jobs.stop(JOB_KINDS.backlog.kind, id, { message: decision.message });
-      await log(id, 'warn', 'backlog_resume_stopped', decision.message, { verdict: decision.verdict });
-      emit('backlog', { accountId: id, view: svc_backlogView(id) });
+      // P0-10：内存条目一并落终态，别让视图停在「已暂停」把重开挡死。
+      await applyResumeStop(entry, id, decision, { jobs, jobsRuntime, log, emit, kind: JOB_KINDS.backlog.kind, channel: 'backlog', view: svc_backlogView, logKind: 'backlog_resume_stopped', stoppedStatus: COLLECTION_STATUS.STOPPED });
       return fail(new AppError('NO_BACKLOG', decision.message));
     }
 

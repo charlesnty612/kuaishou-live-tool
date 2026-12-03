@@ -775,5 +775,44 @@ await testAsync('E-race 补上架：停止时有一拍在飞，收尾后台账�
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// P0-10 恢复对账判定 STOP：内存条目必须落终态，否则视图仍「已暂停」、按钮转向「继续」，
+// 任务再也起不来（台账已 stopped，内存却还是 paused）。
+// ---------------------------------------------------------------------------
+await testAsync('P0-10 补上架 resume 遇 STOP：内存条目转 stopped，可直接重新开始', async () => {
+  const dir = t.dir + '-p010b';
+  const client = makeClient({ shelf: () => ok({ pickSuccess: true }) });
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seedAccount(d);
+  await seedBacklog(d, accountId, [1]);
+  await d.startBacklog({ accountId });
+  await d.backlogTick({ accountId });
+  await d.pauseBacklog({ accountId });
+  const resumed = await d.resumeBacklog({ accountId });
+  assert(!resumed.ok, '积压为 0 时 resume 应判 STOP');
+  equal(d.backlogs.get(accountId).status, 'stopped', '内存条目必须转 stopped，不能停在 paused');
+  const restarted = await d.startBacklog({ accountId });
+  assert(!/暂停中/.test(String(restarted.error?.message || '')), '重开不能被内存里的旧 paused 挡住：' + (restarted.error?.message || 'ok'));
+  await d.dispose();
+});
+
+await testAsync('P0-10 备货 resume 遇 STOP：内存条目转 stopped，可直接重新开始', async () => {
+  const dir = t.dir + '-p010s';
+  const client = makeClient({ search: () => searchPage([item(1)]), shelf: () => ok({ pickSuccess: true }) });
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seedAccount(d);
+  const started = await d.services.stock.startStock({ accountId, keyword: '保温杯', need: 1 });
+  assert(started.ok, started.error && started.error.message);
+  await d.services.stock.stockTick({ accountId });
+  const paused = await d.services.stock.pauseStock({ accountId, reason: '用户暂停备货' });
+  assert(paused.ok, paused.error && paused.error.message);
+  const resumed = await d.services.stock.resumeStock({ accountId });
+  assert(!resumed.ok, '已备够时 resume 应判 STOP');
+  equal(d.stocks.get(accountId).status, 'stopped', '内存条目必须转 stopped，不能停在 paused');
+  const restarted = await d.services.stock.startStock({ accountId, keyword: '保温杯', need: 1 });
+  assert(restarted.ok, '重开不能被内存里的旧 paused 挡住：' + (restarted.error?.message || ''));
+  await d.dispose();
+});
+
 summary();
 t.cleanup();
