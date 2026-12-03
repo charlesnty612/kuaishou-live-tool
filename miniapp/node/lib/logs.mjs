@@ -58,6 +58,8 @@ export class LogStore {
     this.counts = new Map(); // accountId -> 已知行数
     this.meta = { accounts: {} };
     this.metaReady = null;
+    this.metaChain = Promise.resolve(); // meta 的读-改-写串行链（跨账号共享，不只按账号）
+    this.metaSeq = 0;                   // 唯一临时文件名序号
   }
 
   fileFor(accountId) {
@@ -81,11 +83,25 @@ export class LogStore {
     await this.metaReady;
   }
 
+  /** meta 的「读 → 改 → 写」整体串行：只在写上加锁仍会丢更新（各自读到同一份旧 meta）。 */
+  #withMeta(fn) {
+    const run = async () => { await this.#ensureMeta(); return fn(); };
+    const next = this.metaChain.then(run, run);
+    this.metaChain = next.then(() => {}, () => {});
+    return next;
+  }
+
+  /** 临时文件名带 pid + 序号：固定名 meta.json.tmp 会让两个账号的裁剪互相覆盖。 */
   async #writeMeta() {
     await fs.mkdir(this.dir, { recursive: true });
-    const tmp = this.metaFile() + '.tmp';
-    await fs.writeFile(tmp, JSON.stringify(this.meta, null, 2), 'utf8');
-    await fs.rename(tmp, this.metaFile());
+    const tmp = this.metaFile() + '.' + process.pid + '.' + (this.metaSeq += 1) + '.tmp';
+    try {
+      await fs.writeFile(tmp, JSON.stringify(this.meta, null, 2), 'utf8');
+      await fs.rename(tmp, this.metaFile());
+    } catch (e) {
+      try { await fs.rm(tmp, { force: true }); } catch { /* 残留清理失败不能掩盖原始错误 */ }
+      throw e;
+    }
   }
 
   #enqueue(accountId, fn) {
@@ -127,8 +143,10 @@ export class LogStore {
     if (entry.fields && typeof entry.fields === 'object') row.fields = redactDeep(entry.fields);
     return this.#enqueue(id, async () => {
       await fs.mkdir(this.dir, { recursive: true });
-      await fs.appendFile(this.fileFor(id), toLine(row) + '\n', 'utf8');
+      // 先按「写入前」的行数算：冷启动 counts 为空时 #countRows 读到的是已含新行的文件，
+      // 会多算一行，让裁剪提前一条触发（用户看到的是"刚写就丢"）。
       const count = (await this.#countRows(id)) + 1;
+      await fs.appendFile(this.fileFor(id), toLine(row) + '\n', 'utf8');
       this.counts.set(id, count);
       if (count > this.retentionRows + this.trimSlack) {
         return this.#trimLocked(id);
@@ -155,14 +173,15 @@ export class LogStore {
     await fs.writeFile(tmp, keep.join('\n') + '\n', 'utf8');
     await fs.rename(tmp, file);
     this.counts.set(id, keep.length);
-    await this.#ensureMeta();
-    const prev = this.meta.accounts[id] || {};
-    this.meta.accounts[id] = {
-      prunedBefore: Number(lastDropped?.ts) || Number(prev.prunedBefore) || 0,
-      droppedTotal: (Number(prev.droppedTotal) || 0) + dropped,
-      updatedAt: this.now(),
-    };
-    await this.#writeMeta();
+    await this.#withMeta(async () => {
+      const prev = this.meta.accounts[id] || {};
+      this.meta.accounts[id] = {
+        prunedBefore: Number(lastDropped?.ts) || Number(prev.prunedBefore) || 0,
+        droppedTotal: (Number(prev.droppedTotal) || 0) + dropped,
+        updatedAt: this.now(),
+      };
+      await this.#writeMeta();
+    });
     return { count: keep.length, trimmed: true, dropped };
   }
 
@@ -220,11 +239,11 @@ export class LogStore {
     return this.#enqueue(id, async () => {
       let removed = 0;
       try { await fs.rm(this.fileFor(id), { force: true }); removed = 1; } catch { /* 已不存在视为成功 */ }
-      await this.#ensureMeta();
-      if (Object.prototype.hasOwnProperty.call(this.meta.accounts, id)) {
+      await this.#withMeta(async () => {
+        if (!Object.prototype.hasOwnProperty.call(this.meta.accounts, id)) return;
         delete this.meta.accounts[id];
         await this.#writeMeta();
-      }
+      });
       this.counts.delete(id);
       return { removed };
     });
@@ -238,12 +257,14 @@ export class LogStore {
    */
   async exportText(accountId, { now = this.now } = {}) {
     const id = String(accountId ?? '');
+    // 导出时间与文件名共用一个注入时钟：原来头部写死 Date.now()，注入了假时钟也测不到。
+    const at = Number(now()) || Date.now();
     await this.trim(id);
     const rows = await this.all(id);
     const info = await this.stats(id);
     const lines = [
       '账号: ' + maskAccountLabel(id),
-      '导出时间: ' + formatTime(Date.now()),
+      '导出时间: ' + formatTime(at),
       '日志时间范围: ' + formatTime(rows[0]?.ts) + ' ~ ' + formatTime(rows[rows.length - 1]?.ts),
       '日志条数: ' + rows.length,
       info.prunedBefore
@@ -256,7 +277,6 @@ export class LogStore {
       lines.push('[' + formatTime(row.ts) + '] [' + maskAccountLabel(row.account ?? id) + '] ['
         + String(row.kind || 'event') + '] ' + String(row.msg || '') + fields);
     }
-    const at = now();
     return {
       filename: '运行日志_' + createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 8)
         + '_' + formatStamp(at) + '.txt',

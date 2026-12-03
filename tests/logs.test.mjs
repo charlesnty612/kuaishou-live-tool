@@ -1,5 +1,6 @@
 // I1 日志：分账号、按水位裁剪、写入即脱敏、水位线可查。
 import path from 'node:path';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { LogStore, logFileKey, DEFAULT_RETENTION_ROWS } from '../miniapp/node/lib/logs.mjs';
 import { test, testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
 
@@ -85,6 +86,58 @@ await testAsync('读不存在的账号日志返回空数组，不抛错', async 
   equal(await store.recent('账号_H0000008'), []);
   const stats = await store.stats('账号_H0000008');
   equal(stats.rows, 0);
+});
+
+await testAsync('P2-2 冷启动首追行数准确：已有文件的账号首行 append 返回 N+1', async () => {
+  const dir = path.join(t.dir, 'cold-start');
+  const id = '账号_J0000010';
+  await mkdir(dir, { recursive: true });
+  const seed = [1, 2, 3]
+    .map((n) => JSON.stringify({ ts: n, level: 'info', kind: 'event', account: id, msg: 'm' + n }))
+    .join('\n') + '\n';
+  await writeFile(path.join(dir, logFileKey(id) + '.jsonl'), seed, 'utf8');
+  // 冷启动：counts 为空，但文件里已经有 3 行。水位留足，确保返回的是写入计数而不是裁剪结果。
+  const store = new LogStore({ dir, retentionRows: 10, trimSlack: 0 });
+  const r = await store.append(id, { message: 'new' });
+  equal(r.count, 4, '冷启动首追把已存在的行算错（多算一行会让裁剪提前触发）');
+  equal(r.trimmed, false);
+  const rows = await store.recent(id, 10);
+  equal(rows.length, 4);
+  equal(rows[rows.length - 1].msg, 'new');
+});
+
+await testAsync('P1-2 并发裁剪：多账号同时裁剪，meta 桶不互覆盖、临时名不冲突', async () => {
+  const dir = path.join(t.dir, 'concurrent-meta');
+  const store = new LogStore({ dir, retentionRows: 3, trimSlack: 0 });
+  const ids = Array.from({ length: 6 }, (_, i) => '账号_N' + String(3000000 + i));
+  const jobs = [];
+  for (const id of ids) for (let i = 0; i < 12; i++) jobs.push(store.append(id, { message: 'x' + i }));
+  // 任一次 meta 写入失败（临时名相同导致 rename ENOENT）都会让这里 reject。
+  await Promise.all(jobs);
+  const meta = JSON.parse(await readFile(path.join(dir, 'meta.json'), 'utf8'));
+  for (const id of ids) {
+    assert(meta.accounts[id], id + ' 的 meta 桶丢了（被并发写覆盖）');
+    equal(meta.accounts[id].droppedTotal, 9, id + ' 的丢弃计数不对');
+    equal((await store.recent(id, 99)).length, 3, id + ' 的文件行数不对');
+  }
+  const residue = (await readdir(dir)).filter((f) => f.endsWith('.tmp'));
+  equal(residue, [], '残留了临时文件：' + residue.join(','));
+});
+
+await testAsync('P2-2 导出：头部时间与文件名都用注入时钟', async () => {
+  const dir = path.join(t.dir, 'export-clock');
+  const ts = new Date(2021, 0, 2, 3, 4, 5).getTime();
+  const store = new LogStore({ dir, now: () => ts });
+  await store.append('账号_M0000013', { message: 'x' });
+  const out = await store.exportText('账号_M0000013');
+  const pad = (n) => String(n).padStart(2, '0');
+  const d = new Date(ts);
+  const expectTime = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+    + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  const expectStamp = String(d.getFullYear()) + pad(d.getMonth() + 1) + pad(d.getDate())
+    + '_' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+  assert(out.text.includes('导出时间: ' + expectTime), '头部没有用注入时钟：' + out.text.split('\n')[1]);
+  assert(out.filename.includes(expectStamp), '文件名没有用注入时钟：' + out.filename);
 });
 
 test('默认保留条数与设计口径一致', () => {
