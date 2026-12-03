@@ -9,6 +9,7 @@
 // 实测（2026-12-03）：新 profile 无 cookie 时 CPS/ZS 都跳 login.kwaixiaodian.com；
 // context.addCookies 注入的 cookie 会被浏览器带到目标域（探针回显验证）。
 import path from 'node:path';
+import { rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { fail, ok, AppError } from './result.mjs';
 // 复用同一份「关闭带超时」实现：本批不新增模块，以免动结构基线；它与 auth 同属浏览器上下文收尾。
@@ -122,6 +123,22 @@ export class BackendOpener {
     } catch (e) {
       return fail(new AppError('BACKEND_OPEN_FAILED', '打开后台页失败：' + (e?.message || String(e))));
     }
+  }
+
+  /**
+   * 删号：关掉该账号的后台窗口，并删掉 backend-profiles/<hash> 持久化目录。
+   *
+   * 只关窗口不删盘，等于把登录态留在本机磁盘上——"删号"必须连登录目录一起清。
+   * 在途 launch 要先等它落定，否则刚起的 context 会成为关不掉的孤儿窗口。
+   */
+  async removeAccount(accountId) {
+    const id = String(accountId);
+    const inflight = this.opening.get(id);
+    if (inflight) { try { await inflight; } catch { /* 启动失败也要继续删目录 */ } }
+    const entry = this.contexts.get(id);
+    this.contexts.delete(id);
+    if (entry) { try { await withCloseTimeout(() => entry.context.close(), 1500); } catch { /* 关不掉也要删目录 */ } }
+    try { await rm(profileDirFor(this.dataDir, id), { recursive: true, force: true }); } catch { /* 目录不存在即已清理 */ }
   }
 
   /** 关闭所有由本模块打开的浏览器窗口。dispose 要求 2 秒内完成，故并发关闭。 */

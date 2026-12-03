@@ -42,7 +42,7 @@
     "services/stock.mjs": 387,
     "shelf-service.mjs": 129,
     "stock-service.mjs": 345,
-    "services/accounts.mjs": 576,
+    "services/accounts.mjs": 585,
     "services/lifecycle.mjs": 179,
     "services/jobs.mjs": 39
   }

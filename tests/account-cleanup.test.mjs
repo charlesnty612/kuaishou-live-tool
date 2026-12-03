@@ -1,6 +1,9 @@
 // A4 删除账号：连带清运行库数据与锁，重导同一账号可用，别的账号不受影响。
 import { request as httpRequest } from 'node:http';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { profileDirFor } from '../miniapp/node/lib/backend.mjs';
 import { start } from '../miniapp/node/server.mjs';
 import { ok } from '../miniapp/node/lib/result.mjs';
 import { testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
@@ -118,6 +121,19 @@ await testAsync('P3-1 子库清理抛错：系统日志 msg 是含分库名的�
   assert(typeof rows[0].msg === 'string', 'msg 必须是字符串');
   assert(rows[0].msg.includes('stats'), 'msg 应含分库名：' + rows[0].msg);
   assert(!rows[0].msg.includes('[object Object]'), 'msg 不能是 [object Object]：' + rows[0].msg);
+});
+await testAsync('P1-5 删号：backend-profiles 里的登录目录一并删除，且计入清理范围', async () => {
+  const D = '账号_30030004';
+  const imp = await postJson(port, '/api/account/import-cookie', { text: JSON.stringify(cookies('30030004')) });
+  equal(imp.status, 200, imp.raw);
+  const profile = profileDirFor(t.dir, D);
+  await mkdir(profile, { recursive: true });
+  await writeFile(path.join(profile, 'Cookies'), '{"token":"x"}', 'utf8');
+
+  const del = await postJson(port, '/api/account/remove', { accountId: D, confirm: true });
+  equal(del.status, 200, del.raw);
+  assert(del.json.data.cleaned.includes('backend'), '清理范围里没有 backend：' + JSON.stringify(del.json.data.cleaned));
+  equal(existsSync(profile), false, 'backend-profiles 登录目录仍留在盘上（登录态没清）');
 });
 await dispose();
 t.cleanup();

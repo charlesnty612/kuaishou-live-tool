@@ -2,6 +2,8 @@
 // 用假 launcher/page，不真起浏览器；验证的是注入与落点报告这条代码路径。
 // 真实"是否登录态"的端到端证据在 docs/a5-backend-browser-evidence.md。
 import path from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { testAsync, test, assert, equal, tempDir, summary } from './_harness.mjs';
 import {
   BACKEND_URLS, profileDirFor, toPlaywrightCookies, BackendOpener,
@@ -205,6 +207,30 @@ await testAsync('P2-2 不存在的账号调用 openBackend：返回 ACCOUNT_NOT_
   assert(!r.ok, '不存在账号应失败');
   equal(r.error.code, 'ACCOUNT_NOT_FOUND');
   await d.dispose();
+});
+
+await testAsync('P1-5 removeAccount：关窗口 + 删 backend-profiles 登录目录，删后重开必须重新 launch', async () => {
+  const dir = tempDir('ks-backend-remove-');
+  try {
+    const { factory, calls } = fakeLauncher();
+    const opener = new BackendOpener({ dataDir: dir.dir, launcherFactory: factory });
+    const opened = await opener.open({ accountId: '账号_9', which: 'cps', cookies: COOKIES });
+    equal(opened.ok, true, '前置：打开应成功');
+    const profile = profileDirFor(dir.dir, '账号_9');
+    await mkdir(profile, { recursive: true });
+    await writeFile(path.join(profile, 'Cookies'), '{"token":"x"}', 'utf8');
+    assert(existsSync(profile), '前置：profile 目录应已存在');
+
+    await opener.removeAccount('账号_9');
+
+    equal(calls.closes, 1, '后台窗口没被关闭');
+    equal(existsSync(profile), false, 'backend-profiles 登录目录仍留在盘上（登录态没清）');
+
+    // 删完再打开必须重新 launch：不能复用已被删掉 profile 的陈旧 context。
+    const again = await opener.open({ accountId: '账号_9', which: 'cps', cookies: COOKIES });
+    equal(again.ok, true, '删号后重开失败');
+    equal(calls.launches.length, 2, '删号后再次打开没有重新启动浏览器');
+  } finally { dir.cleanup(); }
 });
 
 summary();

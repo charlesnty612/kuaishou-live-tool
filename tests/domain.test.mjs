@@ -389,5 +389,32 @@ await testAsync('P1-8 网络类失败：不动 hasCookies，但仍要广播退�
   await d.dispose();
 });
 
+await testAsync('P1-5 删号持锁：删除进行中同账号的导入必须被拒，删完锁释放', async () => {
+  const dir = path.join(t.dir, 'remove-lock');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const id = '账号_10010001';
+  // 卡住删除流程里的一步，把"正在删"这个窗口拉长到可以被观测。
+  let openGate = () => {};
+  const gate = new Promise((resolve) => { openGate = resolve; });
+  const origRemove = d.logs.removeAccount;
+  d.logs.removeAccount = async (accountId) => { await gate; return origRemove.call(d.logs, accountId); };
+  const removing = d.services.accounts.removeAccount(id, { confirm: true });
+  await Promise.resolve();
+
+  const busy = await d.services.accounts.importCookies({ text: JSON.stringify(loginCookies()) });
+  assert(!busy.ok, '删除持锁期间导入必须被拒（否则会删到一半又被写回）');
+  equal(busy.error.code, 'ACCOUNT_BUSY', '被拒原因应是账号被占用');
+
+  openGate();
+  const done = await removing;
+  d.logs.removeAccount = origRemove;
+  assert(done.ok, JSON.stringify(done));
+  equal(d.locks.get(id), null, '删号结束后锁必须释放');
+  equal(d.find(id), null, '账号应已删除');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

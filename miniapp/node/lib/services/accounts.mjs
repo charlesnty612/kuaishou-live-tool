@@ -213,61 +213,69 @@ export function createAccountsService(deps) {
     const id = String(accountId);
     const rec = find(id);
     if (!rec) return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
-    return runExclusive(id, { label: '登录态校验' }, async () => {
-      const cookies = await secrets.load(id);
-      rec.status = 'checking';
-      rec.updatedAt = now();
-      emit('accounts', snapshot().accounts);
-      const startedAt = now();
-      const res = await checker.check({ accountId: id, cookies });
-      if (!isOk(res)) {
-        rec.status = 'offline';
-        rec.lastMessage = res.error.message;
-        // 只有「本机登录态确实没了」才复位；网络/超时失败不能顺手把 hasCookies 改成 false。
-        // hasCookies 是落盘的字段（toAccountView 不推导），所以这里必须显式写。
-        if (res.error.code === 'NO_COOKIES') {
-          rec.cookieCount = 0;
-          rec.hasCookies = false;
-        }
-        rec.lastCheckedAt = now();
-        rec.updatedAt = now();
-        await persist();
-        await log(id, 'error', 'check_failed', res.error.message);
-        // 不广播的话界面会一直停在「校验中」，还继续显示「已有登录态」。
-        emit('accounts', snapshot().accounts);
-        return res;
-      }
-      const v = res.value;
-      // 校验自己判出"失效"时也要走停线通道：否则界面显示已失效、日志里却没有
-      // 停线记录，用户排查时看不到"什么时候停的、为什么停"。
-      // 用 notifier 触发（而不是直接写状态）保证两条入口共用同一个去重窗口：
-      // 请求层已经报过失效时，这里是一次空操作，不会重复写日志。
-      if (v.status === 'expired') notifier.notify(id);
+    // 公开入口：取锁后交给无锁实现。锁内绝不能再调本函数——AccountLocks 非可重入。
+    return runExclusive(id, { label: '登录态校验' },
+      async () => checkAccountUnlocked(id, rec, await secrets.load(id)));
+  }
 
-      const invalid = getState().sessionInvalid[id];
-      if (invalid && Number(invalid.at) >= startedAt) {
-        // 校验期间已触发停线：以停线结论为准，不要被这次结果覆盖成在线。
-        rec.status = 'expired';
-        rec.lastMessage = '登录态已失效，请重新扫码授权';
-      } else {
-        rec.status = v.status === 'online' ? 'online' : (v.status === 'expired' ? 'expired' : 'offline');
-        rec.lastMessage = v.message;
-        if (v.nickname) rec.nickname = v.nickname;
-        if (rec.status === 'online') {
-          delete getState().sessionInvalid[id];
-          notifier.reset(id);
-        }
+  /**
+   * 无锁版校验：调用方必须已经持有该账号的锁。
+   * 「授权 / 导入后立刻校验」本身就在同一层锁里，所以它们也走这里——
+   * 否则会在锁内二次 acquire，自己把自己判成 ACCOUNT_BUSY。
+   */
+  async function checkAccountUnlocked(id, rec, cookies) {
+    rec.status = 'checking';
+    rec.updatedAt = now();
+    emit('accounts', snapshot().accounts);
+    const startedAt = now();
+    const res = await checker.check({ accountId: id, cookies });
+    if (!isOk(res)) {
+      rec.status = 'offline';
+      rec.lastMessage = res.error.message;
+      // 只有「本机登录态确实没了」才复位；网络/超时失败不能顺手把 hasCookies 改成 false。
+      // hasCookies 是落盘的字段（toAccountView 不推导），所以这里必须显式写。
+      if (res.error.code === 'NO_COOKIES') {
+        rec.cookieCount = 0;
+        rec.hasCookies = false;
       }
       rec.lastCheckedAt = now();
       rec.updatedAt = now();
-      rec.cookieCount = Array.isArray(cookies) ? cookies.length : 0;
-      rec.loginCookieHits = Array.isArray(cookies) ? loginCookieHits(cookies).hits : 0;
       await persist();
-      await log(id, rec.status === 'online' ? 'info' : 'warn', 'check',
-        '登录态校验：' + rec.lastMessage, { status: rec.status });
+      await log(id, 'error', 'check_failed', res.error.message);
+      // 不广播的话界面会一直停在「校验中」，还继续显示「已有登录态」。
       emit('accounts', snapshot().accounts);
-      return ok({ ...v, status: rec.status, message: rec.lastMessage });
-    });
+      return res;
+    }
+    const v = res.value;
+    // 校验自己判出"失效"时也要走停线通道：否则界面显示已失效、日志里却没有
+    // 停线记录，用户排查时看不到"什么时候停的、为什么停"。
+    // 用 notifier 触发（而不是直接写状态）保证两条入口共用同一个去重窗口：
+    // 请求层已经报过失效时，这里是一次空操作，不会重复写日志。
+    if (v.status === 'expired') notifier.notify(id);
+
+    const invalid = getState().sessionInvalid[id];
+    if (invalid && Number(invalid.at) >= startedAt) {
+      // 校验期间已触发停线：以停线结论为准，不要被这次结果覆盖成在线。
+      rec.status = 'expired';
+      rec.lastMessage = '登录态已失效，请重新扫码授权';
+    } else {
+      rec.status = v.status === 'online' ? 'online' : (v.status === 'expired' ? 'expired' : 'offline');
+      rec.lastMessage = v.message;
+      if (v.nickname) rec.nickname = v.nickname;
+      if (rec.status === 'online') {
+        delete getState().sessionInvalid[id];
+        notifier.reset(id);
+      }
+    }
+    rec.lastCheckedAt = now();
+    rec.updatedAt = now();
+    rec.cookieCount = Array.isArray(cookies) ? cookies.length : 0;
+    rec.loginCookieHits = Array.isArray(cookies) ? loginCookieHits(cookies).hits : 0;
+    await persist();
+    await log(id, rec.status === 'online' ? 'info' : 'warn', 'check',
+      '登录态校验：' + rec.lastMessage, { status: rec.status });
+    emit('accounts', snapshot().accounts);
+    return ok({ ...v, status: rec.status, message: rec.lastMessage });
   }
 
   async function authorize({ label = '' } = {}) {
@@ -290,37 +298,35 @@ export function createAccountsService(deps) {
         '已读到登录态，但没有识别出账号身份字段（需含 userId/sellerId/merchantSellerId 之一）。'
         + '请确认扫码的是商家/达人账号，而不是普通消费者账号。'));
     }
-    // P1-7：与 importCookies 同口径，账号有在跑任务时拒绝覆盖登录态（防新旧 cookie 串用）。
-    if (locks.get(accountId)) {
-      await log(accountId, 'warn', 'auth_account_busy', '该账号正在执行任务，拒绝覆盖登录态');
-      return fail(new AppError('ACCOUNT_BUSY',
-        '该账号正在执行任务，请等它结束或先停止后再重新授权；直接覆盖登录态会让在途请求用新旧两套 cookie。'));
-    }
-    await secrets.save(accountId, cookies);
-    const existing = find(accountId);
-    const record = normalizeAccountRecord({
-      ...(existing || { id: accountId }),
-      id: accountId,
-      label: (existing && existing.label) || label || accountId,
-      status: existing ? existing.status : 'unknown',
-      lastMessage: '已保存登录态，正在校验',
-      cookieCount: cookies.length,
-      loginCookieHits: hits,
-      hasCookies: true,
-      updatedAt: now(),
-    }, now());
-    if (existing) Object.assign(existing, record);
-    else getState().accounts.push(record);
-    delete getState().sessionInvalid[accountId];
-    notifier.reset(accountId);
-    await persist();
-    await log(accountId, 'info', 'auth_ok',
-      '扫码授权成功，已保存登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
-      { hits, keys: keys.length, cookieCount: cookies.length });
-
-    // 授权后立刻校验一次：状态必须来自平台，而不是"刚读到 cookie 就算在线"。
-    const checked = await checkAccount(accountId);
-    return ok({ accountId, check: isOk(checked) ? checked.value : { status: 'unknown', message: checked.error.message } });
+    // 落登录态 → 落账号 → 立刻校验，整段必须在同一层锁内完成：
+    // 锁外先 get() 再 save 是 TOCTOU（任务可能正好在两步之间起跑，在途请求就用了新旧两套 cookie）。
+    // 锁内也不能再调公开的 checkAccount（二次 acquire 会自死锁），所以用 checkAccountUnlocked。
+    return runExclusive(accountId, { label: '保存登录态' }, async () => {
+      await secrets.save(accountId, cookies);
+      const existing = find(accountId);
+      const record = normalizeAccountRecord({
+        ...(existing || { id: accountId }),
+        id: accountId,
+        label: (existing && existing.label) || label || accountId,
+        status: existing ? existing.status : 'unknown',
+        lastMessage: '已保存登录态，正在校验',
+        cookieCount: cookies.length,
+        loginCookieHits: hits,
+        hasCookies: true,
+        updatedAt: now(),
+      }, now());
+      if (existing) Object.assign(existing, record);
+      else getState().accounts.push(record);
+      delete getState().sessionInvalid[accountId];
+      notifier.reset(accountId);
+      await persist();
+      await log(accountId, 'info', 'auth_ok',
+        '扫码授权成功，已保存登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
+        { hits, keys: keys.length, cookieCount: cookies.length });
+      // 授权后立刻校验一次：状态必须来自平台，而不是"刚读到 cookie 就算在线"。
+      const checked = await checkAccountUnlocked(accountId, record, cookies);
+      return ok({ accountId, check: isOk(checked) ? checked.value : { status: 'unknown', message: checked.error.message } });
+    });
   }
 
   async function importCookies({ text = '', label = '' } = {}) {
@@ -330,36 +336,36 @@ export function createAccountsService(deps) {
       return parsed;
     }
     const { cookies, accountId, hits, keys, missing, dropped, expiredCount } = parsed.value;
-    if (locks.get(accountId)) {
-      return fail(new AppError('ACCOUNT_BUSY',
-        '该账号正在执行任务，请等它结束或先停止后再导入；直接覆盖登录态会让在途请求用新旧两套 cookie。'));
-    }
-    await secrets.save(accountId, cookies);
-    const existing = find(accountId);
-    const record = normalizeAccountRecord({
-      ...(existing || { id: accountId }),
-      id: accountId,
-      label: (existing && existing.label) || label || accountId,
-      status: existing ? existing.status : 'checking',
-      lastMessage: '已导入登录态，正在校验',
-      cookieCount: cookies.length,
-      loginCookieHits: hits,
-      hasCookies: true,
-      updatedAt: now(),
-    }, now());
-    if (existing) Object.assign(existing, record);
-    else getState().accounts.push(record);
-    delete getState().sessionInvalid[accountId];
-    notifier.reset(accountId);
-    await persist();
-    await log(accountId, 'info', 'cookie_import_ok',
-      '已导入 cookie 登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
-      { hits, keys: keys.length, cookieCount: cookies.length, dropped, expiredCount, missing: missing.length });
-    const checked = await checkAccount(accountId);
-    const check = isOk(checked)
-      ? checked.value
-      : { status: 'unknown', message: checked.error.message };
-    return ok({ accountId, hits, keys, missing, check });
+    // 与 authorize 同口径：save + 落账号 + 校验在同一层锁内完成，消除 TOCTOU；
+    // 锁内用 checkAccountUnlocked，避免非可重入锁自死锁。
+    return runExclusive(accountId, { label: '保存登录态' }, async () => {
+      await secrets.save(accountId, cookies);
+      const existing = find(accountId);
+      const record = normalizeAccountRecord({
+        ...(existing || { id: accountId }),
+        id: accountId,
+        label: (existing && existing.label) || label || accountId,
+        status: existing ? existing.status : 'checking',
+        lastMessage: '已导入登录态，正在校验',
+        cookieCount: cookies.length,
+        loginCookieHits: hits,
+        hasCookies: true,
+        updatedAt: now(),
+      }, now());
+      if (existing) Object.assign(existing, record);
+      else getState().accounts.push(record);
+      delete getState().sessionInvalid[accountId];
+      notifier.reset(accountId);
+      await persist();
+      await log(accountId, 'info', 'cookie_import_ok',
+        '已导入 cookie 登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
+        { hits, keys: keys.length, cookieCount: cookies.length, dropped, expiredCount, missing: missing.length });
+      const checked = await checkAccountUnlocked(accountId, record, cookies);
+      const check = isOk(checked)
+        ? checked.value
+        : { status: 'unknown', message: checked.error.message };
+      return ok({ accountId, hits, keys, missing, check });
+    });
   }
 
   async function cancelAuthorize() {
@@ -383,11 +389,11 @@ export function createAccountsService(deps) {
     if (confirm !== true) {
       return fail(new AppError('CONFIRM_REQUIRED', '删除账号会同时清掉本机登录态与统计，请确认后再执行'));
     }
-    const held = locks.get(id);
-    if (held) {
-      return fail(new AppError('ACCOUNT_BUSY',
-        '该账号正在执行「' + held.label + '」，请先等它结束或停止后再删除'));
-    }
+    // 用 acquire 而不是「先 get 再删」：get 与「删密钥/删账号」之间任务可能刚好起跑，
+    // 结果就是删到一半又被写回。锁拿不到就如实拒绝，不在这里排队。
+    const got = locks.acquire(id, { label: '删除账号', taskId: 'del-' + now() });
+    if (!isOk(got)) return got;
+    try {
     // 清理范围严格按账号主键分桶，绝不清整个文件或其它账号的分桶。
     // 桌面版删的是 data/<safe>.db + .lock + wal/shm；Mini App 没有文件锁
     // （见 lock.mjs：内存单例 + 进程退出即消失），对应的是这里释放内存占用，
@@ -403,7 +409,6 @@ export function createAccountsService(deps) {
     getState().accounts = getState().accounts.filter((a) => a.id !== id);
     delete getState().sessionInvalid[id];
     notifier.reset(id);
-    locks.release(id);
     for (const map of [aborts, liveSessions, rotations, collections, backlogs, rebatches, stocks,
       danmakuPollers, fieldControls, commentSenders, searchStates, explainThrottles, snapshotTrackers]) {
       map.delete(id);
@@ -416,10 +421,15 @@ export function createAccountsService(deps) {
     await clean('reply', () => replyStore.removeAccount(id));
     await clean('logs', () => logs.removeAccount(id));
     await clean('jobs', () => jobs.removeAccount(id));
+    // 后台窗口与 backend-profiles/<hash> 也要清：只关窗口不删盘，等于把登录态留在盘上。
+    await clean('backend', () => backendOpener.removeAccount(id));
     await log(SYSTEM_ACCOUNT_ID, 'warn', 'account_removed',
       '已删除账号及其本机运行库/登录态/任务记录：' + maskAccountLabel(id),
-      { cleaned, failed: ['state', 'secrets', 'stats', 'catalog', 'collection', 'reply', 'logs', 'jobs'].filter((p) => !cleaned.includes(p)) });
+      { cleaned, failed: ['state', 'secrets', 'stats', 'catalog', 'collection', 'reply', 'logs', 'jobs', 'backend'].filter((p) => !cleaned.includes(p)) });
     return ok({ removed: id, cleaned });
+    } finally {
+      locks.release(id, got.value.taskId);
+    }
   }
 
   function onSessionInvalid(accountId, reason = '接口返回登录失效（401/403 或业务鉴权码/登录文案）') {
