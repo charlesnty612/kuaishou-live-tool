@@ -114,4 +114,28 @@ await testAsync('P1-1 弹幕监听：dispose 落盘的游标保留 recentIds 与
   equal(danmakuPollers.size, 0, '弹幕 entry 没清掉');
 });
 
+await testAsync('P1-1 已手动暂停、尚未做完的换车：dispose 不覆写 message 与 cursor', async () => {
+  const ledgerCursor = { phase: 'paused', added: [101], evicted: [201] };
+  const { service, jobs, deps } = await makeService([
+    {
+      kind: 'rebatch', accountId: 'a', status: JOB_STATUS.PAUSED, pauseReason: JOB_PAUSE_REASON.USER,
+      message: '用户点了暂停', cursor: ledgerCursor,
+    },
+  ]);
+  // done=false：这是关键——按「!entry.done」判据它看着像"还在跑"，
+  // 只有 PAUSED 守卫能挡住进程退出把它改写成 process_exit。
+  deps.rebatches.set('a', {
+    done: false, released: true, taskId: 'b-1', record: {},
+    cursor: { phase: 'running', added: [999], evicted: [] },
+  });
+
+  await service.dispose();
+
+  const rec = jobs.view('rebatch', 'a');
+  equal(rec.status, JOB_STATUS.PAUSED);
+  equal(rec.pauseReason, JOB_PAUSE_REASON.USER, '用户暂停原因被进程退出覆盖了');
+  equal(rec.message, '用户点了暂停', '暂停提示被进程退出覆盖了');
+  equal(rec.cursor.added, [101], '游标被进程退出写成了运行态现场');
+});
+
 summary();
