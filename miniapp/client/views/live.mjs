@@ -80,6 +80,15 @@ function renderShelfRows() {
   }).join('');
 }
 
+// 读车后裁掉已不在车上的勾选：勾选集合只能来自「当前车况 + 本地库」，
+// 平台侧把某件撤下后本地还留着，再点下车就会把不存在的商品发给平台。
+function pruneCartPicked(items) {
+  const onCart = new Set((Array.isArray(items) ? items : []).map((it) => String(it.relItemId)));
+  for (const id of [...live.cartPicked]) {
+    if (!onCart.has(id)) live.cartPicked.delete(id);
+  }
+}
+
 function renderCart() {
   const body = $('cart-body');
   const table = $('cart-table');
@@ -94,6 +103,7 @@ function renderCart() {
     return;
   }
   const items = data.items || [];
+  pruneCartPicked(items);
   $('cart-meta').textContent = '车上 ' + items.length + ' 件'
     + (data.unknownSales ? ' · ' + data.unknownSales + ' 件成交读不到（已保留）' : '')
     + (data.dupCount ? ' · 平台返回了 ' + data.dupCount + ' 张重复卡片（已去重）' : '');

@@ -74,4 +74,30 @@ await testAsync('P1-6 settleCart(false) 结算后确实发出读车请求', asyn
   assert(!env.el('toast').textContent.includes('上一个操作还没结束'), '结算后被 busy 锁误挡');
 });
 
+// ---------------------------------------------------------------------------
+// P2-11：读车后必须裁剪 cartPicked 里的残留 ID
+// ---------------------------------------------------------------------------
+await testAsync('P2-11 读车后 cartPicked 自动裁掉已不在车上的商品', async () => {
+  const env = await envWith({
+    '/api/cart': () => ({ ok: true, data: { ok: true, items: [{ relItemId: 102, sold: 0, title: '商品102' }] } }),
+  });
+  env.probe.live.cartPicked.add('101');
+  env.probe.live.cartPicked.add('102');
+  await env.probe.readCartNow();
+  await flush();
+  const picked = [...env.probe.live.cartPicked];
+  assert(!picked.includes('101'), '已不在车上的 101 没有被裁掉（残留：' + JSON.stringify(picked) + '）');
+  assert(picked.includes('102'), '仍在车上的 102 被误裁掉了');
+});
+
+await testAsync('P2-11 读车失败时不裁剪 cartPicked（读不到 ≠ 都没了）', async () => {
+  const env = await envWith({
+    '/api/cart': () => ({ ok: true, data: { ok: false, reason: '读不到车况' } }),
+  });
+  env.probe.live.cartPicked.add('101');
+  await env.probe.readCartNow();
+  await flush();
+  assert(env.probe.live.cartPicked.has('101'), '读车失败时不该清掉勾选状态');
+});
+
 summary();
