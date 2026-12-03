@@ -28,6 +28,17 @@ function liveAccount() {
   return live.account || catalog.account || '';
 }
 
+// 选品（本地库）与中控（车况）必须指向同一个账号：本地库里挑出来的商品是按
+// A 账号搜出来的，把它挂到 B 账号的车上就是跨账号写，且会把 B 的视图污染掉。
+// 不一致时直接拒绝写并给出可执行提示，不静默切账号。
+function ensureSameCatalogLiveAccount() {
+  if (catalog.account && liveAccount() && catalog.account !== liveAccount()) {
+    toast('选品账号与中控账号不一致，请先将两处切换到同一账号后再操作', 'bad');
+    return false;
+  }
+  return true;
+}
+
 function renderLiveAccounts(data) {
   const sel = $('live-account');
   const accounts = data.accounts || [];
@@ -168,6 +179,7 @@ async function shelveSelected() {
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const picked = selectedLocalRows();
   if (!picked.length) { toast('请先在本地库勾选要上架的商品', 'bad'); return; }
+  if (!ensureSameCatalogLiveAccount()) return;
   state.busy = true;
   try {
     const data = await livePost('/api/cart/shelve', { ids: picked.map((r) => r.relItemId) });
@@ -176,8 +188,11 @@ async function shelveSelected() {
     $('shelf-summary').textContent = data.message;
     const kind = data.unknown ? 'bad' : (data.failed ? 'bad' : 'ok');
     toast(data.message, kind);
-    catalog.view = data.catalog;
-    renderCatalog();
+    // 只回写属于当前本地库账号的快照：别人的视图覆上来就是跨账号污染。
+    if (data.catalog && (!data.accountId || data.accountId === catalog.account)) {
+      catalog.view = data.catalog;
+      renderCatalog();
+    }
     await loadLogs();
   } catch (e) { toast('上架失败：' + e.message, 'bad'); } finally { state.busy = false; }
 }
@@ -203,6 +218,7 @@ async function addPickToCart() {
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const picked = selectedLocalRows();
   if (!picked.length) { toast('请先在本地库勾选要上车的商品', 'bad'); return; }
+  if (!ensureSameCatalogLiveAccount()) return;
   const stack = window.confirm('把选中的 ' + picked.length + ' 件商品挂到小黄车？\n\n这是对平台真实状态的修改，'
     + '上车是不可撤销的自动重试：如果平台没有确认，只会做一次只读回查，不会重复挂。');
   if (!stack) return;

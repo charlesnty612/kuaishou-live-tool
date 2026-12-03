@@ -100,4 +100,59 @@ await testAsync('P2-11 读车失败时不裁剪 cartPicked（读不到 ≠ 都�
   assert(env.probe.live.cartPicked.has('101'), '读车失败时不该清掉勾选状态');
 });
 
+// ---------------------------------------------------------------------------
+// P1-8：本地库账号与中控账号不一致时，禁止跨账号写，并防止视图污染
+// ---------------------------------------------------------------------------
+await testAsync('P1-8 选品账号与中控账号不一致时 shelveSelected 不发写请求并给出提示', async () => {
+  const env = await envWith({
+    '/api/cart/shelve': () => ({ ok: true, data: { rows: [], succeeded: 1, failed: 0, unknown: 0, message: '上架完成' } }),
+  });
+  env.probe.catalog.account = 'a1';
+  env.probe.live.account = 'a2'; // 中控切到了另一个账号
+  env.probe.catalog.localPicked.add('101');
+  await env.probe.shelveSelected();
+  await flush();
+  equal(env.calls('/api/cart/shelve').length, 0, '账号不一致时仍然发了上架写请求');
+  assert(env.el('toast').textContent.includes('不一致'), '缺少账号不一致的可执行提示：' + env.el('toast').textContent);
+});
+
+await testAsync('P1-8 选品账号与中控账号不一致时 addPickToCart 不发写请求并给出提示', async () => {
+  const env = await envWith({
+    '/api/cart/add': () => ({ ok: true, data: { ok: true, outcome: 'ok', added: 1, ids: [101], message: '上车 +1 件' } }),
+  });
+  env.probe.catalog.account = 'a1';
+  env.probe.live.account = 'a2';
+  env.probe.catalog.localPicked.add('101');
+  await env.probe.addPickToCart();
+  await flush();
+  equal(env.calls('/api/cart/add').length, 0, '账号不一致时仍然发了上车写请求');
+  assert(env.el('toast').textContent.includes('不一致'), '缺少账号不一致的可执行提示：' + env.el('toast').textContent);
+});
+
+await testAsync('P1-8 账号一致时照常写车（不误拦）', async () => {
+  const env = await envWith({
+    '/api/cart/add': () => ({ ok: true, data: { ok: true, outcome: 'ok', added: 1, ids: [101], message: '上车 +1 件' } }),
+    '/api/cart': () => ({ ok: true, data: { ok: true, items: [{ relItemId: 101, sold: 0, title: '商品101' }] } }),
+  });
+  env.probe.catalog.account = 'a1';
+  env.probe.live.account = 'a1';
+  env.probe.catalog.localPicked.add('101');
+  await env.probe.addPickToCart();
+  await flush();
+  equal(env.calls('/api/cart/add').length, 1, '账号一致时不该被拦下');
+});
+
+await testAsync('P1-8 响应里的 accountId 与本地库账号不符时不覆写 catalog.view', async () => {
+  const env = await envWith({
+    '/api/cart/shelve': () => ({ ok: true, data: { rows: [], succeeded: 1, failed: 0, unknown: 0, message: '上架完成', accountId: 'a2', catalog: { local: [{ relItemId: 999, title: '别的账号的商品' }] } } }),
+  });
+  env.probe.catalog.account = 'a1';
+  env.probe.live.account = 'a1';
+  env.probe.catalog.localPicked.add('101');
+  const before = env.probe.catalog.view;
+  await env.probe.shelveSelected();
+  await flush();
+  equal(env.probe.catalog.view, before, '别人的账号视图被覆写到了本地库视图上');
+});
+
 summary();

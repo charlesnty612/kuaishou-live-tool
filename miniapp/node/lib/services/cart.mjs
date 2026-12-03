@@ -115,6 +115,7 @@ export function createCartService(deps) {
         + (authRequired ? '；其中 ' + authRequired + ' 件需你到快手侧手动上架一次完成授权' : '');
       return ok({
         rows, succeeded, failed, unknown, authRequired, message,
+        accountId: id,
         catalog: catalogStore.snapshot(id), live: liveView(id),
       });
     });
@@ -198,6 +199,7 @@ export function createCartService(deps) {
         ...out,
         live: liveView(id),
         catalog: catalogStore.snapshot(id),
+        accountId: id,
         message: out.outcome === 'ok' ? '上车 +' + out.added + ' 件'
           : (out.outcome === 'unknown' ? '结果未知：平台未确认，已只读回查过，不会自动重发' : '上车失败：' + out.errText),
       });

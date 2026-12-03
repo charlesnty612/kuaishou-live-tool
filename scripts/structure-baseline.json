@@ -17,7 +17,7 @@
     "rebatch-service.mjs": 306,
     "rotation-service.mjs": 148,
     "services/backlog.mjs": 407,
-    "services/cart.mjs": 413,
+    "services/cart.mjs": 415,
     "services/catalog.mjs": 395,
     "services/collection.mjs": 567,
     "services/danmaku.mjs": 244,
