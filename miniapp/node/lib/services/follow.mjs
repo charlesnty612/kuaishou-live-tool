@@ -195,7 +195,7 @@ export function createFollowService(deps) {
         send: async (p) => sender.send({ liveId: p.liveId, content: p.content }),
         onWarn: (m) => { void log(id, 'warn', 'field_warn', String(m)); },
         onLog: (m) => { void log(id, 'info', 'field_log', String(m)); },
-        onSent: (e) => { emit('fieldControl', { accountId: id, kind: 'sent', ...e }); },
+        onSent: (e) => { emit('fieldControl', { accountId: id, kind: 'sent', ...e, view: svc_fieldControlView(id) }); },
         now: now, sleep: followSleep || undefined, intervalMs: effectiveMs,
       });
       // 把台账恢复的 cursor 灌回 controller（它有自己独立的 cursor 副本）。
@@ -214,6 +214,8 @@ export function createFollowService(deps) {
         if (!entry.running) return;
         await ctrl.tick();
         try { await jobsRuntime.syncCursor(JOB_KINDS.field_control.kind, id, ctrl.cursor); } catch {}
+        // P0-15：整拍结束发一次带 view 的快照，界面不必靠增量事件猜进度。
+        emit('fieldControl', { accountId: id, view: svc_fieldControlView(id) });
         if (entry.running) followSchedule(entry, svc_loop, entry.intervalMs);
       };
       followSchedule(entry, svc_loop, 0);

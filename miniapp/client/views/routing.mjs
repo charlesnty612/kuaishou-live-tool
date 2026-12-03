@@ -124,8 +124,18 @@ function handleEventMessage(ev) {
     // 弹幕/自动回复每拍都会推：只替换那一格，不整页重拉（重拉会把输入框刷掉）。
     if (state.data) {
       state.data.danmaku = state.data.danmaku || {};
-      const v = msg.payload.view;
-      if (v) state.data.danmaku[msg.payload.accountId] = v;
+      const p = msg.payload;
+      if (p.view) state.data.danmaku[p.accountId] = p.view;
+      else {
+        // P0-15：无 view 的增量事件（历史或局部载荷）也要就地追加，否则列表一直停在旧数据。
+        const cur = state.data.danmaku[p.accountId] || { seenCount: 0, newCount: 0, selfSkipped: 0, lastComments: [], autoReplies: [] };
+        state.data.danmaku[p.accountId] = cur;
+        if (p.kind === 'comment' && p.comment) {
+          cur.lastComments = (cur.lastComments || []).concat([p.comment]).slice(-200);
+        } else if (p.kind === 'autoReply' && p.comment) {
+          cur.autoReplies = (cur.autoReplies || []).concat([p]).slice(-100);
+        }
+      }
     }
     renderDanmaku(state.data || {});
   }

@@ -71,6 +71,8 @@ export function createDanmakuService(deps) {
           }),
         });
         if (stopNow || entry.generation !== gen) return;
+        // P0-15：整拍结束发一次带 view 的快照；单条弹幕的增量事件只带 kind，界面本地追加。
+        emit('danmaku', { accountId: id, view: svc_danmakuView(id) });
         if (entry.running && !poller.stopped) followSchedule(entry, svc_fetchOnce, 3000);
       };
       entry.fetchOnce = svc_fetchOnce;
