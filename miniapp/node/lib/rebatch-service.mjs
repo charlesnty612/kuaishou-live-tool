@@ -206,11 +206,13 @@ export async function runRebatchStep({
           };
           break;
         }
+        // P1-12：不在架先收集再判断停止原因。否则降额重试因「不在架」被拒时，
+        // break 会跳过收集，本地库永远淘汰不了这几件，下一轮还会再撞一次。
+        if (retry.notOnShelf && retry.notOnShelf.length) notOnShelfIds.push(...retry.notOnShelf);
         if (!retry.capacityFull) {
           mustStop = { reason: 'failed', text: '降额重试被平台拒绝：' + String(retry.errText || '') };
           break;
         }
-        if (retry.notOnShelf && retry.notOnShelf.length) notOnShelfIds.push(...retry.notOnShelf);
         const cut = nextCapacityBatch(retryLen);
         if (cut === null) {
           mustStop = {

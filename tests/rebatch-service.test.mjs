@@ -321,6 +321,28 @@ await testAsync('P2-5 真实写车一步后 step 推进；触到 hardStepCap 即
 });
 
 // ---------------------------------------------------------------------------
+// P1-12：降额重试被拒且报「不在架」时，也要把不在架商品交回本地库淘汰
+// ---------------------------------------------------------------------------
+await testAsync('P1-12 降额重试报不在架：notOnShelf 仍被收集（不被 break 吞掉）', async () => {
+  const evict = ids(100, 10);
+  const add = ids(200, 10);
+  const cart = evict.slice();
+  const client = makeClient({
+    initialCart: cart,
+    writes: [
+      undefined, // REMOVE 成功
+      { ok: true, value: { error_msg: CAPACITY_TEXT } }, // 首发 ADD 撞容量满
+      { ok: true, value: { error_msg: '商品不在架:203,204' } }, // 降额重试：不在架（非容量）
+    ],
+  });
+  const out = await runRebatchStep({
+    client, liveStreamId: 9001, cursor: cursorFor(evict, add, cart), sleep: async () => {},
+  });
+  equal(out.notOnShelfIds, [203, 204], '降额重试的不在架被吞掉，本地库不会淘汰这两件');
+  equal(out.stopReason, 'failed');
+});
+
+// ---------------------------------------------------------------------------
 // P0-7：降额等待中收到停止信号 —— 本批 ADD 尚未发出，不能推进游标/记失败
 // ---------------------------------------------------------------------------
 await testAsync('P0-7 降额等待中暂停：addCursor 不推进、failed 不增、不再发写', async () => {

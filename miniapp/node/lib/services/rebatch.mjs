@@ -232,12 +232,16 @@ export function createRebatchService(deps) {
 
     let decision;
     let client;
+    let currentFixed = []; // P1-11：实时固定区，对账与落盘共用
     try {
       client = clientFactory({ accountId: id, cookies, signal: undefined });
       const live = await detectLiveStreamId(client);
       const fresh = await readCartForRebatch(client);
+      // P1-11：暂停期间用户可能改过固定区。对账必须按实时固定区，
+      // 不能用旧游标里的快照（否则已固定的商品仍会被排进下车计划）。
+      currentFixed = Array.from(catalog.fixedIds(id));
       decision = planRebatchResume({
-        cursor: cursor || {},
+        cursor: { ...(cursor || {}), fixedIds: currentFixed },
         platform: {
           ok: fresh.ok,
           ids: fresh.ids,
@@ -289,7 +293,7 @@ export function createRebatchService(deps) {
         failed: Array.isArray(cursor && cursor.failed) ? cursor.failed : [],
       }, decision.plan, { at: now() });
       rebuilt.cur = Array.isArray(decision.cart) ? decision.cart : (cursor && cursor.cur) || [];
-      rebuilt.fixedIds = Array.isArray(cursor && cursor.fixedIds) ? cursor.fixedIds : Array.from(catalog.fixedIds(id));
+      rebuilt.fixedIds = currentFixed; // P1-11：落盘也用实时固定区
       rebuilt.liveStreamId = decision.liveStreamId;
       rebuilt.phase = 'evict';
       const next = {
