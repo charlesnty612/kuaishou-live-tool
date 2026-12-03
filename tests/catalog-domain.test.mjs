@@ -5,6 +5,7 @@ import { Authorizer } from '../miniapp/node/lib/auth.mjs';
 import { dirs } from '../miniapp/node/lib/paths.mjs';
 import { ok, fail, AppError } from '../miniapp/node/lib/result.mjs';
 import { FIXED_MAX } from '../miniapp/node/lib/catalog-store.mjs';
+import { filterItems, sortItems } from '../miniapp/node/lib/catalog.mjs';
 import { testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
 
 const t = tempDir('ks-catalog-domain-');
@@ -378,6 +379,16 @@ await testAsync('P3-4 换关键词带旧 pcursor：游标归零、不拼接上�
   equal(Number(calls[callsBefore].pcursor), 0, '换关键词后发给平台的 pcursor 必须归零');
   assert(r2.value.items.every((it) => it.relItemId.startsWith('c')), '换词后不能混入上次关键词的 a* 结果：' + JSON.stringify(r2.value.items.map((it) => it.relItemId)));
   await d.dispose();
+});
+
+await testAsync('P2-8 月销「1.2万」参与本地筛选与排序，未知仍按未知', async () => {
+  const items = [
+    { relItemId: '1', soldCount: '1.2万' },
+    { relItemId: '2', soldCount: '9000' },
+    { relItemId: '3', soldCount: '-' },
+  ];
+  equal(filterItems(items, { soldMin: 10000 }).map((x) => x.relItemId), ['1'], '万级销量必须能过区间');
+  equal(sortItems(items, 'sold-desc').map((x) => x.relItemId), ['1', '2', '3'], '未知排最后');
 });
 
 summary();

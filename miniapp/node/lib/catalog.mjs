@@ -392,6 +392,14 @@ export function toNumber(value) {
   return null;
 }
 
+/** 月销量数值：缺失/占位视为未知（null），其余复用 parseSoldCount（支持「1.2万」）。 */
+function soldValue(value) {
+  if (value === null || value === undefined) return null;
+  const s = typeof value === 'string' ? value.trim() : value;
+  if (s === '' || s === '-') return null;
+  return parseSoldCount(value);
+}
+
 /**
  * 本地区间筛选（服务端已支持同类区间，这里作为兼容兜底与"纯本地缩小范围"用）。
  *
@@ -429,7 +437,7 @@ export function filterItems(items, {
       if (cMax !== null && v > cMax) continue;
     }
     if (soldOn) {
-      const v = toNumber(it.soldCount);
+      const v = soldValue(it.soldCount);
       if (v === null) continue;
       if (sMin !== null && v < sMin) continue;
       if (sMax !== null && v > sMax) continue;
@@ -451,7 +459,7 @@ export function sortItems(items, sortBy = 'platform') {
     : (key === 'sold-desc' ? 'soldCount' : (key === 'commission-desc' ? 'commissionRate' : null));
   if (!field) return [...list];
   const dir = (key === 'price-asc') ? 1 : -1;
-  const decorated = list.map((it, idx) => ({ it, idx, n: toNumber(it ? it[field] : null) }));
+  const decorated = list.map((it, idx) => ({ it, idx, n: field === 'soldCount' ? soldValue(it ? it.soldCount : null) : toNumber(it ? it[field] : null) }));
   decorated.sort((a, b) => {
     if (a.n === null && b.n === null) return a.idx - b.idx;
     if (a.n === null) return 1;
