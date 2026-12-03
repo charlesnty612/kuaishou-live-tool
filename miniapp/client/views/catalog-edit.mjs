@@ -83,9 +83,13 @@ async function addFixedOne() {
   $('btn-fixed-add').textContent = '验证中…';
   try {
     const data = await api('/api/catalog/fixed/add', { method: 'POST', body: { accountId: catalog.account, relItemId: rid } });
+    // P1-36：服务端「已停止」分支只回 { stopped, message }，没有 catalog。先判中止并提前返回：
+    // 既不把整块商品库清空，也不清掉用户刚输入的 ID（下次重试还要用）。
+    if (data.stopped) { toast(data.message || '已中止'); return; }
     $('fixed-id').value = '';
     toast(data.message, data.added ? 'ok' : '');
-    catalog.view = data.catalog;
+    // 任何 ok 但缺 catalog 的形态都不许把现有视图抹成 undefined。
+    if (data.catalog) catalog.view = data.catalog;
     renderCatalog();
   } catch (e) {
     toast(e.message, 'bad');

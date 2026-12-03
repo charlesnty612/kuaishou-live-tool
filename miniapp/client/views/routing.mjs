@@ -61,12 +61,32 @@ function handleEventMessage(ev) {
   if (!msg) return;
   if (msg.type === 'state' && msg.payload) render(msg.payload);
   if (msg.type === 'auth') {
-    const phase = msg.payload && msg.payload.phase;
-    if (phase === 'waiting_scan') {
+    const p = msg.payload || {};
+    if (p.phase === 'waiting_scan') {
+      // P1-38：authorizer 每轮询都会推一次 waiting_scan，计时基准只能在「从非等待态进入」
+      // 时初始化一次；每次都重置会把已等待秒数清零，看起来永远刚开始等。
+      const prevAuth = (state.data && state.data.auth) || {};
+      if (!state.authRunning) { state.authRunning = true; state.pulledAt = Date.now(); }
+      state.data = state.data || {};
+      state.data.auth = {
+        ...prevAuth, running: true, phase: 'waiting_scan',
+        hits: p.hits || 0, required: p.required || 3, elapsedSec: Number(prevAuth.elapsedSec) || 0,
+      };
       $('auth-panel').classList.remove('hidden');
-      $('auth-progress').textContent = (msg.payload.hits || 0) + '/' + (msg.payload.required || 3) + ' 个关键 cookie';
+      $('auth-progress').textContent = (p.hits || 0) + '/' + (p.required || 3) + ' 个关键 cookie';
+      $('auth-elapsed').textContent = '已等待 ' + Math.max(0, Math.round((Date.now() - state.pulledAt) / 1000)) + ' 秒';
     }
-    if (phase === 'authorized') $('auth-progress').textContent = '已读取登录态，正在保存…';
+    if (p.phase === 'authorized') $('auth-progress').textContent = '已读取登录态，正在保存…';
+    if (p.phase === 'idle') {
+      // P1-38：多标签页扫码结束会广播 idle。等待态要彻底复位，否则计时器继续空跳、面板挂着。
+      state.authRunning = false;
+      state.data = state.data || {};
+      state.data.auth = { running: false };
+      $('auth-progress').textContent = '';
+      $('auth-elapsed').textContent = '';
+      $('auth-panel').classList.add('hidden');
+      $('btn-scan').disabled = false;
+    }
   }
   if (msg.type === 'catalog-progress' && msg.payload) {
     $('import-status').textContent = msg.payload.message || '';
@@ -100,6 +120,8 @@ function handleEventMessage(ev) {
       if (v) state.data.shelfOwner[msg.payload.accountId] = { accountId: msg.payload.accountId, owner: v.owner, text: v.ownerText };
     }
     renderStock();
+    // P1-35：一侧的归属变化会改变另一侧按钮的禁用态，两块必须一起重画。
+    renderCollection(state.data || {});
   }
   if (msg.type === 'collection' && msg.payload && msg.payload.accountId) {
     // 采集每拍推一次：只替换那一格，避免整页重拉（每拍都会发生，重拉会把输入框刷掉）。
@@ -117,15 +139,30 @@ function handleEventMessage(ev) {
     if (state.data) {
       state.data.backlog = state.data.backlog || {};
       state.data.backlog[msg.payload.accountId] = msg.payload.view || null;
+      // P1-35：补上架视图也带 owner/ownerText，和 stock 分支双向同步同一份互斥状态。
+      state.data.shelfOwner = state.data.shelfOwner || {};
+      const bv = msg.payload.view;
+      if (bv) state.data.shelfOwner[msg.payload.accountId] = { accountId: msg.payload.accountId, owner: bv.owner, text: bv.ownerText };
     }
     renderCollection(state.data || {});
+    renderStock();
   }
   if (msg.type === 'danmaku' && msg.payload && msg.payload.accountId) {
     // 弹幕/自动回复每拍都会推：只替换那一格，不整页重拉（重拉会把输入框刷掉）。
     if (state.data) {
       state.data.danmaku = state.data.danmaku || {};
-      const v = msg.payload.view;
-      if (v) state.data.danmaku[msg.payload.accountId] = v;
+      const p = msg.payload;
+      if (p.view) state.data.danmaku[p.accountId] = p.view;
+      else {
+        // P0-15：无 view 的增量事件（历史或局部载荷）也要就地追加，否则列表一直停在旧数据。
+        const cur = state.data.danmaku[p.accountId] || { seenCount: 0, newCount: 0, selfSkipped: 0, lastComments: [], autoReplies: [] };
+        state.data.danmaku[p.accountId] = cur;
+        if (p.kind === 'comment' && p.comment) {
+          cur.lastComments = (cur.lastComments || []).concat([p.comment]).slice(-200);
+        } else if (p.kind === 'autoReply' && p.comment) {
+          cur.autoReplies = (cur.autoReplies || []).concat([p]).slice(-100);
+        }
+      }
     }
     renderDanmaku(state.data || {});
   }
@@ -140,6 +177,23 @@ function handleEventMessage(ev) {
   if (msg.type === 'reply' && msg.payload && msg.payload.accountId) {
     // 关键词/文案变更：重拉状态（数据小，且要保证表格与库一致）。
     void loadState();
+  }
+  if (msg.type === 'tasks' && Array.isArray(msg.payload)) {
+    // P2-10：任务台账变了就重画 #running，不再等下一次整页 render。
+    // tasks 记录只有 startedAt（没有 runningSec），这里按当前时刻补算，
+    // 否则界面会出现「（undefined 秒）」。
+    if (state.data) {
+      state.data.tasks = msg.payload;
+      const nowMs = Date.now();
+      state.data.running = msg.payload
+        .filter((t) => t && t.status === 'running')
+        .map((t) => ({
+          account: t.account || t.accountId || '',
+          label: t.label || '',
+          runningSec: Math.max(0, Math.round((nowMs - Number(t.startedAt || nowMs)) / 1000)),
+        }));
+    }
+    renderRunning(state.data || { running: [] });
   }
   if (msg.type === 'jobs' && Array.isArray(msg.payload)) {
     // 长驻任务台账变了：只重画任务区，不整页重拉（会把输入框刷掉）。

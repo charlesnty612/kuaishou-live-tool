@@ -39,6 +39,16 @@ function dmStatusPill(view) {
     : '';
 }
 
+// 自动回复的结果四态（sent / needs_confirm / rejected / aborted）：标签必须按 state 如实显示，
+// 「有记录」不等于「已发出」——把待确认与失败都标成已回复，会让人以为这条回过了。
+function replyMark(r) {
+  const st = r && r.state;
+  if (st === 'sent') return { text: '已回复', cls: '' };
+  if (st === 'needs_confirm') return { text: '待确认', cls: ' dm-reply-warn' };
+  if (st === 'aborted') return { text: '回复中止', cls: ' dm-reply-warn' };
+  return { text: '回复失败', cls: ' dm-reply-bad' };
+}
+
 function renderDanmaku(data) {
   const view = (data.danmaku || {})[followAccount()] || null;
   dmStatusPill(view);
@@ -49,15 +59,16 @@ function renderDanmaku(data) {
   if (!comments.length) {
     list.innerHTML = '<li class="muted">暂无弹幕。开启监听后这里会滚动显示。</li>';
   } else {
-    const selfIds = new Set();
     list.innerHTML = comments.slice().reverse().map((c) => {
       const cid = String(c && c.commentId || '');
       const user = escapeHtml(c && c.fromUserName || c && c.fromUserId || '观众');
       const text = escapeHtml(c && c.commentContent || '');
-      const isReply = replies.some((r) => r && String(r.comment && r.comment.commentId) === cid);
-      const cls = (cid === follow.selectedCommentId ? ' selected' : '') + (isReply ? ' dm-reply' : '');
+      const reply = replies.find((r) => r && String(r.comment && r.comment.commentId) === cid) || null;
+      const mark = reply ? replyMark(reply) : null;
+      const cls = (cid === follow.selectedCommentId ? ' selected' : '') + (mark ? ' dm-reply' : '');
       return '<li class="' + cls + '" data-cid="' + escapeHtml(cid) + '"><span class="dm-user">@' + user
-        + '</span><span class="dm-text">' + text + '</span>' + (isReply ? '<span class="dm-reply">已回复</span>' : '') + '</li>';
+        + '</span><span class="dm-text">' + text + '</span>'
+        + (mark ? '<span class="dm-reply' + mark.cls + '">' + mark.text + '</span>' : '') + '</li>';
     }).join('');
   }
 }
@@ -122,13 +133,43 @@ function renderFollow(data) {
   renderFieldControl(data);
 }
 
+// P1-33：每个写入口对应的按钮。一批操作可能由多个按钮触发（例如「切换选中」「全部启用」
+// 「全部停用」都打同一条 toggle 路径），这些都要一起置灰。
+const FOLLOW_ACTION_BUTTONS = {
+  '/api/follow/live/ensure': ['btn-follow-ensure'],
+  '/api/follow/danmaku/start': ['btn-dm-start'],
+  '/api/follow/danmaku/pause': ['btn-dm-pause'],
+  '/api/follow/danmaku/resume': ['btn-dm-resume'],
+  '/api/follow/danmaku/stop': ['btn-dm-stop'],
+  '/api/follow/replies/add': ['btn-reply-add'],
+  '/api/follow/replies/import': ['btn-reply-import-run'],
+  '/api/follow/field-msgs/save': ['btn-field-save'],
+  '/api/follow/field-control/start': ['btn-field-start'],
+  '/api/follow/field-control/pause': ['btn-field-pause'],
+  '/api/follow/field-control/resume': ['btn-field-resume'],
+  '/api/follow/field-control/stop': ['btn-field-stop'],
+};
+
+// 请求在途把触发按钮置灰：只挡重复写而没有视觉反馈，用户会以为点了没反应。
+// 结束后恢复「原来的值」，不用一律置 false——否则会覆盖按状态算出的禁用态。
+async function withButtonsDisabled(ids, fn) {
+  const btns = (Array.isArray(ids) ? ids : []).map((id) => $(id)).filter((el) => el && 'disabled' in el);
+  const prev = btns.map((el) => el.disabled);
+  for (const el of btns) el.disabled = true;
+  try { return await fn(); } finally { btns.forEach((el, i) => { el.disabled = prev[i]; }); }
+}
+
+// P1-33：跟播区的写操作一律单飞。连点会重复 POST 非幂等接口（开始/停止/删除…），
+// 第一次还没返回时第二次必须被挡住，而不是再发一遍。
 async function followAction(path, body, okMsg) {
-  try {
-    const data = await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body || {}) });
-    if (okMsg) toast(okMsg);
-    await loadState();
-    return data;
-  } catch (e) { toast(e.message, 'bad'); return null; }
+  return withBusy(() => withButtonsDisabled(FOLLOW_ACTION_BUTTONS[path], async () => {
+    try {
+      const data = await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body || {}) });
+      if (okMsg) toast(okMsg);
+      await loadState();
+      return data;
+    } catch (e) { toast(e.message, 'bad'); return null; }
+  }));
 }
 
 function ensureLiveId() {
@@ -156,25 +197,54 @@ function addReply() {
     return r;
   });
 }
+// P1-33：批量规则操作改成顺序串行 + 一次汇总提示。
+// 原来 Promise.all 并发发 N 条、每条 followAction 都 await loadState()（2N 次 /api/state），
+// 且单条失败被 catch 吞成 null，末尾照样弹「已删除」——全失败也报成功。
+async function runReplyBatch(path, bodies, okText, failText, buttonIds) {
+  return withBusy(() => withButtonsDisabled(buttonIds, async () => {
+    let ok = 0;
+    let fail = 0;
+    let firstErr = '';
+    for (const body of bodies) {
+      try {
+        await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body) });
+        ok += 1;
+      } catch (e) {
+        fail += 1;
+        if (!firstErr) firstErr = String(e && e.message ? e.message : e);
+      }
+    }
+    if (fail === 0) toast(okText + '（' + ok + ' 条）', 'ok');
+    else if (ok === 0) toast(failText + '：' + firstErr, 'bad');
+    else toast(failText + '：成功 ' + ok + ' 条，失败 ' + fail + ' 条（' + firstErr + '）', 'bad');
+    await loadState();
+    return { ok, fail, firstErr };
+  }));
+}
+
 function delReply() {
   const ids = pickedReplyIds();
   if (!ids.length) { toast('先勾选要删除的规则', 'bad'); return Promise.resolve(null); }
-  return Promise.all(ids.map((id) => followAction('/api/follow/replies/delete', { id }))).then(() => toast('已删除选中规则'));
+  return runReplyBatch('/api/follow/replies/delete', ids.map((id) => ({ id })), '已删除选中规则', '删除失败', ['btn-reply-del']);
 }
 function toggleReply() {
   const ids = pickedReplyIds();
   if (!ids.length) { toast('先勾选要切换的规则', 'bad'); return Promise.resolve(null); }
   const rows = (state.data && state.data.replyKeywords || {})[followAccount()] || [];
-  return Promise.all(ids.map((id) => {
+  const bodies = ids.map((id) => {
     const row = rows.find((r) => String(r.id) === String(id));
-    return followAction('/api/follow/replies/toggle', { id, enabled: !(row && Number(row.enabled) === 1) });
-  })).then(() => toast('已切换选中规则'));
+    return { id, enabled: !(row && Number(row.enabled) === 1) };
+  });
+  // 三个按钮都能触发同一条 toggle 路径：一起置灰。
+  return runReplyBatch('/api/follow/replies/toggle', bodies, '已切换选中规则', '切换失败',
+    ['btn-reply-toggle', 'btn-reply-enable-all', 'btn-reply-disable-all']);
 }
 function setAllReplies(enabled) {
   const rows = (state.data && state.data.replyKeywords || {})[followAccount()] || [];
   if (!rows.length) { toast('没有可操作的规则', 'bad'); return Promise.resolve(null); }
-  return Promise.all(rows.map((r) => followAction('/api/follow/replies/toggle', { id: r.id, enabled })))
-    .then(() => toast(enabled ? '已全部启用' : '已全部停用'));
+  return runReplyBatch('/api/follow/replies/toggle', rows.map((r) => ({ id: r.id, enabled })),
+    enabled ? '已全部启用' : '已全部停用', enabled ? '批量启用失败' : '批量停用失败',
+    ['btn-reply-toggle', 'btn-reply-enable-all', 'btn-reply-disable-all']);
 }
 function importReplies() {
   const text = $('reply-import-text').value;
@@ -219,9 +289,33 @@ function manualReply() {
   const content = $('manual-reply-text').value.trim();
   if (!commentId) { toast('先选中一条弹幕', 'bad'); return Promise.resolve(null); }
   if (!content) { toast('回复内容不能为空', 'bad'); return Promise.resolve(null); }
-  return followAction('/api/follow/reply/manual', { commentId, content }, '手动回复已发送').then((r) => {
-    if (r) { $('manual-reply-text').value = ''; $('manual-note').textContent = r.state === 'needs_confirm' ? '结果未知，待人工确认（未重发）' : '已发送'; }
-    return r;
+  // P0-16：手动回复是非幂等写，必须按四态如实展示；只有确认发出才清空输入，失败保留原文便于改词重试。
+  // P1-33：这条入口不走 followAction，按钮置灰要在这里自己套（同一个助手，结束后恢复原值）。
+  return withButtonsDisabled(['btn-manual-reply'], async () => {
+    const note = $('manual-note');
+    try {
+      const r = await api('/api/follow/reply/manual', { method: 'POST', body: { accountId: followAccount(), commentId, content } });
+      if (r.state === 'sent') {
+        toast('手动回复已发送', 'ok');
+        $('manual-reply-text').value = '';
+        note.textContent = '已发送';
+      } else if (r.state === 'needs_confirm') {
+        toast('结果未知，待人工确认（未重发）', 'bad');
+        note.textContent = '结果未知：这条可能已发出，请先到直播间核对，不要直接重发';
+      } else if (r.state === 'aborted') {
+        toast('回复已中止：' + String(r.message || '未发出'), 'bad');
+        note.textContent = '未发出：' + String(r.message || '已中止');
+      } else {
+        toast('回复失败：' + String(r.message || '平台拒绝'), 'bad');
+        note.textContent = '回复失败：' + String(r.message || '平台拒绝');
+      }
+      await loadState();
+      return r;
+    } catch (e) {
+      toast(e.message, 'bad');
+      note.textContent = '回复失败：' + e.message;
+      return null;
+    }
   });
 }
 

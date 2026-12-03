@@ -279,8 +279,9 @@ export function createStockService(deps) {
       }
       await jobs.stop(JOB_KINDS.stock.kind, id, { message: String(reason) });
       await log(id, 'warn', 'stock_stop', '备货已停止：' + String(reason));
+      // P1-34：无内存 entry 时也返回完整视图（含 progress / owner / ownerText）。
       emit('stock', { accountId: id, view: svc_stockView(id) });
-      return ok(jobView(JOB_KINDS.stock.kind, id));
+      return ok(svc_stockView(id));
     }
     entry.status = COLLECTION_STATUS.STOPPED;
     entry.message = String(reason);

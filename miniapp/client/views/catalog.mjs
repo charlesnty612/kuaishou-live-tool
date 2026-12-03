@@ -168,6 +168,17 @@ function renderCatalog() {
   renderLocal();
 }
 
+// P1-37：切号时把上一个账号留在页面上的残留一起清掉——全选框、导入结果、重试提示。
+// 只清「属于上一个账号的操作现场」，不动关键词与筛选条件（那是全局输入）。
+function resetCatalogSwitch() {
+  $('cat-select-all').checked = false;
+  $('import-status').textContent = '';
+  $('import-result').innerHTML = '';
+  $('import-result').classList.add('hidden');
+  $('retry-note').textContent = '';
+  $('retry-note').classList.add('hidden');
+}
+
 async function loadCatalog() {
   if (!catalog.account) {
     catalog.view = null;
@@ -175,8 +186,11 @@ async function loadCatalog() {
     renderCatalog();
     return;
   }
+  // P1-37：记下发起请求时的账号；切号后到得晚的响应直接丢弃，不许覆盖新账号的视图。
+  const reqAccount = catalog.account;
   try {
-    const data = await api('/api/catalog?account=' + encodeURIComponent(catalog.account));
+    const data = await api('/api/catalog?account=' + encodeURIComponent(reqAccount));
+    if (reqAccount !== catalog.account) return;
     catalog.view = data;
     const search = data.search || {};
     catalog.results = search.items || [];
@@ -223,6 +237,8 @@ async function doSearch({ more = false } = {}) {
   if (!catalog.account) { toast('请先扫码添加并选择一个账号', 'bad'); return; }
   const params = more && catalog.params ? catalog.params : readSearchParams();
   if (!params.keyword) { toast('请输入搜索关键词', 'bad'); return; }
+  // P1-37：搜索结果同样绑定发起时的账号，切号后旧响应只能丢。
+  const reqAccount = params.accountId;
   state.busy = true;
   $('btn-cat-search').disabled = true;
   $('btn-cat-search').textContent = more ? '加载中…' : '搜索中…';
@@ -232,7 +248,13 @@ async function doSearch({ more = false } = {}) {
       method: 'POST',
       body: { ...params, pcursor: more ? catalog.cursor : 0 },
     });
-    if (data.stopped) { toast(data.message || '已停止搜索'); return; }
+    if (data.stopped) {
+      // P2-12：中止不是「完成」，状态行必须换掉「正在搜索…」，否则会一直挂着。
+      $('cat-status').textContent = data.message || '已停止搜索';
+      toast(data.message || '已停止搜索');
+      return;
+    }
+    if (reqAccount !== catalog.account) return;
     catalog.params = params;
     catalog.searchedKeyword = params.keyword;
     catalog.results = data.items || [];
@@ -262,6 +284,8 @@ async function doRefine() {
   if (!catalog.account) { toast('请先选择账号', 'bad'); return; }
   if (!catalog.searchedKeyword) { toast('还没有搜索结果，请先搜索', 'bad'); return; }
   const p = readSearchParams();
+  // P1-37：本地筛选也用同一道账号闸，避免切号后把旧账号的筛选结果写进新账号。
+  const reqAccount = catalog.account;
   state.busy = true;
   try {
     const data = await api('/api/catalog/refine', {
@@ -275,11 +299,19 @@ async function doRefine() {
         },
       },
     });
-    catalog.results = data.items || [];
+    if (reqAccount !== catalog.account) return;
+    // P2-12（裁决）：精调改变了筛选语义，旧游标必然失效。这里清空当前列表并把游标归零、
+    // hasMore 置真、按钮放开，让「加载更多」按新条件从第 1 页重新取；
+    // 否则会拿旧 pcursor 去请求并整体替换结果，内容与新条件对不上。
+    catalog.results = [];
     catalog.picked.clear();
+    catalog.cursor = 0;
+    catalog.hasMore = true;
+    $('cat-select-all').checked = false;
+    $('btn-cat-more').disabled = false;
     renderResults();
     $('cat-status').textContent = '本地筛选：' + (data.shown || 0) + '/' + (data.total || 0)
-      + ' 条符合条件（未重新请求平台）';
+      + ' 条符合条件（未重新请求平台）；列表已清空，点「加载更多」将按新条件重新取第 1 页';
   } catch (e) {
     toast(e.message, 'bad');
   } finally {

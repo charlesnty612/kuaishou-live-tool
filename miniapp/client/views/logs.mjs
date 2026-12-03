@@ -20,20 +20,27 @@ async function importCookieFromText() {
     toast('请先选择文件或粘贴 cookie JSON', 'bad');
     return;
   }
-  $('cookie-import-status').textContent = '正在导入并校验登录态…';
-  try {
-    const data = await api('/api/account/import-cookie', { method: 'POST', body: { text } });
-    const msg = data.check && data.check.message ? '；' + data.check.message : '';
-    $('cookie-import-status').textContent = '导入成功，账号 ' + data.accountId + ' 已可用' + msg;
-    toast('导入成功，已保存登录态' + msg, 'ok');
-    closeCookieImport();
-    await loadState();
-    await loadLogs();
-  } catch (e) {
-    // 服务端每条失败原因都写成了可执行的下一步；这里原样展示，不只弹一行错误码。
-    $('cookie-import-status').textContent = e.message;
-    toast('导入失败：' + e.message, 'bad');
-  }
+  // P1-33：导入 cookie 是非幂等写，连点必须只发一次；按钮同时置灰给出反馈。
+  return withBusy(async () => {
+    const btn = $('btn-cookie-import-run');
+    if (btn) btn.disabled = true;
+    $('cookie-import-status').textContent = '正在导入并校验登录态…';
+    try {
+      const data = await api('/api/account/import-cookie', { method: 'POST', body: { text } });
+      const msg = data.check && data.check.message ? '；' + data.check.message : '';
+      $('cookie-import-status').textContent = '导入成功，账号 ' + data.accountId + ' 已可用' + msg;
+      toast('导入成功，已保存登录态' + msg, 'ok');
+      closeCookieImport();
+      await loadState();
+      await loadLogs();
+    } catch (e) {
+      // 服务端每条失败原因都写成了可执行的下一步；这里原样展示，不只弹一行错误码。
+      $('cookie-import-status').textContent = e.message;
+      toast('导入失败：' + e.message, 'bad');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 }
 
 // ---------- I2：导出日志 ----------

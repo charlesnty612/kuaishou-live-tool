@@ -44,6 +44,7 @@ function bind() {
     $('cat-status').textContent = '';
     $('cat-keyword').value = '';
     $('cat-tip').textContent = '';
+    resetCatalogSwitch();
     void loadCatalog();
   });
   $('btn-cat-search').addEventListener('click', () => { void doSearch({}); });
@@ -88,6 +89,7 @@ function bind() {
     $('cart-note').classList.add('hidden');
     renderCart();
     renderRotation();
+    renderLivePanels();
     renderLive(state.data || {});
   });
   $('btn-live-probe').addEventListener('click', () => { void probeLive(); });

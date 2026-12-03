@@ -7,7 +7,7 @@ import { createRotation, ROTATION_STATUS, STOP_REASON } from '../rotation.mjs';
 import { rotationStep } from '../rotation-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
 import { planRotationResume, RESUME_ACTION } from '../job-reconcile.mjs';
-import { rotationLogLevel, rotationStatusText as statusTextShared, buildRotationView } from '../shared/rotation-view.mjs';
+import { rotationLogLevel, rotationStatusText as statusTextShared, buildRotationView, withRotationRemaining } from '../shared/rotation-view.mjs';
 import { shouldDefer, releaseInFinally } from '../shared/defer-release.mjs';
 import { haltStopLedger } from '../shared/halt-jobs.mjs';
 
@@ -280,8 +280,10 @@ export function createRotationService(deps) {
       }
       await jobs.stop(JOB_KINDS.rotation.kind, id, { message: String(reason) });
       await log(id, 'warn', 'rotation_stop', '讲解轮换已停止：' + String(reason));
-      emit('rotation', { accountId: id, view: svc_rotationView(id) });
-      return ok(jobView(JOB_KINDS.rotation.kind, id));
+      // P1-34：重启后没有状态机，只能给台账视图；补上 remaining/progress，与正常路径同形。
+      const stoppedView = withRotationRemaining(jobView(JOB_KINDS.rotation.kind, id));
+      emit('rotation', { accountId: id, view: stoppedView });
+      return ok(stoppedView);
     }
     entry.rotation.stop(STOP_REASON.MANUAL, reason);
     jobsRuntime.clear(entry);
