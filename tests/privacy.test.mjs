@@ -69,4 +69,31 @@ test('形态判定：整体匹配而不是包含', () => {
   assert(!isAccountName('账号_123'), '不足 8 位不算');
 });
 
+test('P0-4 结构化脱敏：对象里的敏感键（数字/布尔/null）直接置标记', () => {
+  const out = redactDeep({ userId: 987654321, cookie: true, sid: null, count: 5, label: 'ok' });
+  equal(out.userId, REDACTED_VALUE);
+  equal(out.cookie, REDACTED_VALUE);
+  equal(out.sid, REDACTED_VALUE);
+  equal(out.count, 5, '非敏感键不应被改');
+  equal(out.label, 'ok');
+});
+
+test('P0-4 文本兜底：无引号的数值/布尔敏感字段被脱敏，输出仍可 JSON.parse', () => {
+  const out = redactSensitiveValues('{"userId":987654321,"token":12345,"cookie":true,"sid":null,"msg":"ok"}');
+  const parsed = JSON.parse(out);
+  equal(parsed.userId, REDACTED_VALUE);
+  equal(parsed.token, REDACTED_VALUE);
+  equal(parsed.cookie, REDACTED_VALUE);
+  equal(parsed.sid, REDACTED_VALUE);
+  equal(parsed.msg, 'ok', '非敏感字段不应被改');
+  assert(!out.includes('987654321'), '数值原值仍可见：' + out);
+});
+
+test('P0-4 幂等：二次调用结果不变（结构化与文本两条路径都要）', () => {
+  const once = redactSensitiveValues('{"userId":987654321,"cookie":true}');
+  equal(redactSensitiveValues(once), once);
+  const deepOnce = redactDeep({ userId: 987654321, nested: { sid: null } });
+  equal(redactDeep(deepOnce), deepOnce);
+});
+
 summary();

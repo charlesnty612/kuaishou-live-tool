@@ -43,6 +43,17 @@ const SENSITIVE_KEYS = [
 const SENSITIVE_PREFIXES = [
   'syt_', 'chenzhongtech', 'ks_', 'kuaishou', 'login', 'passport', 'session', 'token', 'auth',
 ];
+const KEY_SET = new Set(SENSITIVE_KEYS.map((k) => k.toLowerCase()));
+
+/**
+ * 键名是否敏感。结构化脱敏（对象键名）与文本脱敏（正则里的 KEY_ALT）共用这一份口径，
+ * 两处各写一份清单必然漂移：改了一处、另一处的数字原值就漏出去了。
+ */
+export function isSensitiveKey(key) {
+  const k = String(key ?? '').trim().toLowerCase();
+  if (!k) return false;
+  return KEY_SET.has(k) || SENSITIVE_PREFIXES.some((p) => k.startsWith(p));
+}
 
 // 注意：字符类里把美元符号放在末尾，避免与左花括号形成模板插值形态。
 const escapeRe = (s) => s.replace(/[.*+?^{}()|[\]\\$]/g, '\\$&');
@@ -53,6 +64,11 @@ const KEY_ALT = '(?:' + SENSITIVE_KEYS.map(escapeRe).join('|') + '|'
 const QUOTED_RE = new RegExp('(?<![\\w-])("?)(' + KEY_ALT + ')\\1(\\s*[:=]\\s*)"([^"]*)"', 'gi');
 // 形态二：cookie / query 串，如 sid=abc; kuaishou.shop.b_st=qqq
 const BARE_RE = new RegExp('(?<![\\w-])(' + KEY_ALT + ')=([^;\\s,)}]+)', 'gi');
+// 形态三：敏感键的无引号原始值，如 "userId":987654321 / "cookie":true / "sid":null。
+// 只锚定在键名之后、且值后必须是分隔符；替换成带引号的标记，输出仍是合法 JSON，
+// 且第二次调用不会再次命中（幂等）。
+const PRIMITIVE_RE = new RegExp('(?<![\\w-])("?)(' + KEY_ALT + ')\\1(\\s*[:=]\\s*)'
+  + '(-?\\d+(?:\\.\\d+)?|true|false|null)(?=[\\s,}\\]&]|$)', 'gi');
 
 /** 把 key=value / "key":"value" 里的值替换掉，保留键名与引号形态。 */
 export function redactSensitiveValues(text) {
@@ -60,7 +76,8 @@ export function redactSensitiveValues(text) {
   if (!s) return s;
   return s
     .replace(QUOTED_RE, (m, quote, key, sep, value) => quote + key + quote + sep + '"' + (value === REDACTED_VALUE ? value : REDACTED_VALUE) + '"')
-    .replace(BARE_RE, (m, key) => key + '=' + REDACTED_VALUE);
+    .replace(BARE_RE, (m, key) => key + '=' + REDACTED_VALUE)
+    .replace(PRIMITIVE_RE, (m, quote, key, sep) => quote + key + quote + sep + '"' + REDACTED_VALUE + '"');
 }
 
 /** 日志/导出文本的统一入口：先脱账号名，再脱凭据值。 */
@@ -83,14 +100,18 @@ export function maskAccountLabel(name) {
   return s.slice(0, 3) + '****' + s.slice(-2);
 }
 
-/** 递归脱敏任意结构（用于日志字段，避免调用方漏掉某一层）。 */
+/**
+ * 递归脱敏任意结构（用于日志字段，避免调用方漏掉某一层）。
+ * 对象先按键名判：数字/布尔/null 的值本身没有可识别的形态，只能靠键名判定，
+ * 否则 { userId: 987654321 } 会原样写进可导出文件。
+ */
 export function redactDeep(value, depth = 0) {
   if (depth > 6) return '[deep]';
   if (typeof value === 'string') return redactForLog(value);
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, depth + 1));
   if (value && typeof value === 'object') {
     const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = redactDeep(v, depth + 1);
+    for (const [k, v] of Object.entries(value)) out[k] = isSensitiveKey(k) ? REDACTED_VALUE : redactDeep(v, depth + 1);
     return out;
   }
   return value;
