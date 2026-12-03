@@ -172,14 +172,20 @@ async function shelveSelected() {
   } catch (e) { toast('上架失败：' + e.message, 'bad'); } finally { state.busy = false; }
 }
 
+// 读车本身不改状态、不占 busy 锁：手动点「读车」由 readCartNow 包一层锁，
+// 写车后的自动刷新直接调它，否则会被外层写操作的 busy 挡住（P1-6）。
+async function fetchCart() {
+  const data = await api('/api/cart?account=' + encodeURIComponent(liveAccount()));
+  live.cart = data;
+  renderCart();
+  if (!data.ok) toast('读车失败：' + (data.reason || ''), 'bad');
+}
+
 async function readCartNow() {
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   state.busy = true;
   try {
-    const data = await api('/api/cart?account=' + encodeURIComponent(liveAccount()));
-    live.cart = data;
-    renderCart();
-    if (!data.ok) toast('读车失败：' + (data.reason || ''), 'bad');
+    await fetchCart();
   } catch (e) { toast('读车失败：' + e.message, 'bad'); } finally { state.busy = false; }
 }
 
@@ -200,7 +206,7 @@ async function addPickToCart() {
     if (data.ids) {
       live.cart = Object.assign({}, live.cart || {}, { ok: true, items: (live.cart && live.cart.items) || [] });
     }
-    await readCartNow();
+    await fetchCart();
     await loadState();
     await loadLogs();
   } catch (e) { toast('上车失败：' + e.message, 'bad'); } finally { state.busy = false; }
@@ -224,7 +230,7 @@ async function removePickFromCart() {
     note.classList.remove('hidden');
     toast(data.message, data.outcome === 'ok' ? 'ok' : 'bad');
     live.cartPicked.clear();
-    await readCartNow();
+    await fetchCart();
     await loadLogs();
   } catch (e) { toast('下车失败：' + e.message, 'bad'); } finally { state.busy = false; }
 }
@@ -276,7 +282,7 @@ async function settleCart(dryRun) {
         + ' / 成交读不到 ' + data.plan.unknown.length + '）' : '');
     note.classList.remove('hidden');
     toast(data.message, (data.skipped || dryRun) ? '' : 'ok');
-    if (!dryRun) await readCartNow();
+    if (!dryRun) await fetchCart();
     await loadState();
     await loadLogs();
   } catch (e) { toast('结算失败：' + e.message, 'bad'); } finally { state.busy = false; }
