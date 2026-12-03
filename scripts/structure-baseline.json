@@ -20,7 +20,7 @@
     "shared/field-control-view.mjs": 36,
     "shared/rebatch-text.mjs": 53,
     "shared/catalog-view.mjs": 42,
-    "shared/halt-jobs.mjs": 115
+    "shared/halt-jobs.mjs": 119
   },
   "services": {
     "backlog-service.mjs": 132,

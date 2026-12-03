@@ -178,4 +178,21 @@ await testAsync('占位只释放一次：重复停线不会二次释放锁', asy
   equal(ctx.calls.released.filter((t) => t === 'r-1').length, 1, '第二次停线不得重复释放');
 });
 
+await testAsync('轮换停线抛错：其余六类仍被收口，只记一条告警', async () => {
+  const ctx = makeDeps();
+  const rot = fakeRotation();
+  rot.rotation.stop = () => { throw new Error('模拟轮换停线失败'); };
+  ctx.rotations.set('a', rot);
+  ctx.danmakuPollers.set('a', fakeDanmaku());
+  ctx.fieldControls.set('a', fakeFieldControl());
+
+  await createHaltAccountJobs(ctx.deps)('a', { reason: 'r', stopJobReason: 'r，' });
+
+  const offline = ctx.calls.offline.filter(Array.isArray).map((x) => x[0]);
+  equal(offline, ['collection', 'backlog', 'rebatch', 'stock'], '轮换抛错后四类离线任务没停完');
+  assert(!ctx.danmakuPollers.has('a'), '轮换抛错后弹幕监听没停');
+  assert(!ctx.fieldControls.has('a'), '轮换抛错后定时场控没停');
+  assert(ctx.calls.offline.includes('warn:rotation_stop_offline_failed'), '轮换失败没留告警');
+});
+
 summary();

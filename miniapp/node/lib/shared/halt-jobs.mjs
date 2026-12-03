@@ -92,12 +92,16 @@ export function createHaltAccountJobs(deps) {
     const rot = rotationEntry(id);
     if (rot) {
       const text = haltText(stopJobReason, JOB_KINDS.rotation.kind);
-      rot.rotation.stop(markExpired ? STOP_REASON.SESSION_INVALID : STOP_REASON.MANUAL, text);
-      jobsRuntime.clear(rot);
-      releaseOnce(rot, id, text);
-      await stopLedger(JOB_KINDS.rotation.kind, id, text, rot.rotation.cursor());
-      // 视图构造失败不该阻断其余 6 类的停线（它是广播，不是收口本身）。
-      try { emit('rotation', { accountId: id, view: rotationView(id) }); } catch { /* 推送失败不影响停线 */ }
+      // 轮换分支也必须走 safely：它抛错同样不能中断后面六类的停线，
+      // 否则「永不 reject」这条契约只在部分分支上成立。
+      await safely('rotation_stop_offline_failed', async () => {
+        rot.rotation.stop(markExpired ? STOP_REASON.SESSION_INVALID : STOP_REASON.MANUAL, text);
+        jobsRuntime.clear(rot);
+        releaseOnce(rot, id, text);
+        await stopLedger(JOB_KINDS.rotation.kind, id, text, rot.rotation.cursor());
+        // 视图构造失败不该阻断其余 6 类的停线（它是广播，不是收口本身）。
+        try { emit('rotation', { accountId: id, view: rotationView(id) }); } catch { /* 推送失败不影响停线 */ }
+      });
     }
     // 采集 / 补上架 / 换车 / 备货：复用各自的停线助手（留游标、终态、写台账都在里面）。
     await safely('collection_stop_offline_failed',
