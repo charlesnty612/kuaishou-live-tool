@@ -30,4 +30,116 @@ await testAsync('P1-36 响应缺 catalog 字段：也不许把视图抹成 undef
   assert(env.el('toast').textContent.includes('没有找到这个商品'), '服务端提示要原样展示');
 });
 
+// ---------- P1-37：商品库切号隔离 ----------
+
+await testAsync('P1-37 切号后旧账号的 catalog 响应被丢弃', async () => {
+  let releaseA = null;
+  const gateA = new Promise((r) => { releaseA = r; });
+  const env = createClientEnv({
+    route: async (url) => {
+      if (url.startsWith('/api/catalog?account=A')) { await gateA; return { ok: true, data: { tag: 'A', fixed: [], local: [] } }; }
+      if (url.startsWith('/api/catalog?account=B')) return { ok: true, data: { tag: 'B', fixed: [], local: [] } };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  // 先请求 A（挂住），再切到 B，最后放行 A——A 的响应必须被丢弃。
+  env.el('cat-account').value = 'A';
+  env.fire('cat-account', 'change');
+  await flush();
+  env.el('cat-account').value = 'B';
+  env.fire('cat-account', 'change');
+  await flush();
+  releaseA();
+  await flush(24);
+  equal(env.probe.catalog.account, 'B');
+  assert(env.probe.catalog.view, '视图不应为空');
+  equal(env.probe.catalog.view.tag, 'B', '旧账号的响应覆盖了新账号视图');
+});
+
+await testAsync('P1-37 切号清理：取消全选并清空导入结果与重试提示', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.el('cat-account').value = 'A';
+  env.el('cat-select-all').checked = true;
+  env.el('import-status').textContent = '上次导入：新增 3 条';
+  env.el('import-result').innerHTML = '<li>商品 1</li>';
+  env.el('import-result').classList.remove('hidden');
+  env.el('retry-note').textContent = '上次重试失败 2 条';
+  env.el('retry-note').classList.remove('hidden');
+
+  env.el('cat-account').value = 'B';
+  env.fire('cat-account', 'change');
+  await flush();
+
+  equal(env.el('cat-select-all').checked, false, '切号必须取消全选');
+  equal(env.el('import-status').textContent, '', '切号必须清空导入状态');
+  equal(env.el('import-result').innerHTML, '', '切号必须清空导入结果列表');
+  equal(env.el('import-result').classList.contains('hidden'), true, '导入结果列表要收起来');
+  equal(env.el('retry-note').textContent, '', '切号必须清空重试提示');
+  equal(env.el('retry-note').classList.contains('hidden'), true, '重试提示要收起来');
+});
+
+await testAsync('P1-37 切号后旧账号的搜索结果不写进新账号', async () => {
+  let releaseSearch = null;
+  const gateSearch = new Promise((r) => { releaseSearch = r; });
+  const env = createClientEnv({
+    route: async (url, init) => {
+      if (url.startsWith('/api/catalog/search')) {
+        const body = JSON.parse(init.body || '{}');
+        if (body.accountId === 'A') {
+          await gateSearch;
+          return { ok: true, data: { items: [{ relItemId: 'a1', title: 'A 的商品' }], hasMore: false, nextCursor: 0 } };
+        }
+        return { ok: true, data: { items: [{ relItemId: 'b1', title: 'B 的商品' }], hasMore: false, nextCursor: 0 } };
+      }
+      if (url.startsWith('/api/catalog?account=')) return { ok: true, data: { fixed: [], local: [] } };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.el('cat-account').value = 'A';
+  env.fire('cat-account', 'change');
+  await flush();
+  env.el('cat-keyword').value = '口红';
+  env.fire('btn-cat-search', 'click');
+  await flush();
+  // 搜索在飞时切到 B，再放行 A 的响应
+  env.el('cat-account').value = 'B';
+  env.fire('cat-account', 'change');
+  await flush();
+  releaseSearch();
+  await flush(40);
+  const ids = (env.probe.catalog.results || []).map((x) => x.relItemId);
+  assert(!ids.includes('a1'), '旧账号的搜索结果被写进了新账号：' + JSON.stringify(ids));
+  // 状态行是用户直接看到的：旧账号的「搜索完成」不许写到新账号头上。
+  assert(!env.el('cat-status').textContent.includes('搜索完成'), '旧账号的搜索状态写到了新账号：' + env.el('cat-status').textContent);
+});
+
+await testAsync('P1-37 切号后旧账号的本地筛选结果不写进新账号', async () => {
+  let releaseRefine = null;
+  const gate = new Promise((r) => { releaseRefine = r; });
+  const env = createClientEnv({
+    route: async (url) => {
+      if (url.startsWith('/api/catalog/refine')) {
+        await gate;
+        return { ok: true, data: { items: [{ relItemId: 'a9', title: 'A 筛选结果' }], shown: 1, total: 1 } };
+      }
+      if (url.startsWith('/api/catalog?account=')) return { ok: true, data: { fixed: [], local: [] } };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.catalog.account = 'A';
+  env.probe.catalog.searchedKeyword = '口红';
+  env.probe.catalog.results = [{ relItemId: 'keep', title: '原结果' }];
+  env.fire('btn-cat-refine', 'click');
+  await flush();
+  env.probe.catalog.account = 'B';
+  releaseRefine();
+  await flush(24);
+  const ids = (env.probe.catalog.results || []).map((x) => x.relItemId);
+  assert(!ids.includes('a9'), '旧账号的筛选结果被写进了新账号：' + JSON.stringify(ids));
+});
+
 summary();

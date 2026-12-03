@@ -168,6 +168,17 @@ function renderCatalog() {
   renderLocal();
 }
 
+// P1-37：切号时把上一个账号留在页面上的残留一起清掉——全选框、导入结果、重试提示。
+// 只清「属于上一个账号的操作现场」，不动关键词与筛选条件（那是全局输入）。
+function resetCatalogSwitch() {
+  $('cat-select-all').checked = false;
+  $('import-status').textContent = '';
+  $('import-result').innerHTML = '';
+  $('import-result').classList.add('hidden');
+  $('retry-note').textContent = '';
+  $('retry-note').classList.add('hidden');
+}
+
 async function loadCatalog() {
   if (!catalog.account) {
     catalog.view = null;
@@ -175,8 +186,11 @@ async function loadCatalog() {
     renderCatalog();
     return;
   }
+  // P1-37：记下发起请求时的账号；切号后到得晚的响应直接丢弃，不许覆盖新账号的视图。
+  const reqAccount = catalog.account;
   try {
-    const data = await api('/api/catalog?account=' + encodeURIComponent(catalog.account));
+    const data = await api('/api/catalog?account=' + encodeURIComponent(reqAccount));
+    if (reqAccount !== catalog.account) return;
     catalog.view = data;
     const search = data.search || {};
     catalog.results = search.items || [];
@@ -223,6 +237,8 @@ async function doSearch({ more = false } = {}) {
   if (!catalog.account) { toast('请先扫码添加并选择一个账号', 'bad'); return; }
   const params = more && catalog.params ? catalog.params : readSearchParams();
   if (!params.keyword) { toast('请输入搜索关键词', 'bad'); return; }
+  // P1-37：搜索结果同样绑定发起时的账号，切号后旧响应只能丢。
+  const reqAccount = params.accountId;
   state.busy = true;
   $('btn-cat-search').disabled = true;
   $('btn-cat-search').textContent = more ? '加载中…' : '搜索中…';
@@ -233,6 +249,7 @@ async function doSearch({ more = false } = {}) {
       body: { ...params, pcursor: more ? catalog.cursor : 0 },
     });
     if (data.stopped) { toast(data.message || '已停止搜索'); return; }
+    if (reqAccount !== catalog.account) return;
     catalog.params = params;
     catalog.searchedKeyword = params.keyword;
     catalog.results = data.items || [];
@@ -262,6 +279,8 @@ async function doRefine() {
   if (!catalog.account) { toast('请先选择账号', 'bad'); return; }
   if (!catalog.searchedKeyword) { toast('还没有搜索结果，请先搜索', 'bad'); return; }
   const p = readSearchParams();
+  // P1-37：本地筛选也用同一道账号闸，避免切号后把旧账号的筛选结果写进新账号。
+  const reqAccount = catalog.account;
   state.busy = true;
   try {
     const data = await api('/api/catalog/refine', {
@@ -275,6 +294,7 @@ async function doRefine() {
         },
       },
     });
+    if (reqAccount !== catalog.account) return;
     catalog.results = data.items || [];
     catalog.picked.clear();
     renderResults();

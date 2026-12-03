@@ -44,6 +44,7 @@ function bind() {
     $('cat-status').textContent = '';
     $('cat-keyword').value = '';
     $('cat-tip').textContent = '';
+    resetCatalogSwitch();
     void loadCatalog();
   });
   $('btn-cat-search').addEventListener('click', () => { void doSearch({}); });
