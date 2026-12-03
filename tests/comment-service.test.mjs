@@ -259,4 +259,19 @@ await testAsync('P1-24 429 无 retryAfter：冷却窗口至少不少于常规节
   assert(out2.waitedMs >= 3000, '没有 retryAfter 时兜底为常规节流窗口，实际 ' + out2.waitedMs);
 });
 
+// ---------- P1-25：NO_COOKIES 是发包前的本地拒绝，不清不楚地回查只会误导 ----------
+await testAsync('P1-25 无登录态：直接 rejected，不回查、不标待确认', async () => {
+  const env = mkEnv();
+  let verifies = 0;
+  const sender = createCommentSender({
+    send: async () => appError(ERROR_CODES.NO_COOKIES, '该账号本机没有登录态，无法发评论'),
+    verify: async () => { verifies += 1; return false; },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: 3000,
+  });
+  const out = await sender.send({ liveId: '9001', content: 'A' });
+  equal(out.state, 'rejected', '没有登录态是确定没发出去，不是「结果未知」');
+  equal(verifies, 0, '本地就拒绝了，不该白跑一次回查');
+  equal(out.quotaReturned, true, '确定没发出去应当归还配额');
+});
+
 summary();
