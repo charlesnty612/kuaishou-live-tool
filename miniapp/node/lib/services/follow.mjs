@@ -8,6 +8,7 @@ import {
 import { createFieldController, normalizeFieldIntervalMs } from '../field-control.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, createJob, canStopWithoutEntry } from '../jobs.mjs';
 import { maskLiveStreamId } from '../cart.mjs';
+import { buildFieldControlView, enabledFieldMsgCount } from '../shared/field-control-view.mjs';
 
 export function createFollowService(deps) {
   const {
@@ -137,27 +138,12 @@ export function createFollowService(deps) {
 
   function svc_fieldControlView(accountId) {
     const id = String(accountId ?? '');
-    const entry = fieldControls.get(id);
-    const rec = jobs.view(JOB_KINDS.field_control.kind, id);
-    if (!entry && !rec) return null;
-    if (entry && entry.ctrl) {
-      const v = entry.ctrl.view();
-      return { ...v, accountId: id, intervalMs: entry.intervalMs,
-        newMessages: replyStore.listFieldMsgs(id).filter((m) => Number(m.enabled) === 1).length };
-    }
-    const base = rec || {};
-    const c = base.cursor || {};
-    return {
-      kind: JOB_KINDS.field_control.kind, accountId: id,
-      status: base.status || 'idle', statusText: base.statusText || '',
-      running: Boolean(base.running), paused: Boolean(base.paused),
-      pauseReason: String(base.pauseReason || ''), pauseReasonText: String(base.pauseReasonText || ''),
-      resumeHint: String(base.resumeHint || ''), message: String(base.message || ''),
-      idx: Number(c.idx) || 0, round: Number(c.round) || 0,
-      sent: Number(c.sent) || 0, failed: Number(c.failed) || 0,
-      lastState: String(c.lastState || ''), totalMsgs: 0,
-      liveStreamIdMasked: c.liveStreamId ? maskLiveStreamId(c.liveStreamId) : '—',
-    };
+    return buildFieldControlView({
+      id,
+      entry: fieldControls.get(id),
+      rec: jobs.view(JOB_KINDS.field_control.kind, id),
+      enabledMsgCount: enabledFieldMsgCount(replyStore.listFieldMsgs(id)),
+    });
   }
 
   async function svc_startFieldControl({ accountId, intervalMs = undefined } = {}) {
