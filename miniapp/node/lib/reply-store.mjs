@@ -52,6 +52,7 @@ export function diffEnabledMsgs(oldRows, newLines) {
 }
 
 export class ReplyStore {
+  #idSeq = 0; // 实例单调序号：同毫秒批量生成也严格递增，重启由 init() 续接最大值。
   constructor({ file, now = () => Date.now() } = {}) {
     if (!file) throw new Error('ReplyStore 需要 file');
     this.store = new JsonStore({ file, defaults });
@@ -63,18 +64,21 @@ export class ReplyStore {
     const loaded = await this.store.load();
     this.data = loaded.value && typeof loaded.value === 'object' ? loaded.value : defaults();
     if (!this.data.accounts || typeof this.data.accounts !== 'object') this.data.accounts = {};
+    // 续接历史最大序号：兼容 k<seq>-<base36> 与旧纯数字/前缀数字格式。
+    for (const bucket of Object.values(this.data.accounts)) {
+      for (const row of [...(bucket.keywordReplies || []), ...(bucket.fieldMsgs || [])]) {
+        const s = String(row.id || '');
+        const m = s.match(/^k(\d+)(?:-|$)/);
+        const n = m ? Number(m[1]) : Number(s.replace(/^\D*(\d+)$/, '$1'));
+        if (Number.isFinite(n) && n > this.#idSeq) this.#idSeq = n;
+      }
+    }
     return this;
   }
 
   #nextId() {
-    let max = 0;
-    for (const b of Object.values(this.data.accounts)) {
-      for (const row of [...(b.keywordReplies || []), ...(b.fieldMsgs || [])]) {
-        const n = Number(String(row.id || '').replace(/^\D+/, ''));
-        if (Number.isFinite(n) && n > max) max = n;
-      }
-    }
-    return 'k' + (++max) + '-' + this.now().toString(36);
+    this.#idSeq += 1;
+    return 'k' + this.#idSeq + '-' + this.now().toString(36);
   }
 
   async #save() { await this.store.save(this.data); }

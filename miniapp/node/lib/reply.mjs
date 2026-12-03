@@ -157,10 +157,13 @@ export function parseReplyImportLines(text) {
       kw = line.slice(0, idx);
       reply = line.slice(idx + 1);
     } else {
+      // 多种分隔符同时出现时取最靠前的那个切分，而不是按数组顺序取首个命中。
+      let cut = -1;
       for (const sep of ['，', ',', '：', ':']) {
         const idx = line.indexOf(sep);
-        if (idx >= 0) { kw = line.slice(0, idx); reply = line.slice(idx + 1); break; }
+        if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx;
       }
+      if (cut >= 0) { kw = line.slice(0, cut); reply = line.slice(cut + 1); }
     }
     kw = kw.trim();
     reply = reply.trim();

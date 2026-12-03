@@ -127,4 +127,28 @@ await testAsync('saveFieldMsgs：按 diff 落盘，禁用文案完整保留', as
   } finally { t.cleanup(); }
 });
 
+await testAsync('P2-3 同毫秒批量生成 ID 互不相同，重启后续接最大序号', async () => {
+  const t = tempDir('ks-reply-seq-');
+  try {
+    const file = t.dir + '/reply.json';
+    const clock = () => 1700000000000;
+    const s1 = new ReplyStore({ file, now: clock });
+    await s1.init();
+    await s1.saveFieldMsgs('账号_1', ['A', 'B', 'C', 'D', 'E']);
+    const ids = s1.snapshot('账号_1').fieldMsgs.map((m) => m.id);
+    equal(ids.length, 5);
+    equal(new Set(ids).size, 5, '同毫秒 5 行的 ID 必须互不相同：' + JSON.stringify(ids));
+    const seqOf = (id) => Number(String(id).match(/^k(\d+)/)[1]);
+    const lastOld = ids[ids.length - 1];
+    const s2 = new ReplyStore({ file, now: clock });
+    await s2.init();
+    await s2.addKeywordReply('账号_2', '新词', '新回复');
+    const newId = s2.snapshot('账号_2').keywordReplies[0].id;
+    assert(seqOf(newId) > seqOf(lastOld), '重启后序号要续接历史最大值：' + newId + ' vs ' + lastOld);
+    await s2.addKeywordReply('账号_2', '新词2', '新回复2');
+    const newId2 = s2.snapshot('账号_2').keywordReplies[1].id;
+    assert(seqOf(newId2) > seqOf(newId), '同实例内序号要严格递增');
+  } finally { t.cleanup(); }
+});
+
 summary();

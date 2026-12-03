@@ -190,4 +190,10 @@ test('truncate：超长截断，短文本原样', () => {
   equal(truncate(null, 3), '');
 });
 
+test('P2-4 同一行出现多种分隔符时取最靠前的分隔符切分', () => {
+  equal(parseReplyImportLines('a：b,c').pairs, [['a', 'b,c']]);
+  equal(parseReplyImportLines('a:b，c').pairs, [['a', 'b，c']]);
+  equal(parseReplyImportLines('a，b：c').pairs, [['a', 'b：c']]);
+});
+
 summary();

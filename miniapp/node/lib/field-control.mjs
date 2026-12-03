@@ -24,11 +24,10 @@ export function normalizeFieldIntervalMs(value) {
   }
   const n = Number(value);
   if (!Number.isFinite(n)) {
-    return { ok: false, error: '场控间隔必须是数字（单位：秒），请填入 3 到 3600 之间的数字。' };
+    return { ok: false, error: '场控间隔必须是数字（接口单位：毫秒，有效范围 3000 到 3600000 毫秒，即 3 到 3600 秒）。' };
   }
   if (n < FIELD_INTERVAL_LIMITS.minMs || n > FIELD_INTERVAL_LIMITS.maxMs) {
-    return { ok: false, error: '场控间隔需在 ' + (FIELD_INTERVAL_LIMITS.minMs / 1000)
-      + ' 到 ' + (FIELD_INTERVAL_LIMITS.maxMs / 1000) + ' 秒之间（当前填的是 ' + n / 1000 + ' 秒）。' };
+    return { ok: false, error: '场控间隔需在 3 到 3600 秒之间（即 3000 到 3600000 毫秒，当前传入 ' + n + ' 毫秒）。' };
   }
   return { ok: true, value: Math.round(n) };
 }

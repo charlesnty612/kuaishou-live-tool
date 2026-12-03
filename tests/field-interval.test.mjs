@@ -109,4 +109,17 @@ test('界面与路由：有间隔输入框、路由透传 intervalMs', () => {
 });
 
 t.cleanup();
+await testAsync('P3-2 非法间隔文案同时写明接口单位毫秒与秒范围', async () => {
+  const { d } = await setup(path.join(t.dir, 'interval-unit'));
+  const low = await d.startFieldControl({ accountId: ACCOUNT, intervalMs: 1000 });
+  assert(!low.ok);
+  assert(low.error.message.includes('毫秒'), low.error.message);
+  assert(low.error.message.includes('秒'), low.error.message);
+  const bad = await d.startFieldControl({ accountId: ACCOUNT, intervalMs: 'abc' });
+  assert(!bad.ok);
+  assert(bad.error.message.includes('毫秒'), bad.error.message);
+  assert(bad.error.message.includes('秒'), bad.error.message);
+  await d.dispose();
+});
+
 summary();
