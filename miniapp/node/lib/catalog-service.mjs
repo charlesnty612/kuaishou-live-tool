@@ -159,9 +159,12 @@ export async function importByVerification({
             if (out && out.reason === 'full') {
               full.push(rid);
               failures.push({ id: rid, reason: '固定商品区已满' });
-            } else if (out && (out.ok === false && out.added === false) && out.reason && out.reason !== 'exists') {
+            } else if (out && out.reason === 'exists') {
+              skipped.push(rid);
+            } else if (!out || out.added === false || out.ok === false) {
+              // addFixed 无 ok 字段，旧写法恒假把 exists/invalid 都算成功，按真实语义收口。
               invalid.push(rid);
-              failures.push({ id: rid, reason: '写入固定区失败：' + out.reason });
+              failures.push({ id: rid, reason: '写入固定区失败：' + (out?.reason || '未知错误') });
             } else {
               existing.add(rid);
               success.push(rid);

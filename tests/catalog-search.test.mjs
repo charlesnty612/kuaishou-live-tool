@@ -191,16 +191,38 @@ await testAsync('导入：固定区已满时进 full 桶，不算成功', async 
   assert(r.value.failures[0].reason.includes('固定商品区已满'), r.value.failures[0].reason);
 });
 
-await testAsync('导入：固定区已存在时算成功（幂等，不产生第二行）', async () => {
+await testAsync('导入：固定区已存在时归 skipped（幂等，不产生第二行）', async () => {
   const client = importFake({ byId: { 555555: {} } });
   // 已在库的 id 正常会在 existingIds 里被提前跳过；这里模拟"并发期间被另一条路径写入"
-  // 的竞态：写入方返回 exists，语义上仍算"该商品在固定区里"，与单条添加口径一致。
+  // 的竞态：写入方返回 exists，语义上是"该商品已在固定区、未新增"，归 skipped。
   const r = await importByVerification({
     client, ids: ['555555'], target: 'fixed', ...importBase,
     addFixed: async () => ({ added: false, reason: 'exists' }),
   });
-  equal(r.value.success, ['555555']);
+  equal(r.value.skipped, ['555555']);
+  equal(r.value.success, []);
   equal(r.value.invalid, []);
+});
+
+await testAsync('导入：固定区写入 added:false 归 invalid 并给出原因', async () => {
+  const client = importFake({ byId: { 777001: {} } });
+  const r = await importByVerification({
+    client, ids: ['777001'], target: 'fixed', ...importBase,
+    addFixed: async () => ({ added: false, reason: 'invalid' }),
+  });
+  equal(r.value.invalid, ['777001']);
+  equal(r.value.success, []);
+  assert(r.value.failures[0].reason.includes('写入固定区失败'), r.value.failures[0].reason);
+});
+
+await testAsync('导入：固定区写入 ok:false 也算失败（addFixed 无 ok 字段的漏判守卫）', async () => {
+  const client = importFake({ byId: { 777002: {} } });
+  const r = await importByVerification({
+    client, ids: ['777002'], target: 'fixed', ...importBase,
+    addFixed: async () => ({ added: true, ok: false, reason: 'dropped' }),
+  });
+  equal(r.value.invalid, ['777002']);
+  equal(r.value.success, []);
 });
 
 await testAsync('导入：本地库写入报零销量时进 zero_sales 桶', async () => {
