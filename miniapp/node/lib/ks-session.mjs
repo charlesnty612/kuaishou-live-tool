@@ -28,6 +28,13 @@ export const AREAS = Object.freeze({
 
 export const AREA_NAMES = Object.freeze(Object.keys(AREAS));
 
+/**
+ * 域名归一：去空白、转小写、去前导点。存储形态保持原样（playwright 需要原始 domain），
+ * 只在**比较**时归一——否则 ".kwaixiaodian.com" 与 "kwaixiaodian.com"、大小写不同的
+ * 同名 cookie 会同时留在 jar 里，headerFor 把同一个 cookie 发两遍。
+ */
+const normDomain = (d) => String(d ?? '').trim().toLowerCase().replace(/^\./, '');
+
 /** 允许通过环境变量把接口域名指向本地替身（仅本地联调/自测；默认官方域名）。 */
 export function areaConfig(area, overrides = {}) {
   const name = AREA_NAMES.includes(area) ? area : 'cps';
@@ -76,13 +83,15 @@ export class CookieJar {
   get size() { return this.cookies.length; }
 
   set(cookie) {
-    const idx = this.cookies.findIndex((c) => c.name === cookie.name && c.domain === cookie.domain && c.path === cookie.path);
+    const dom = normDomain(cookie.domain);
+    const idx = this.cookies.findIndex((c) => c.name === cookie.name && normDomain(c.domain) === dom && c.path === cookie.path);
     if (idx >= 0) this.cookies[idx] = cookie;
     else this.cookies.push(cookie);
   }
 
   remove(name, domain, path) {
-    this.cookies = this.cookies.filter((c) => !(c.name === name && c.domain === domain && (path === undefined || c.path === path)));
+    const dom = normDomain(domain);
+    this.cookies = this.cookies.filter((c) => !(c.name === name && normDomain(c.domain) === dom && (path === undefined || c.path === path)));
   }
 
   /** 按 RFC 6265 的口径为某个 URL 生成 Cookie 头：域匹配 + 路径前缀，长路径优先。 */

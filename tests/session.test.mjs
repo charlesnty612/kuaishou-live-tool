@@ -76,6 +76,23 @@ test('Set-Cookie：同名覆盖，Max-Age=0 视为删除', () => {
   assert(!jar.headerFor('https://cps.kwaixiaodian.com/x').includes('sid='), '没有删除');
 });
 
+test('P2-3 域名归一：前导点与大小写不同的同名 cookie 只留一条', () => {
+  const jar = new CookieJar([
+    { name: 'sid', value: 'old', domain: '.kwaixiaodian.com', path: '/' },
+    { name: 'sid', value: 'new', domain: 'kwaixiaodian.com', path: '/' },
+    { name: 'uid', value: '1', domain: '.KWAIXIAODIAN.COM', path: '/' },
+    { name: 'uid', value: '2', domain: '.kwaixiaodian.com', path: '/' },
+  ]);
+  equal(jar.size, 2, '同名同域的 cookie 没有去重');
+  const h = jar.headerFor('https://cps.kwaixiaodian.com/x');
+  equal(h.split('; ').length, 2, '同一个 cookie 被发了两遍：' + h);
+  assert(h.includes('sid=new'), h);
+  assert(h.includes('uid=2'), h);
+  assert(!h.includes('uid=1'), '旧值仍被发送：' + h);
+  jar.remove('sid', 'KWAIXIAODIAN.COM', '/');
+  equal(jar.size, 1, 'remove 没有按归一后的域删除');
+});
+
 test('endpoint：拼接查询参数，跳过空值', () => {
   const s = buildSession({ cookies: [], area: 'cps' });
   const u = endpoint(s, '/rest/x', { a: 1, b: null, c: 'z z' });
