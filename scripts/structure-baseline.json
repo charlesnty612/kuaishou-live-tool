@@ -18,7 +18,8 @@
     "shared/backlog-view.mjs": 38,
     "shared/rotation-view.mjs": 34,
     "shared/field-control-view.mjs": 36,
-    "shared/rebatch-text.mjs": 53
+    "shared/rebatch-text.mjs": 53,
+    "shared/catalog-view.mjs": 49
   },
   "services": {
     "backlog-service.mjs": 132,
@@ -30,7 +31,7 @@
     "rotation-service.mjs": 148,
     "services/backlog.mjs": 394,
     "services/cart.mjs": 408,
-    "services/catalog.mjs": 395,
+    "services/catalog.mjs": 362,
     "services/collection.mjs": 563,
     "services/danmaku.mjs": 187,
     "services/follow.mjs": 307,

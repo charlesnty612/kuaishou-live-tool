@@ -7,6 +7,7 @@ import {
   channelIdFor, sortSpecFor, tagCodesFor, sameSearchQuery, parseFixedIdText, parseLinkOrIdText,
   filterItems, sortItems, MIN_SOLD_DEFAULT, MAX_PAGES, CATEGORIES, ITEM_TAGS, SORTS, LOCAL_SORTS,
 } from '../catalog.mjs';
+import { buildSearchView, addLocalFailureReason } from '../shared/catalog-view.mjs';
 
 const SEARCH_NOTE_TEXT = Object.freeze({
   empty: '平台返回 0 条结果（这个关键词/筛选组合下确实没有可分销商品）',
@@ -19,41 +20,7 @@ export function createCatalogService(deps) {
   const { catalogStore, clientFactory, cookiesFor, emit, importSleep, importThrottleMs, log, now, registerAbort, requireAccount, runExclusive, searchStates } = deps;
 
   function svc_searchView(id) {
-    const s = searchStates.get(id);
-    const localIds = catalogStore.localIds(id);
-    if (!s) {
-      return {
-        keyword: '', items: [], total: 0, fetchedPages: 0, hasMore: false,
-        nextCursor: 0, emptyKind: '', emptyNote: '', at: 0, filters: null, sortBy: 'platform',
-      };
-    }
-    const items = (s.shown || s.items).map((it) => ({
-      relItemId: it.relItemId,
-      distributeItemId: it.distributeItemId,
-      title: it.title,
-      price: it.price,
-      commissionRate: it.commissionRate,
-      profitAmount: it.profitAmount,
-      soldCount: it.soldCount,
-      seller: it.seller,
-      imgUrl: it.imgUrl,
-      isAdded: Boolean(it.isAdded),
-      inLibrary: localIds.has(it.relItemId),
-    }));
-    return {
-      keyword: s.keyword,
-      items,
-      total: s.items.length,
-      shown: items.length,
-      fetchedPages: s.fetchedPages,
-      hasMore: s.hasMore,
-      nextCursor: s.nextCursor,
-      emptyKind: s.emptyKind,
-      emptyNote: s.emptyNote,
-      at: s.at,
-      filters: s.filters || null,
-      sortBy: s.sortBy || 'platform',
-    };
+    return buildSearchView(searchStates.get(id), catalogStore.localIds(id));
   }
 
   /** C1：关键词搜索（按页累加，可从上次游标继续抓）。 */
