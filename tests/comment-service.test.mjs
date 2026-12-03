@@ -248,15 +248,16 @@ await testAsync('P1-24 429 带 retryAfter：不回滚节流时钟，下一条按
   assert(out2.waitedMs >= 10000, '必须等满平台要求的 10 秒冷却，实际 ' + out2.waitedMs);
 });
 
-await testAsync('P1-24 429 无 retryAfter：冷却窗口至少不少于常规节流窗口', async () => {
+await testAsync('P1-24 429 冷却窗口是绝对时刻：过了 2 秒再发仍要等满剩余 8 秒', async () => {
   const env = mkEnv();
   const sender = createCommentSender({
-    send: async () => appError(ERROR_CODES.RATE_LIMITED, '平台限流（429）'),
+    send: async () => appError(ERROR_CODES.RATE_LIMITED, '平台限流（429）', { retryAfter: 10 }),
     now: env.clock.now, sleep: env.sleep, minIntervalMs: 3000,
   });
   await sender.send({ liveId: '9001', content: 'A' });
+  env.clock.advance(2000);
   const out2 = await sender.send({ liveId: '9001', content: 'B' });
-  assert(out2.waitedMs >= 3000, '没有 retryAfter 时兜底为常规节流窗口，实际 ' + out2.waitedMs);
+  assert(out2.waitedMs >= 8000, '剩余冷却必须从 429 那一刻算起（10000-2000），实际 ' + out2.waitedMs);
 });
 
 // ---------- P1-25：NO_COOKIES 是发包前的本地拒绝，不清不楚地回查只会误导 ----------
