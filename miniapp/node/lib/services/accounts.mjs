@@ -11,16 +11,12 @@ import {
 } from '../accounts.mjs';
 import { SYSTEM_ACCOUNT_ID, maskAccountLabel } from '../privacy.mjs';
 import { detectLiveStreamId } from '../cart-service.mjs';
-import {
-  maskLiveStreamId, EXPLAIN_MIN_INTERVAL_MS, CART_TARGET, CART_BATCH,
-} from '../cart.mjs';
+import { maskLiveStreamId } from '../cart.mjs';
 import { STOP_REASON } from '../rotation.mjs';
 import { JOB_STATUS, JOB_KINDS } from '../jobs.mjs';
 import {
-  CATEGORIES, ITEM_TAGS, SORTS, LOCAL_SORTS, MIN_SOLD_DEFAULT,
-} from '../catalog.mjs';
-import { FIXED_MAX } from '../catalog-store.mjs';
-import { FIELD_CONTROL_DEFAULTS } from '../field-control.mjs';
+  buildFollowMeta, buildCartMeta, buildCatalogMeta, buildLimits,
+} from '../shared/snapshot-meta.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -123,13 +119,7 @@ export function createAccountsService(deps) {
       fieldControl: state.accounts.length
         ? Object.fromEntries(state.accounts.map((a) => [a.id, fieldControlView(a.id)]))
         : {},
-      followMeta: {
-        commentMinIntervalMs: 3000,
-        commentMaxLen: 40,
-        seenMax: 2000,
-        liveStoppedThreshold: 5,
-        fieldControlIntervalMs: FIELD_CONTROL_DEFAULTS.intervalMs,
-      },
+      followMeta: buildFollowMeta(),
       // 谁在负责上架（备货 / 自动补上架 / 都没有）：两条线共用同一个写动作，界面必须能看见。
       shelfOwner: state.accounts.length
         ? Object.fromEntries(state.accounts.map((a) => [a.id, shelfOwnerView(a.id)]))
@@ -142,20 +132,9 @@ export function createAccountsService(deps) {
       stockMeta: stockMeta(),
       // 长驻任务的现状（含暂停原因与「从哪继续」）：界面直接照画，不自己猜。
       jobs: jobViews().map((v) => ({ ...v, account: maskAccountLabel(v.accountId) })),
-      cartMeta: { target: CART_TARGET, batch: CART_BATCH, explainMinIntervalMs: EXPLAIN_MIN_INTERVAL_MS },
-      catalogMeta: {
-        categories: CATEGORIES.map((c) => ({ name: c.name, channelId: c.channelId })),
-        tags: ITEM_TAGS.map((t) => ({ name: t.name })),
-        sorts: SORTS.map((s) => ({ label: s.label })),
-        localSorts: LOCAL_SORTS,
-        minSold: MIN_SOLD_DEFAULT,
-        fixedMax: FIXED_MAX,
-      },
-      limits: {
-        minLoginCookieHits: MIN_LOGIN_COOKIE_HITS,
-        checkTimeoutMs: checker.timeoutMs,
-        logRetentionRows: logs.retentionRows,
-      },
+      cartMeta: buildCartMeta(),
+      catalogMeta: buildCatalogMeta(),
+      limits: buildLimits({ checkTimeoutMs: checker.timeoutMs, logRetentionRows: logs.retentionRows }),
       startedAt: state.startedAt || null,
     };
   }

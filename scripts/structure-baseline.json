@@ -6,7 +6,8 @@
     "shared/account-access.mjs": 16,
     "shared/comment-sender.mjs": 73,
     "shared/live-view.mjs": 43,
-    "shared/offline-stop.mjs": 95
+    "shared/offline-stop.mjs": 95,
+    "shared/snapshot-meta.mjs": 75
   },
   "services": {
     "backlog-service.mjs": 132,
@@ -28,7 +29,7 @@
     "services/stock.mjs": 387,
     "shelf-service.mjs": 129,
     "stock-service.mjs": 373,
-    "services/accounts.mjs": 597,
+    "services/accounts.mjs": 576,
     "services/lifecycle.mjs": 179,
     "services/jobs.mjs": 39
   }
