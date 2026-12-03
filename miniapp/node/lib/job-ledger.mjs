@@ -60,7 +60,8 @@ export class JobLedger {
     this.lastError = res.error || null;
     this.loaded = true;
     // 半截行或记录过多时压实一次：把垃圾行真正清掉，文件不会越滚越大。
-    if (recovered > 0 || this.tornLines > 0 || latest.size > COMPACT_THRESHOLD) {
+    // P1-20：按物理行数判断（重复记录会把 latest.size 压得很小，文件却一直在涨）。
+    if (recovered > 0 || this.tornLines > 0 || res.lines > COMPACT_THRESHOLD) {
       try { await this.store.compact([...latest.values()]); } catch (e) {
         this.lastError = this.lastError || (e?.message || String(e));
       }
@@ -152,11 +153,13 @@ export class JobLedger {
   async pause(kind, accountId, { reason = JOB_PAUSE_REASON.USER, message = '', cursor } = {}) {
     const prev = this.get(kind, accountId);
     if (prev && prev.status === JOB_STATUS.STOPPED) return prev;
+    // N-3：已暂停的条目不被「进程退出」覆盖既有原因（用户/对账原因保持可读）。
+    const keepReason = prev && prev.status === JOB_STATUS.PAUSED && reason === JOB_PAUSE_REASON.PROCESS_EXIT && prev.pauseReason;
     return this.upsert({
       kind,
       accountId,
       status: JOB_STATUS.PAUSED,
-      pauseReason: reason,
+      pauseReason: keepReason ? prev.pauseReason : reason,
       message,
       cursor: cursor || prev?.cursor,
       windowBound: prev?.windowBound,

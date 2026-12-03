@@ -7,6 +7,8 @@ import path from 'node:path';
 import {
   JobStore, encodeLine, decodeLine, checksum, recordKey,
 } from '../miniapp/node/lib/job-store.mjs';
+import { JobLedger } from '../miniapp/node/lib/job-ledger.mjs';
+import { JOB_STATUS } from '../miniapp/node/lib/jobs.mjs';
 import { test, testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
 
 const t = tempDir('ks-job-store-');
@@ -113,6 +115,31 @@ await testAsync('S5 并发追加：串行落盘，不会互相截断', async () 
 await testAsync('S5 记录键：按「种类 + 账号」区分，同一账号的两种任务互不覆盖', async () => {
   equal(recordKey('rotation', 'a'), 'rotation:a');
   assert(recordKey('rotation', 'a') !== recordKey('collect', 'a'), '不同种类的任务不能共用一条记录');
+});
+
+await testAsync('P1-20 JobLedger.load：文件物理行超阈值就压实（不看去重后的条目数）', async () => {
+  const file = fileFor('ledger-lines.log');
+  const line = encodeLine(rec({ accountId: 'same', status: 'paused', owner: '', beatAt: 0, updatedAt: 50 }));
+  writeFileSync(file, line.repeat(130), 'utf8');
+  const store = new JobStore({ file, now: () => 1000 });
+  const ledger = new JobLedger({ store, now: () => 1000, runtimeId: 'rt-test' });
+  const out = await ledger.load();
+  equal(out.total, 1, '去重后只有一条记录');
+  const after = await store.load();
+  equal(after.lines, 1, '物理行超过阈值必须压实到 1 行');
+});
+
+await testAsync('N-3 pause：进程退出不得覆盖已有的暂停原因', async () => {
+  const store = new JobStore({ file: fileFor('ledger-n3.log'), now: () => 1000 });
+  const ledger = new JobLedger({ store, now: () => 1000, runtimeId: 'rt-test' });
+  await ledger.upsert({ kind: 'collection', accountId: 'a', status: JOB_STATUS.RUNNING, cursor: { x: 1 } });
+  await ledger.pause('collection', 'a', { reason: 'user', message: '用户手动暂停' });
+  const kept = await ledger.pause('collection', 'a', { reason: 'process_exit', message: '进程已退出' });
+  equal(kept.pauseReason, 'user', '用户暂停原因被进程退出覆盖了');
+  equal(kept.message, '进程已退出', '退出现场信息仍要更新');
+  await ledger.upsert({ kind: 'collection', accountId: 'b', status: JOB_STATUS.RUNNING, cursor: {} });
+  const fresh = await ledger.pause('collection', 'b', { reason: 'process_exit', message: '进程已退出' });
+  equal(fresh.pauseReason, 'process_exit', '运行中被退出暂停，原因要如实写成 process_exit');
 });
 
 summary();
