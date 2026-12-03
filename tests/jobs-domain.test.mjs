@@ -542,5 +542,23 @@ await testAsync('P0-6 在途停止：stop 立即返回但锁不释放，tick 收
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// P1-9：tick 抛错后台账收口（与 haltAccountJobs 共用收口助手）
+// ---------------------------------------------------------------------------
+await testAsync('P1-9 tick 抛错后：台账与磁盘都收口为 stopped（不再残留 running）', async () => {
+  const dir = t.dir + '-tick-error';
+  const client = makeClient();
+  client.recordStart = async () => { throw new Error('平台爆炸'); };
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seed(d);
+  await d.startRotation({ accountId });
+  const out = await d.rotationTick({ accountId });
+  equal(out.action, 'stopped');
+  equal(d.jobView('rotation', accountId).status, JOB_STATUS.STOPPED, '台账仍是 ' + d.jobView('rotation', accountId).status);
+  const disk = await latestOnDisk(dir);
+  equal(disk.last.status, 'stopped', '磁盘台账仍是 ' + disk.last.status);
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

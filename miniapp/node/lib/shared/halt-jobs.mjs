@@ -26,6 +26,13 @@ export function haltText(stopJobReason, kind) {
   return String(stopJobReason || '') + (LABELS[kind] || '任务') + '已停止';
 }
 
+/** 台账终态收口：release 只改本次记录，长驻台账必须显式 stop；rotation tick 异常分支共用。 */
+export async function haltStopLedger(jobs, logger, kind, id, text, cursor) {
+  try { await jobs.stop(kind, id, { message: text, cursor }); } catch (e) {
+    logger?.warn?.('job_stop_on_halt_failed', { kind, error: e?.message || String(e) });
+  }
+}
+
 export function createHaltAccountJobs(deps) {
   const {
     now, aborts, rotationEntry, jobsRuntime, jobs, logger,
@@ -40,13 +47,7 @@ export function createHaltAccountJobs(deps) {
     entry.released = true;
   }
 
-  // 台账终态：jobsRuntime.release 只改「本次任务记录」，不写长驻任务台账，
-  // 所以每一类都必须显式 jobs.stop；不写就会残留 running，界面显示还在跑。
-  async function stopLedger(kind, id, text, cursor) {
-    try { await jobs.stop(kind, id, { message: text, cursor }); } catch (e) {
-      logger?.warn?.('job_stop_on_halt_failed', { kind, error: e?.message || String(e) });
-    }
-  }
+  const stopLedger = (kind, id, text, cursor) => haltStopLedger(jobs, logger, kind, id, text, cursor);
 
   async function stopDanmaku(id, text) {
     const entry = danmakuPollers.get(id);
@@ -104,16 +105,11 @@ export function createHaltAccountJobs(deps) {
       });
     }
     // 采集 / 补上架 / 换车 / 备货：复用各自的停线助手（留游标、终态、写台账都在里面）。
-    await safely('collection_stop_offline_failed',
-      () => stopCollectionOffline(id, haltText(stopJobReason, JOB_KINDS.collection.kind), code));
-    await safely('backlog_stop_offline_failed',
-      () => stopBacklogOffline(id, haltText(stopJobReason, JOB_KINDS.backlog.kind), code));
-    await safely('rebatch_stop_offline_failed',
-      () => stopRebatchOffline(id, haltText(stopJobReason, JOB_KINDS.rebatch.kind), stopReason));
-    await safely('stock_stop_offline_failed',
-      () => stopStockOffline(id, haltText(stopJobReason, JOB_KINDS.stock.kind), stopReason));
+    await safely('collection_stop_offline_failed', () => stopCollectionOffline(id, haltText(stopJobReason, JOB_KINDS.collection.kind), code));
+    await safely('backlog_stop_offline_failed', () => stopBacklogOffline(id, haltText(stopJobReason, JOB_KINDS.backlog.kind), code));
+    await safely('rebatch_stop_offline_failed', () => stopRebatchOffline(id, haltText(stopJobReason, JOB_KINDS.rebatch.kind), stopReason));
+    await safely('stock_stop_offline_failed', () => stopStockOffline(id, haltText(stopJobReason, JOB_KINDS.stock.kind), stopReason));
     await safely('danmaku_stop_offline_failed', () => stopDanmaku(id, haltText(stopJobReason, JOB_KINDS.danmaku.kind)));
-    await safely('field_control_stop_offline_failed',
-      () => stopFieldControl(id, haltText(stopJobReason, JOB_KINDS.field_control.kind)));
+    await safely('field_control_stop_offline_failed', () => stopFieldControl(id, haltText(stopJobReason, JOB_KINDS.field_control.kind)));
   };
 }

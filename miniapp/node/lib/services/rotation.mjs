@@ -9,6 +9,7 @@ import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
 import { planRotationResume, RESUME_ACTION } from '../job-reconcile.mjs';
 import { rotationLogLevel, rotationStatusText as statusTextShared, buildRotationView } from '../shared/rotation-view.mjs';
 import { shouldDefer, releaseInFinally } from '../shared/defer-release.mjs';
+import { haltStopLedger } from '../shared/halt-jobs.mjs';
 
 export function createRotationService(deps) {
   const { requireAccount, cookiesFor, ensureLiveId, explainThrottleFor, log, jobView, emit, clientFactory, now, rotationEntry, catalog, jobs, jobsRuntime, rotations, explainHoldMs, explainBackoffMaxMs, explainTooFastLimit } = deps;
@@ -360,6 +361,9 @@ export function createRotationService(deps) {
         jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: message });
         entry.released = true;
       }
+      // P1-9：异常分支必须写台账终态，否则磁盘一直残留 running，
+      // 重启后界面显示「还在跑」却没有任何定时器。与 haltAccountJobs 共用收口助手。
+      await haltStopLedger(jobs, null, JOB_KINDS.rotation.kind, id, message, entry.rotation.cursor());
       if (isCurrent()) emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return { action: 'stopped', stop: true, waitMs: 0, stopKind: STOP_REASON.ERROR, message };
     } finally {
