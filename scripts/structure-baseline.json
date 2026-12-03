@@ -14,7 +14,8 @@
     "shared/comment-verify.mjs": 29,
     "shared/shelf-view.mjs": 9,
     "shared/cart-view.mjs": 36,
-    "shared/id-list.mjs": 18
+    "shared/id-list.mjs": 18,
+    "shared/backlog-view.mjs": 38
   },
   "services": {
     "backlog-service.mjs": 132,
@@ -24,7 +25,7 @@
     "comment-service.mjs": 107,
     "rebatch-service.mjs": 306,
     "rotation-service.mjs": 148,
-    "services/backlog.mjs": 411,
+    "services/backlog.mjs": 394,
     "services/cart.mjs": 408,
     "services/catalog.mjs": 395,
     "services/collection.mjs": 563,

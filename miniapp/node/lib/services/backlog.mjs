@@ -8,6 +8,7 @@ import { SHELF_OWNER, shelfOwnerText } from '../stock.mjs';
 import { COLLECTION_STATUS, errorBackoffMs } from '../collection.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planBacklogResume, RESUME_ACTION } from '../job-reconcile.mjs';
+import { buildBacklogView } from '../shared/backlog-view.mjs';
 
 export function createBacklogService(deps) {
   const { requireAccount, cookiesFor, log, emit, clientFactory, jobView, backlogEntry, backlogs, shelfOwner, stopBacklogOffline, notifier, catalog, jobs, jobsRuntime, backlogIdlePollMs, backlogIntervalMs, backlogMaxRetries, collectionMaxErrors, collectionRhythm } = deps;
@@ -27,33 +28,15 @@ export function createBacklogService(deps) {
   function svc_backlogView(accountId) {
     const id = String(accountId ?? '');
     if (!id) return null;
-    const rows = catalog.listLocal(id);
-    const buckets = backlogBuckets(rows, { maxRetries: backlogMaxRetries });
-    const entry = backlogEntry(id);
-    const job = jobView(JOB_KINDS.backlog.kind, id);
-    const running = Boolean(entry && entry.status === COLLECTION_STATUS.RUNNING);
-    const paused = Boolean(entry && entry.status === COLLECTION_STATUS.PAUSED)
-      || Boolean(!entry && job && job.status === JOB_STATUS.PAUSED);
-    const status = entry ? entry.status : (job ? job.status : COLLECTION_STATUS.IDLE);
-    const statusText = entry
-      ? (running ? '运行中' : (paused ? '已暂停' : '已停止'))
-      : (job ? job.statusText : '未开始');
-    return {
-      accountId: id,
-      buckets,
-      counters: entry ? { ...entry.counters } : { done: 0, failed: 0, manual: 0, awaiting: 0, nonRetryable: 0 },
-      status,
-      statusText,
-      running,
-      paused,
-      pauseReasonText: job ? job.pauseReasonText : '',
-      resumeHint: job ? job.resumeHint : '',
-      message: entry ? String(entry.message || '') : '',
+    const buckets = backlogBuckets(catalog.listLocal(id), { maxRetries: backlogMaxRetries });
+    return buildBacklogView({
+      id, buckets,
+      entry: backlogEntry(id),
+      job: jobView(JOB_KINDS.backlog.kind, id),
       intervalMs: backlogIntervalMs,
       idlePollMs: backlogIdlePollMs,
       maxRetries: backlogMaxRetries,
-      kinds: Object.entries(BACKLOG_KIND_TEXT).map(([value, label]) => ({ value, label })),
-    };
+    });
   }
 
   /** 开始自动补上架：显式启动的后台任务（不学「默认开着一直跑」）。 */
