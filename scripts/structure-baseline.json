@@ -29,7 +29,7 @@
     "catalog-service.mjs": 256,
     "collection-service.mjs": 176,
     "comment-service.mjs": 107,
-    "rebatch-service.mjs": 296,
+    "rebatch-service.mjs": 303,
     "rotation-service.mjs": 148,
     "services/backlog.mjs": 394,
     "services/cart.mjs": 408,

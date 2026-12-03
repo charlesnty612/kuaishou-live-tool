@@ -320,4 +320,33 @@ await testAsync('P2-5 真实写车一步后 step 推进；触到 hardStepCap 即
   equal(client.calls.writes.length, writesBefore, 'hard_cap 后不再发写车请求');
 });
 
+// ---------------------------------------------------------------------------
+// P0-7：降额等待中收到停止信号 —— 本批 ADD 尚未发出，不能推进游标/记失败
+// ---------------------------------------------------------------------------
+await testAsync('P0-7 降额等待中暂停：addCursor 不推进、failed 不增、不再发写', async () => {
+  const evict = ids(100, 10);
+  const add = ids(200, 10);
+  const cart = evict.slice();
+  const capacity = { ok: true, value: { error_msg: CAPACITY_TEXT } };
+  let stopped = false;
+  const client = makeClient({
+    initialCart: cart,
+    // REMOVE 成功；首发 ADD 撞容量满（明确拒绝，未落地）；停止后不得再发降额重试。
+    writes: [undefined, capacity],
+  });
+  const cursor = cursorFor(evict, add, cart);
+  cursor.batchIntervalMs = 100; // 让重试进入 waitSlice，才能观察到停止信号
+  const out = await runRebatchStep({
+    client, liveStreamId: 9001, cursor,
+    sleep: async () => { stopped = true; },
+    isStopped: () => stopped,
+  });
+  equal(out.action, 'stopped');
+  equal(out.stopReason, 'user');
+  equal(out.cursor.addCursor, 0, 'ADD 未发出就推进游标，恢复时会漏掉这一批');
+  equal(out.cursor.failed.length, 0, '用户暂停不是写入失败，不该记入 failed');
+  const adds = client.calls.writes.filter((w) => w.opType === 'ADD');
+  equal(adds.length, 1, '停止后不得再发降额重试写');
+});
+
 summary();

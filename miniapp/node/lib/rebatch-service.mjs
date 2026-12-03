@@ -256,6 +256,13 @@ export async function runRebatchStep({
   }
 
   if (mustStop) {
+    if (mustStop.reason === 'user') {
+      // P0-7：降额等待中用户暂停/停止，本批 ADD 尚未发出（首发被平台明确拒绝
+      // 容量满，没有落地）。既不推进游标也不记失败，留给恢复时重新对账再发。
+      // 否则恢复会漏掉这一批，且界面把「用户暂停」误报成写入失败。
+      log('rebatch_stopped', mustStop.text, { reason: 'user' });
+      return finish(stoppedAt('user', mustStop.text));
+    }
     // 上车批已尝试（无论成功与否）：移出「待处理」，避免同一批既算失败又算剩余。
     addCursor += step.adBatch.length;
     failed.push(failureOf({
