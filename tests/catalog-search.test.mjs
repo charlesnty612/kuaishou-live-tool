@@ -140,6 +140,22 @@ await testAsync('导入：月销量为 0 的跳过，并给出可读原因', asy
   assert(r.value.failures[0].reason.includes('月销量'), r.value.failures[0].reason);
 });
 
+await testAsync('导入：平台没给月销字段（normalizeItem 落成空串）时放行', async () => {
+  const client = importFake({ byId: { 444444: { soldCountThirtyDays: undefined } } });
+  const r = await importByVerification({ client, ids: ['444444'], ...importBase });
+  equal(r.value.success, ['444444']);
+  assert(!r.value.zeroSales || r.value.zeroSales.length === 0, '不该进 zeroSales');
+});
+
+await testAsync('导入：显式 0 与 "-" 仍被拦下', async () => {
+  const c0 = importFake({ byId: { 555555: { soldCountThirtyDays: '0' } } });
+  const r0 = await importByVerification({ client: c0, ids: ['555555'], ...importBase });
+  equal(r0.value.zeroSales, ['555555']);
+  const cd = importFake({ byId: { 666666: { soldCountThirtyDays: '-' } } });
+  const rd = await importByVerification({ client: cd, ids: ['666666'], ...importBase });
+  equal(rd.value.zeroSales, ['666666']);
+});
+
 await testAsync('导入：平台没匹配到该 ID → 无效 + 可读原因', async () => {
   const client = importFake({ byId: {} });
   const r = await importByVerification({ client, ids: ['333333'], ...importBase });

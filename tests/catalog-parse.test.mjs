@@ -136,8 +136,25 @@ test('soldGate：缺键是数据缺口（放行），不是零销量', () => {
 test('soldGate：平台占位符 "-" 按 0 处理，门槛 1 时拦下', () => {
   equal(soldGate({ soldCount: '-' }).ok, false);
   equal(soldGate({ soldCount: '0' }).ok, false);
-  equal(soldGate({ soldCount: '' }).ok, false);
+  // T2（方案允许修订）：空串是「缺数据」，不是「销量为 0」——见下方全形态用例。
+  equal(soldGate({ soldCount: '' }), { ok: true, reason: 'missing' });
   equal(soldGate({ soldCount: '3' }).ok, true);
+});
+
+test('soldGate：缺失/空串/空白/null/undefined 都是数据缺口（放行），显式 0 与 - 仍拦下', () => {
+  const missing = { ok: true, reason: 'missing' };
+  equal(soldGate({}), missing);
+  equal(soldGate({ title: 'x' }), missing);
+  equal(soldGate({ soldCount: '' }), missing);
+  equal(soldGate({ soldCount: '   ' }), missing);
+  equal(soldGate({ soldCount: null }), missing);
+  equal(soldGate({ soldCount: undefined }), missing);
+  equal(soldGate(normalizeItem({ relItemId: 1 })), missing, 'normalizeItem 把缺字段落成空串，仍须放行');
+  equal(soldGate({ soldCount: '-' }).ok, false);
+  equal(soldGate({ soldCount: '0' }).ok, false);
+  equal(soldGate({ soldCount: 0 }).ok, false);
+  equal(soldGate({ soldCount: '3' }).ok, true);
+  equal(soldGate({ soldCount: '3' }, 5).ok, false, '门槛可调');
 });
 
 test('filterItems：一个条件都没设时不做任何解析（占位符商品保留）', () => {

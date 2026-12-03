@@ -170,4 +170,60 @@ await testAsync('搜索补货一步一写：写成功后记入本地库', async 
   equal(out.writeCalls, 1);
 });
 
+await testAsync('积压行月销量空串是数据缺口：照常上架，不移出队列', async () => {
+  const writes = [];
+  const marked = [];
+  const out = await runStockStep({
+    client: shelfClient(), cursor: emptyStockCursor({ need: 2 }), minSold: 1,
+    rows: [{ relItemId: '10', distributeItemId: 'd10', soldCount: '', shelvedAt: 0, shelfFails: 0 }],
+    deps: {
+      applyShelf: async (p) => { writes.push(p.relItemId); return { writeCalls: 1, state: 'success' }; },
+      markResult: async (id, v) => marked.push([id, v]),
+    },
+    sleep: async () => {},
+  });
+  equal(out.action, 'backlog');
+  equal(writes, ['10']);
+  assert(marked.length === 0 || marked[0][1].fatal === false, '缺数据的行不能被移出队列（fatal 必须为 false）');
+});
+
+await testAsync('积压行显式 0 月销量仍移出队列（门槛 1）', async () => {
+  const marked = [];
+  let wrote = 0;
+  const out = await runStockStep({
+    client: shelfClient(), cursor: emptyStockCursor({ need: 2 }), minSold: 1,
+    rows: [{ relItemId: '10', distributeItemId: 'd10', soldCount: '0', shelvedAt: 0, shelfFails: 0 }],
+    deps: {
+      applyShelf: async () => { wrote += 1; },
+      markResult: async (id, v) => marked.push([id, v]),
+    },
+    sleep: async () => {},
+  });
+  equal(out.action, 'skipped');
+  equal(wrote, 0);
+  assert(marked[0][1].fatal === true);
+});
+
+await testAsync('搜索项月销量空串是数据缺口：照常上架', async () => {
+  const writes = [];
+  const client = {
+    async searchItems() {
+      return { ok: true, value: { result: 1, data: { itemList: [
+        { relItemId: '77', distributeItemId: 'd77', itemTitle: '新品', zkFinalPrice: '9', soldCountThirtyDays: '' },
+      ] } } };
+    },
+  };
+  const out = await runStockStep({
+    client, cursor: emptyStockCursor({ need: 2, keyword: '新品' }), rows: [], minSold: 1,
+    deps: {
+      applyShelf: async (p) => { writes.push(p.relItemId); return { writeCalls: 1, state: 'success' }; },
+      ensureLocal: async () => {},
+      localIds: [],
+    },
+    sleep: async () => {},
+  });
+  equal(out.action, 'search');
+  equal(writes, ['77']);
+});
+
 summary();

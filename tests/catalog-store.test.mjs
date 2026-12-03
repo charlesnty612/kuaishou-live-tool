@@ -56,6 +56,26 @@ await testAsync('入库：缺销量字段是数据缺口，放行', async () => 
   equal((await store.addLocal(ACC, it)).added, true);
 });
 
+await testAsync('入库：空串月销量是数据缺口，不是 0 销量', async () => {
+  const { store } = await open('empty-sales');
+  const r = await store.addLocal(ACC, item({ soldCount: '' }));
+  equal(r, { added: true, reason: 'ok' });
+  equal(store.listLocal(ACC).length, 1);
+});
+
+await testAsync('入库：null / 空白月销量同样放行', async () => {
+  const { store } = await open('null-sales');
+  equal((await store.addLocal(ACC, item({ soldCount: null }))).reason, 'ok');
+  equal((await store.addLocal(ACC, item({ relItemId: '1002', soldCount: '   ' }))).reason, 'ok');
+});
+
+await testAsync('批量入库：空串/null 月销量进 added，不进 zeroSales', async () => {
+  const { store } = await open('empty-sales-many');
+  const out = await store.addLocalMany(ACC, [item({ soldCount: '' }), item({ relItemId: '1002', soldCount: null })]);
+  equal(out.added, ['1001', '1002']);
+  equal(out.zeroSales, []);
+});
+
 await testAsync('入库：没有 relItemId 视为无效，不写脏数据', async () => {
   const { store } = await open('no-id');
   equal((await store.addLocal(ACC, { title: 'x' })).reason, 'invalid');

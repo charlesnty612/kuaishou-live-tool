@@ -351,7 +351,13 @@ export function soldGate(item, minSold = MIN_SOLD_DEFAULT) {
   if (!item || typeof item !== 'object' || !('soldCount' in item)) {
     return { ok: true, reason: 'missing' };
   }
-  const sold = parseSoldCount(item.soldCount);
+  const raw = item.soldCount;
+  // 字段在但值为空 = 平台没给数据（normalizeItem 把缺字段落成 ''）。
+  // 这是数据缺口，不是「销量为 0」——按 0 拦会把整个存量库废掉。
+  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+    return { ok: true, reason: 'missing' };
+  }
+  const sold = parseSoldCount(raw);
   return sold >= threshold ? { ok: true, reason: 'ok' } : { ok: false, reason: 'below' };
 }
 

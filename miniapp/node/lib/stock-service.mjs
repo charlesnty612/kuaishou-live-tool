@@ -109,7 +109,7 @@ export async function runStockStep({
         message: '积压「' + rel + '」缺少分销商品 ID，已移出自动队列（重试也不可能成功）',
       });
     }
-    const gate = soldGate({ soldCount: row.soldCount }, minSold);
+    const gate = soldGate(row, minSold);
     if (!gate.ok) {
       // 零销量不上货架：把该行记一次失败移出队列，否则每一步都会重新挑到它。
       next.skipped += 1;
@@ -277,7 +277,7 @@ export async function runStockStep({
   const dist = String(picked.distributeItemId || '').trim();
   next.pageItems = next.pageItems.filter((x) => String((x && x.relItemId) || '') !== rel);
   next.tried.push(rel);
-  const gate = soldGate({ soldCount: picked.soldCount }, minSold);
+  const gate = soldGate(picked, minSold);
   if (!gate.ok) {
     next.skipped += 1;
     return finish({

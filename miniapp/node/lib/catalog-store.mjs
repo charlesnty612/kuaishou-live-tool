@@ -47,8 +47,12 @@ function fieldText(item, camel, platformKey) {
 /** 月销量取值：两种键名都认；两个都没有才算"数据缺口"。 */
 function soldOf(item) {
   if (!item || typeof item !== 'object') return { present: false, value: '' };
-  if ('soldCount' in item) return { present: true, value: item.soldCount };
-  if ('soldCountThirtyDays' in item) return { present: true, value: item.soldCountThirtyDays };
+  for (const key of ['soldCount', 'soldCountThirtyDays']) {
+    if (!(key in item)) continue;
+    const v = item[key];
+    if (v === null || v === undefined || (typeof v === 'string' && v.trim() === '')) continue;
+    return { present: true, value: v };
+  }
   return { present: false, value: '' };
 }
 
