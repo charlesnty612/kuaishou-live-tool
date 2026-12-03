@@ -51,6 +51,7 @@ export async function runStockStep({
     seen: [...(cursor.seen || [])],
     tried: [...(cursor.tried || [])],
     pageItems: [...(cursor.pageItems || [])],
+    pageExhausted: Boolean(cursor.pageExhausted),
     shelved: num(cursor.shelved),
     skipped: num(cursor.skipped),
     failed: num(cursor.failed),
@@ -204,9 +205,27 @@ export async function runStockStep({
     if (found.item) { picked = found.item; break; }
     // 本页用尽：清空缓冲，翻下一页（翻页前节流；第 1 页不等）。
     next.pageItems = [];
+    // 短页到底：上一页已是最后一页且页内商品已消费完毕，直接 idle 重置，别从第 1 页空打。
+    if (next.pageExhausted) {
+      next.pageNo = 0;
+      next.pcursor = 0;
+      next.pageExhausted = false;
+      next.idleRounds += 1;
+      const wait = idleBackoffMs({ idleRounds: next.idleRounds, baseMs: cfg.intervalMs });
+      return finish({
+        action: 'idle', phase: next.phase, stop: false, waitMs: wait,
+        lastStep: STOCK_STEP.EMPTY,
+        lastDetail: '关键词「' + next.keyword + '」短页商品已看完，本词搜到底',
+        message: '关键词「' + next.keyword + '」搜到底，' + Math.round(wait / 1000) + ' 秒后重搜（连续空转 ' + next.idleRounds + ' 次）',
+      });
+    }
     if (next.pageNo >= cfg.maxPages) {
       next.pageNoNew += 1;
       next.idleRounds += 1;
+      // 上限退避后必须能从第 1 页重搜，否则 pageNo 永远卡在上限 -> 每拍直接 idle。
+      next.pageNo = 0;
+      next.pcursor = 0;
+      next.pageExhausted = false;
       const wait = idleBackoffMs({ idleRounds: next.idleRounds, baseMs: cfg.intervalMs });
       return finish({
         action: 'idle', phase: next.phase, stop: false, waitMs: wait,
@@ -252,6 +271,7 @@ export async function runStockStep({
       const kind = classifyResponse(res.value);
       next.pageNo = 0;
       next.pcursor = 0;
+      next.pageExhausted = false;
       next.pageItems = [];
       next.idleRounds += 1;
       const wait = idleBackoffMs({ idleRounds: next.idleRounds, baseMs: cfg.intervalMs });
@@ -265,10 +285,12 @@ export async function runStockStep({
     }
     next.pageItems = items;
     if (items.length < pageSize) {
-      // 短页 = 最后一页；本页挑完后再搜就要从头开始。
+      // 短页 = 最后一页；本页挑完后直接 idle，不再从第 1 页空打。
       next.pcursor = 0;
+      next.pageExhausted = true;
     } else {
       next.pcursor += items.length;
+      next.pageExhausted = false;
     }
   }
   if (pagesFetched) next.idleRounds = 0;

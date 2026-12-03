@@ -27,7 +27,7 @@
     "services/rotation.mjs": 377,
     "services/stock.mjs": 390,
     "shelf-service.mjs": 129,
-    "stock-service.mjs": 351,
+    "stock-service.mjs": 373,
     "services/accounts.mjs": 590,
     "services/lifecycle.mjs": 179,
     "services/jobs.mjs": 39

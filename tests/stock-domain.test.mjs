@@ -226,4 +226,64 @@ await testAsync('搜索项月销量空串是数据缺口：照常上架', async 
   equal(writes, ['77']);
 });
 
+// ---------------------------------------------------------------------------
+// P1-3 备货短页状态机：短页到底后 idle 重置页号，不许永久卡在页数上限。
+// ---------------------------------------------------------------------------
+const shortPageClient = (calls) => ({
+  async searchItems(payload) {
+    calls.push(payload);
+    return { ok: true, value: { result: 1, data: { itemList: [
+      { relItemId: '1', distributeItemId: 'd1', itemTitle: 'A', zkFinalPrice: '9', soldCountThirtyDays: '9' },
+      { relItemId: '2', distributeItemId: 'd2', itemTitle: 'B', zkFinalPrice: '9', soldCountThirtyDays: '9' },
+    ] } } };
+  },
+});
+
+test('空游标带 pageExhausted:false（短页到底标记）', () => {
+  equal(emptyStockCursor().pageExhausted, false);
+});
+
+await testAsync('备货短页：本页挑完后 idle 并重置页号，不空打到页数上限', async () => {
+  const calls = [];
+  const client = shortPageClient(calls);
+  const deps = {
+    applyShelf: async () => ({ writeCalls: 1, state: 'success' }),
+    ensureLocal: async () => {}, localIds: [],
+  };
+  let cursor = emptyStockCursor({ need: 5, keyword: '短页', maxPages: 3 });
+  const o1 = await runStockStep({ client, cursor, rows: [], deps, sleep: async () => {} });
+  equal(o1.action, 'search');
+  cursor = o1.cursor;
+  const o2 = await runStockStep({ client, cursor, rows: [], deps, sleep: async () => {} });
+  equal(o2.action, 'search');
+  cursor = o2.cursor;
+  const searchesBefore = calls.length;
+  const o3 = await runStockStep({ client, cursor, rows: [], deps, sleep: async () => {} });
+  equal(o3.action, 'idle', '本页耗尽后应进 idle，不是继续翻页');
+  equal(calls.length, searchesBefore, 'idle 那一拍不该额外空打搜索');
+  equal(o3.cursor.pageNo, 0, 'idle 后页号归零');
+  equal(o3.cursor.pcursor, 0);
+  equal(o3.cursor.idleRounds, 1);
+});
+
+await testAsync('备货到页数上限进 idle 后重置页号，下一拍重新从第 1 页搜', async () => {
+  const calls = [];
+  const client = shortPageClient(calls);
+  const deps = {
+    applyShelf: async () => ({ writeCalls: 1, state: 'success' }),
+    ensureLocal: async () => {}, localIds: [],
+  };
+  const cursor = emptyStockCursor({ need: 5, keyword: '上限', maxPages: 2 });
+  cursor.pageNo = 2;      // 已到上限
+  cursor.pcursor = 40;
+  cursor.seen = ['1', '2']; // 返回结果都见过，会走到页数上限分支
+  const o = await runStockStep({ client, cursor, rows: [], deps, sleep: async () => {} });
+  equal(o.action, 'idle');
+  equal(o.cursor.pageNo, 0, '到上限后必须重置页号，否则永久 idle');
+  equal(o.cursor.pcursor, 0);
+  const before = calls.length;
+  await runStockStep({ client, cursor: o.cursor, rows: [], deps, sleep: async () => {} });
+  assert(calls.length > before, '重置后下一拍必须重新发搜索请求');
+});
+
 summary();

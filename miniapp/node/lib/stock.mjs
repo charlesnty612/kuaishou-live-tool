@@ -236,6 +236,7 @@ export function emptyStockCursor({
     pageItems: [],
     pageNo: 0,
     pcursor: 0,
+    pageExhausted: false,
     pageNoNew: 0,
     idleRounds: 0,
     phase: 'idle',
