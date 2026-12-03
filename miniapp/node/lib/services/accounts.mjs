@@ -13,11 +13,9 @@ import { SYSTEM_ACCOUNT_ID, maskAccountLabel } from '../privacy.mjs';
 import { detectLiveStreamId } from '../cart-service.mjs';
 import { maskLiveStreamId, normalizeLiveStreamId } from '../cart.mjs';
 import { JOB_STATUS, JOB_KINDS } from '../jobs.mjs';
-import {
-  buildFollowMeta, buildCartMeta, buildCatalogMeta, buildLimits,
-} from '../shared/snapshot-meta.mjs';
 import { createHaltAccountJobs } from '../shared/halt-jobs.mjs';
 import { forgetInactiveClients } from '../shared/comment-sender.mjs';
+import { buildAccountsSnapshot } from '../shared/accounts-snapshot.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -92,70 +90,13 @@ export function createAccountsService(deps) {
   }
 
   function snapshot() {
-    const state = getState();
-    return {
-      version: 1,
-      accounts: state.accounts.map((a) => toAccountView(a, stats.snapshot(a.id))),
-      running: locks.snapshot().map((r) => ({ ...r, account: maskAccountLabel(r.accountId) })),
-      tasks: state.tasks.slice(-12).reverse(),
-      auth: authorizer.status(),
-      sessionInvalid: sessionInvalidList(),
-      totals: aggregateStats(),
-      lastError: getLastError(),
-      // 选品控件所需的常量由服务端下发：界面不自己抄一份类目/属性表，
-      // 否则协议一改就要同时改两处，且一定会漏。
-      live: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, liveView(a.id)]))
-        : {},
-      // 轮换视图与 live 同形：按账号下发，界面不需要自己拼状态。
-      rotation: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, rotationView(a.id)]))
-        : {},
-      // 采集与补上架：同样按账号下发；界面不做任何「推导状态」，只照画。
-      collection: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, collectionView(a.id)]))
-        : {},
-      backlog: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, backlogView(a.id)]))
-        : {},
-      // 整批换车与备货：同样按账号下发，界面不做任何「推导状态」，只照画。
-      rebatch: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, rebatchView(a.id)]))
-        : {},
-      stock: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, stockView(a.id)]))
-        : {},
-      // 跟播（F 组）：自身画像/关键词回复库/弹幕监听/场控，按账号下发，界面照画。
-      replyKeywords: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, replyStore.snapshot(a.id).keywordReplies]))
-        : {},
-      fieldMsgs: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, replyStore.snapshot(a.id).fieldMsgs]))
-        : {},
-      danmaku: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, danmakuView(a.id)]))
-        : {},
-      fieldControl: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, fieldControlView(a.id)]))
-        : {},
-      followMeta: buildFollowMeta(),
-      // 谁在负责上架（备货 / 自动补上架 / 都没有）：两条线共用同一个写动作，界面必须能看见。
-      shelfOwner: state.accounts.length
-        ? Object.fromEntries(state.accounts.map((a) => [a.id, shelfOwnerView(a.id)]))
-        : {},
-      // 采集的参数表与上限由服务端下发：界面不自己抄一份预订/档位/节奏，
-      // 否则协议一改就要同时改两处，且一定会漏。
-      collectionMeta: collectionMeta(),
-      backlogMeta: backlogMeta(),
-      rebatchMeta: rebatchMeta(),
-      stockMeta: stockMeta(),
-      // 长驻任务的现状（含暂停原因与「从哪继续」）：界面直接照画，不自己猜。
-      jobs: jobViews().map((v) => ({ ...v, account: maskAccountLabel(v.accountId) })),
-      cartMeta: buildCartMeta(),
-      catalogMeta: buildCatalogMeta(),
-      limits: buildLimits({ checkTimeoutMs: checker.timeoutMs, logRetentionRows: logs.retentionRows }),
-      startedAt: state.startedAt || null,
-    };
+    return buildAccountsSnapshot({
+      state: getState(), stats, locks, authorizer, checker, logs, replyStore,
+      getLastError, sessionInvalidList, aggregateStats,
+      liveView, rotationView, collectionView, backlogView, rebatchView, stockView,
+      danmakuView, fieldControlView, shelfOwnerView,
+      collectionMeta, backlogMeta, rebatchMeta, stockMeta, jobViews,
+    });
   }
 
   async function accountView(accountId) {
