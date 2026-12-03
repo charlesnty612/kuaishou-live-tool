@@ -307,6 +307,9 @@ html, body {
 .danmaku-list li .dm-text { color: var(--text, #e8ecf7); }
 .danmaku-list li .dm-self { color: var(--muted, #8a93ad); font-style: italic; }
 .danmaku-list li .dm-reply { color: #57d9a3; }
+/* 待确认/中止/失败要能一眼和「已回复」分开（P0-16）。 */
+.danmaku-list li .dm-reply-warn { color: var(--warn, #f7b955); }
+.danmaku-list li .dm-reply-bad { color: var(--bad, #ff6b6b); }
 .danmaku-list li .dm-time { color: var(--muted, #8a93ad); font-size: 11px; }
 @media (max-width: 900px) { .follow-grid { grid-template-columns: 1fr; } }
 

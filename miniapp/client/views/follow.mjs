@@ -39,6 +39,16 @@ function dmStatusPill(view) {
     : '';
 }
 
+// 自动回复的结果四态（sent / needs_confirm / rejected / aborted）：标签必须按 state 如实显示，
+// 「有记录」不等于「已发出」——把待确认与失败都标成已回复，会让人以为这条回过了。
+function replyMark(r) {
+  const st = r && r.state;
+  if (st === 'sent') return { text: '已回复', cls: '' };
+  if (st === 'needs_confirm') return { text: '待确认', cls: ' dm-reply-warn' };
+  if (st === 'aborted') return { text: '回复中止', cls: ' dm-reply-warn' };
+  return { text: '回复失败', cls: ' dm-reply-bad' };
+}
+
 function renderDanmaku(data) {
   const view = (data.danmaku || {})[followAccount()] || null;
   dmStatusPill(view);
@@ -49,15 +59,16 @@ function renderDanmaku(data) {
   if (!comments.length) {
     list.innerHTML = '<li class="muted">暂无弹幕。开启监听后这里会滚动显示。</li>';
   } else {
-    const selfIds = new Set();
     list.innerHTML = comments.slice().reverse().map((c) => {
       const cid = String(c && c.commentId || '');
       const user = escapeHtml(c && c.fromUserName || c && c.fromUserId || '观众');
       const text = escapeHtml(c && c.commentContent || '');
-      const isReply = replies.some((r) => r && String(r.comment && r.comment.commentId) === cid);
-      const cls = (cid === follow.selectedCommentId ? ' selected' : '') + (isReply ? ' dm-reply' : '');
+      const reply = replies.find((r) => r && String(r.comment && r.comment.commentId) === cid) || null;
+      const mark = reply ? replyMark(reply) : null;
+      const cls = (cid === follow.selectedCommentId ? ' selected' : '') + (mark ? ' dm-reply' : '');
       return '<li class="' + cls + '" data-cid="' + escapeHtml(cid) + '"><span class="dm-user">@' + user
-        + '</span><span class="dm-text">' + text + '</span>' + (isReply ? '<span class="dm-reply">已回复</span>' : '') + '</li>';
+        + '</span><span class="dm-text">' + text + '</span>'
+        + (mark ? '<span class="dm-reply' + mark.cls + '">' + mark.text + '</span>' : '') + '</li>';
     }).join('');
   }
 }
@@ -219,10 +230,33 @@ function manualReply() {
   const content = $('manual-reply-text').value.trim();
   if (!commentId) { toast('先选中一条弹幕', 'bad'); return Promise.resolve(null); }
   if (!content) { toast('回复内容不能为空', 'bad'); return Promise.resolve(null); }
-  return followAction('/api/follow/reply/manual', { commentId, content }, '手动回复已发送').then((r) => {
-    if (r) { $('manual-reply-text').value = ''; $('manual-note').textContent = r.state === 'needs_confirm' ? '结果未知，待人工确认（未重发）' : '已发送'; }
-    return r;
-  });
+  // P0-16：手动回复是非幂等写，必须按四态如实展示；只有确认发出才清空输入，失败保留原文便于改词重试。
+  return (async () => {
+    const note = $('manual-note');
+    try {
+      const r = await api('/api/follow/reply/manual', { method: 'POST', body: { accountId: followAccount(), commentId, content } });
+      if (r.state === 'sent') {
+        toast('手动回复已发送', 'ok');
+        $('manual-reply-text').value = '';
+        note.textContent = '已发送';
+      } else if (r.state === 'needs_confirm') {
+        toast('结果未知，待人工确认（未重发）', 'bad');
+        note.textContent = '结果未知：这条可能已发出，请先到直播间核对，不要直接重发';
+      } else if (r.state === 'aborted') {
+        toast('回复已中止：' + String(r.message || '未发出'), 'bad');
+        note.textContent = '未发出：' + String(r.message || '已中止');
+      } else {
+        toast('回复失败：' + String(r.message || '平台拒绝'), 'bad');
+        note.textContent = '回复失败：' + String(r.message || '平台拒绝');
+      }
+      await loadState();
+      return r;
+    } catch (e) {
+      toast(e.message, 'bad');
+      note.textContent = '回复失败：' + e.message;
+      return null;
+    }
+  })();
 }
 
 function bindFollow() {
