@@ -52,3 +52,110 @@ async function loadLogs() {
   }
 }
 
+
+// SSE 事件分派：每条推送只动它该动的那一块，避免整页重拉把用户正在输入的框刷掉。
+// 断线状态由调用方持有（sseBroken），这里只负责「收到一条消息时怎么处理」。
+function handleEventMessage(ev) {
+  let msg = null;
+  try { msg = JSON.parse(ev.data); } catch { return; }
+  if (!msg) return;
+  if (msg.type === 'state' && msg.payload) render(msg.payload);
+  if (msg.type === 'auth') {
+    const phase = msg.payload && msg.payload.phase;
+    if (phase === 'waiting_scan') {
+      $('auth-panel').classList.remove('hidden');
+      $('auth-progress').textContent = (msg.payload.hits || 0) + '/' + (msg.payload.required || 3) + ' 个关键 cookie';
+    }
+    if (phase === 'authorized') $('auth-progress').textContent = '已读取登录态，正在保存…';
+  }
+  if (msg.type === 'catalog-progress' && msg.payload) {
+    $('import-status').textContent = msg.payload.message || '';
+  }
+  if (msg.type === 'session-invalid') {
+    toast('账号登录态已失效，相关任务已停止', 'bad');
+    void loadState();
+  }
+  if (msg.type === 'rotation' && msg.payload && msg.payload.accountId) {
+    // 轮换每拍都会推一次：只更新那一格状态再重画，不整页拉 /api/state。
+    if (state.data) {
+      state.data.rotation = state.data.rotation || {};
+      state.data.rotation[msg.payload.accountId] = msg.payload.view || null;
+    }
+    renderRotation();
+  }
+  if (msg.type === 'rebatch' && msg.payload && msg.payload.accountId) {
+    // 换车每拍推一次（一拍 = 一对下车/上车）：只替换那一格，避免整页重拉。
+    if (state.data) {
+      state.data.rebatch = state.data.rebatch || {};
+      state.data.rebatch[msg.payload.accountId] = msg.payload.view || null;
+    }
+    renderRebatch();
+  }
+  if (msg.type === 'stock' && msg.payload && msg.payload.accountId) {
+    if (state.data) {
+      state.data.stock = state.data.stock || {};
+      state.data.stock[msg.payload.accountId] = msg.payload.view || null;
+      state.data.shelfOwner = state.data.shelfOwner || {};
+      const v = msg.payload.view;
+      if (v) state.data.shelfOwner[msg.payload.accountId] = { accountId: msg.payload.accountId, owner: v.owner, text: v.ownerText };
+    }
+    renderStock();
+  }
+  if (msg.type === 'collection' && msg.payload && msg.payload.accountId) {
+    // 采集每拍推一次：只替换那一格，避免整页重拉（每拍都会发生，重拉会把输入框刷掉）。
+    if (state.data) {
+      state.data.collection = state.data.collection || {};
+      state.data.collection[msg.payload.accountId] = msg.payload.view || null;
+      if (msg.payload.view && msg.payload.view.backlog) {
+        state.data.backlog = state.data.backlog || {};
+        state.data.backlog[msg.payload.accountId] = msg.payload.view.backlog;
+      }
+    }
+    renderCollection(state.data || {});
+  }
+  if (msg.type === 'backlog' && msg.payload && msg.payload.accountId) {
+    if (state.data) {
+      state.data.backlog = state.data.backlog || {};
+      state.data.backlog[msg.payload.accountId] = msg.payload.view || null;
+    }
+    renderCollection(state.data || {});
+  }
+  if (msg.type === 'danmaku' && msg.payload && msg.payload.accountId) {
+    // 弹幕/自动回复每拍都会推：只替换那一格，不整页重拉（重拉会把输入框刷掉）。
+    if (state.data) {
+      state.data.danmaku = state.data.danmaku || {};
+      const v = msg.payload.view;
+      if (v) state.data.danmaku[msg.payload.accountId] = v;
+    }
+    renderDanmaku(state.data || {});
+  }
+  if (msg.type === 'fieldControl' && msg.payload && msg.payload.accountId) {
+    if (state.data) {
+      state.data.fieldControl = state.data.fieldControl || {};
+      const v = msg.payload.view;
+      if (v) state.data.fieldControl[msg.payload.accountId] = v;
+    }
+    renderFieldControl(state.data || {});
+  }
+  if (msg.type === 'reply' && msg.payload && msg.payload.accountId) {
+    // 关键词/文案变更：重拉状态（数据小，且要保证表格与库一致）。
+    void loadState();
+  }
+  if (msg.type === 'jobs' && Array.isArray(msg.payload)) {
+    // 长驻任务台账变了：只重画任务区，不整页重拉（会把输入框刷掉）。
+    if (state.data) state.data.jobs = msg.payload;
+    renderJobs(state.data || { jobs: msg.payload });
+  }
+  if (msg.type === 'accounts') void loadState();
+}
+
+// 建立事件流：首次连接不追平（不刷屏），断过之后的第一次重连补拉一次全页状态。
+function startEventStream() {
+  let sseBroken = false;
+  try {
+    const es = new EventSource('/api/events');
+    es.onmessage = (ev) => handleEventMessage(ev);
+    es.onerror = () => { sseBroken = true; setConn(false, '事件流中断'); };
+    es.onopen = () => { setConn(true, '服务正常'); if (sseBroken) { sseBroken = false; void loadState(); } };
+  } catch { /* 事件流不可用时仍可手动刷新 */ }
+}
