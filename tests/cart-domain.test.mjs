@@ -626,6 +626,56 @@ await testAsync('C12 结算：刚上车未讲解的商品默认豁免，讲过�
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// P1-2 文案：豁免件数必须让用户看得见（后端两处 message）。
+// 既有用例只断言 removed / plan.exempt，看不到「界面不提示」，这里钉死整句。
+// ---------------------------------------------------------------------------
+await testAsync('P1-2 文案：试运行结算在有豁免件时点名豁免件数', async () => {
+  const zeroCar = ok({ data: { commodityCardList: cards([101], { 101: 0 }) } });
+  const client = makeClient({
+    onsale: [ok({ data: { commodityCardList: [] } }), zeroCar],
+    waitOnSale: ok({ data: { liveStreamId: 9001 } }),
+    modify: ok({ result: 1 }),
+    start: ok({ result: 1 }),
+  });
+  const d = await makeDomain(path.join(t.dir, 'settle-exempt-dryrun-msg'), client);
+  const acc = await seedAccount(d);
+  await seedItems(d, acc, ['101']);
+  const added = await d.addToCart({ accountId: acc, ids: ['101'] });
+  assert(added.ok, JSON.stringify(added.error));
+
+  const r = await d.settleCart({ accountId: acc, dryRun: true });
+  assert(r.ok, JSON.stringify(r.error));
+  equal(r.value.plan.exempt, [101], '试运行也要把被豁免的 0 成交 ID 收进 plan.exempt');
+  equal(r.value.message,
+    '试运行：将升级 0 件、清下车 0 件、豁免 1 件（刚上车尚未讲解）（未做任何写操作）');
+  equal(client.calls.modify.length, 1, '试运行不许发写（modify 只有上车那一次）');
+  await d.dispose();
+});
+
+await testAsync('P1-2 文案：正式结算在有豁免件时点名豁免件数', async () => {
+  const zeroCar = ok({ data: { commodityCardList: cards([101], { 101: 0 }) } });
+  const client = makeClient({
+    onsale: [ok({ data: { commodityCardList: [] } }), zeroCar],
+    waitOnSale: ok({ data: { liveStreamId: 9001 } }),
+    modify: ok({ result: 1 }),
+    start: ok({ result: 1 }),
+  });
+  const d = await makeDomain(path.join(t.dir, 'settle-exempt-run-msg'), client);
+  const acc = await seedAccount(d);
+  await seedItems(d, acc, ['101']);
+  const added = await d.addToCart({ accountId: acc, ids: ['101'] });
+  assert(added.ok, JSON.stringify(added.error));
+
+  const r = await d.settleCart({ accountId: acc });
+  assert(r.ok, JSON.stringify(r.error));
+  equal(r.value.plan.exempt, [101], '正式结算同样要把被豁免的 0 成交 ID 收进 plan.exempt');
+  equal(r.value.removed, 0, '豁免件不该被清下车');
+  equal(r.value.message, '结算完成：升级固定 0 件，清下车 0 件、豁免 1 件（刚上车尚未讲解）');
+  equal(client.calls.modify.length, 1, '豁免后结算不再发写（modify 只有上车那一次）');
+  await d.dispose();
+});
+
 await testAsync('C12 结算：写车失败不谎报成功（removed 只计真正的成功）', async () => {
   const client = makeClient({
     onsale: [ok({ data: { commodityCardList: cards([101, 102], { 101: 0, 102: 0 }) } }),

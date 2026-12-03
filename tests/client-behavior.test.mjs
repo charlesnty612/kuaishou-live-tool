@@ -273,4 +273,41 @@ test('P3-3 上车确认文案写明"不可撤销的写操作"与"不会自动重
   assert(!src.includes('不可撤销的自动重试'), '旧文案"不可撤销的自动重试"仍在，与只读回查的止血逻辑矛盾');
 });
 
+// ---------------------------------------------------------------------------
+// P1-2 前端：结算摘要必须让用户看见本轮豁免件数（后端已在 message 里说，摘要括号内同步）。
+// ---------------------------------------------------------------------------
+await testAsync('P1-2 结算摘要：plan.exempt 非空时括号内追加豁免件数', async () => {
+  const env = await envWith({
+    '/api/cart/settle': () => ({
+      ok: true,
+      data: {
+        ok: true, message: '结算完成：升级固定 0 件，清下车 0 件、豁免 2 件（刚上车尚未讲解）',
+        plan: { upgrade: [], remove: [], unknown: [], exempt: [101, 102] },
+      },
+    }),
+    '/api/cart': () => ({ ok: true, data: { ok: true, items: [] } }),
+  });
+  await env.probe.settleCart(false);
+  await flush();
+  equal(env.el('cart-note').textContent,
+    '结算完成：升级固定 0 件，清下车 0 件、豁免 2 件（刚上车尚未讲解）（升级 0 / 清车 0 / 成交读不到 0 / 豁免 2）');
+});
+
+await testAsync('P1-2 结算摘要：没有豁免件时不追加豁免文案', async () => {
+  const env = await envWith({
+    '/api/cart/settle': () => ({
+      ok: true,
+      data: {
+        ok: true, dryRun: true, message: '试运行：将升级 1 件、清下车 0 件（未做任何写操作）',
+        plan: { upgrade: [101], remove: [], unknown: [], exempt: [] },
+      },
+    }),
+    '/api/cart': () => ({ ok: true, data: { ok: true, items: [] } }),
+  });
+  await env.probe.settleCart(true);
+  await flush();
+  equal(env.el('cart-note').textContent,
+    '试运行：将升级 1 件、清下车 0 件（未做任何写操作）（升级 1 / 清车 0 / 成交读不到 0）');
+});
+
 summary();

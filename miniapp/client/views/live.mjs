@@ -305,7 +305,8 @@ async function settleCart(dryRun) {
     const note = $('cart-note');
     note.textContent = data.message
       + (data.plan ? '（升级 ' + data.plan.upgrade.length + ' / 清车 ' + data.plan.remove.length
-        + ' / 成交读不到 ' + data.plan.unknown.length + '）' : '');
+        + ' / 成交读不到 ' + data.plan.unknown.length
+        + (data.plan.exempt && data.plan.exempt.length ? ' / 豁免 ' + data.plan.exempt.length : '') + '）' : '');
     note.classList.remove('hidden');
     toast(data.message, (data.skipped || dryRun) ? '' : 'ok');
     if (!dryRun) await fetchCart();

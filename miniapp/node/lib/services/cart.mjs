@@ -332,7 +332,8 @@ export function createCartService(deps) {
           skipped: false, dryRun: true, plan,
           count: fresh.ids.length, unknownSales: plan.unknown.length,
           message: '试运行：将升级 ' + plan.upgrade.length + ' 件、清下车 ' + plan.remove.length
-            + ' 件（未做任何写操作）',
+            + ' 件' + (plan.exempt.length > 0 ? '、豁免 ' + plan.exempt.length + ' 件（刚上车尚未讲解）' : '')
+            + '（未做任何写操作）',
           live: liveView(id),
         });
       }
@@ -385,6 +386,7 @@ export function createCartService(deps) {
         unknownSales: plan.unknown.length, plan,
         count: fresh.ids.length,
         message: '结算完成：升级固定 ' + upgraded + ' 件，清下车 ' + removed + ' 件'
+          + (plan.exempt.length > 0 ? '、豁免 ' + plan.exempt.length + ' 件（刚上车尚未讲解）' : '')
           + (plan.unknown.length ? '；' + plan.unknown.length + ' 件成交读不到已保留' : '')
           + (removeUnknown ? '；' + removeUnknown + ' 件下车结果未知（未重发）' : ''),
         cart: null, live: liveView(id),
