@@ -9,7 +9,8 @@
     "shared/offline-stop.mjs": 95,
     "shared/snapshot-meta.mjs": 75,
     "shared/danmaku-shared.mjs": 111,
-    "shared/cart-outcome.mjs": 133
+    "shared/cart-outcome.mjs": 133,
+    "shared/stock-verdict.mjs": 39
   },
   "services": {
     "backlog-service.mjs": 132,
@@ -30,7 +31,7 @@
     "services/rotation.mjs": 380,
     "services/stock.mjs": 387,
     "shelf-service.mjs": 129,
-    "stock-service.mjs": 373,
+    "stock-service.mjs": 345,
     "services/accounts.mjs": 576,
     "services/lifecycle.mjs": 179,
     "services/jobs.mjs": 39

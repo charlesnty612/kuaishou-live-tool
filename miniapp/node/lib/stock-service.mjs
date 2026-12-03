@@ -18,9 +18,24 @@ import {
   pickStockBacklogRow, stockProgress,
 } from './stock.mjs';
 import { waitSlice } from './collection-service.mjs';
+import { backlogVerdictPatch } from './shared/stock-verdict.mjs';
 
 const defaultSleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+/** 登录态失效的停线收尾：两条分支（积压 / 搜索）原本各抄一份，表达式完全一致。 */
+const sessionInvalidPatch = (detail) => ({
+  action: 'failed', stop: true, phase: 'stopped', stopReason: 'session',
+  stopText: '登录态已失效', lastStep: STOCK_STEP.FAILED, lastDetail: '登录态已失效',
+  message: '登录态已失效，备货已停线：' + String(detail || ''),
+});
+
+/** 用户停止的统一收尾（三处调用点原本各抄一份，表达式完全一致）。 */
+const userStopPatch = (cursor) => ({
+  action: 'done', stop: true, phase: 'stopped', stopReason: 'user',
+  stopText: '收到停止信号',
+  message: stockProgress({ ...cursor, phase: 'stopped', stopText: '收到停止信号' }).text,
+});
 
 /**
  * 跑一步备货。
@@ -79,12 +94,7 @@ export async function runStockStep({
   if (next.need > 0 && next.shelved >= next.need) {
     return finish({ action: 'done', stop: true, phase: 'done', message: stockProgress({ ...next, phase: 'done' }).text });
   }
-  if (isStopped()) {
-    return finish({
-      action: 'done', stop: true, phase: 'stopped', stopReason: 'user',
-      stopText: '收到停止信号', message: stockProgress({ ...next, phase: 'stopped', stopText: '收到停止信号' }).text,
-    });
-  }
+  if (isStopped()) return finish(userStopPatch(next));
   if (!applyShelf) {
     return finish({
       action: 'error', stop: true, phase: 'stopped', stopReason: 'no_deps',
@@ -137,11 +147,7 @@ export async function runStockStep({
     }
     writeCalls += num(out && out.writeCalls);
     if (out && out.sessionInvalid) {
-      return finish({
-        action: 'failed', stop: true, phase: 'stopped', stopReason: 'session',
-        stopText: '登录态已失效', lastStep: STOCK_STEP.FAILED, lastDetail: '登录态已失效',
-        message: '登录态已失效，备货已停线：' + String(out.detail || ''),
-      });
+      return finish(sessionInvalidPatch(out.detail));
     }
     const decided = classifyBacklogOutcome({
       state: out && out.state ? out.state : 'unknown',
@@ -161,32 +167,8 @@ export async function runStockStep({
       action: 'backlog', phase: next.phase, waitMs: cfg.intervalMs,
       lastDetail: String((out && out.detail) || decided.reason || ''),
     };
-    if (decided.kind === 'shelved') {
-      next.shelved += 1;
-      next.backlogPicked += 1;
-      next.consecutiveFailures = 0;
-      patch.lastStep = STOCK_STEP.BACKLOG;
-      patch.message = '积压加货架成功：' + rel + '（本批已上货架 ' + next.shelved + '/' + next.need + '）';
-    } else if (decided.kind === 'awaiting_confirm') {
-      next.consecutiveFailures += 1;
-      patch.lastStep = STOCK_STEP.UNKNOWN;
-      patch.message = '积压「' + rel + '」结果未知，未重发写请求，已标「待确认」：' + patch.lastDetail;
-    } else if (decided.kind === 'manual') {
-      next.skipped += 1;
-      next.consecutiveFailures += 1;
-      patch.lastStep = STOCK_STEP.AUTH;
-      patch.message = '积压「' + rel + '」需要你到快手侧手动上架一次完成授权（已永久跳过）';
-    } else if (decided.kind === 'non_retryable') {
-      next.failed += 1;
-      next.consecutiveFailures += 1;
-      patch.lastStep = STOCK_STEP.FAILED;
-      patch.message = '积压「' + rel + '」不再自动重试：' + decided.reason;
-    } else {
-      next.failed += 1;
-      next.consecutiveFailures += 1;
-      patch.lastStep = STOCK_STEP.FAILED;
-      patch.message = '积压「' + rel + '」加货架失败：' + patch.lastDetail;
-    }
+    // 五类结论各自的「推进计数 + 步骤标记 + 文案」是纯映射，见 backlogVerdictPatch。
+    Object.assign(patch, backlogVerdictPatch({ kind: decided.kind, rel, detail: patch.lastDetail, reason: decided.reason, next }));
     return finish(patch);
   }
 
@@ -195,10 +177,7 @@ export async function runStockStep({
   let pagesFetched = 0;
   while (!picked) {
     if (isStopped()) {
-      return finish({
-        action: 'done', stop: true, phase: 'stopped', stopReason: 'user',
-        stopText: '收到停止信号', message: stockProgress({ ...next, phase: 'stopped', stopText: '收到停止信号' }).text,
-      });
+      return finish(userStopPatch(next));
     }
     const found = nextSearchItem(next.pageItems, { seen: next.seen, localIds: Array.isArray(deps.localIds) ? deps.localIds : [] });
     next.seen = [...new Set(next.seen.concat(found.seenIds))];
@@ -237,10 +216,7 @@ export async function runStockStep({
     if (next.pageNo > 0 && cfg.pageIntervalMs > 0) {
       const okWait = await waitSlice(sleep, cfg.pageIntervalMs, isStopped);
       if (!okWait) {
-        return finish({
-          action: 'done', stop: true, phase: 'stopped', stopReason: 'user',
-          stopText: '收到停止信号', message: stockProgress({ ...next, phase: 'stopped', stopText: '收到停止信号' }).text,
-        });
+        return finish(userStopPatch(next));
       }
     }
     let res;
@@ -323,11 +299,7 @@ export async function runStockStep({
   }
   writeCalls += num(out && out.writeCalls);
   if (out && out.sessionInvalid) {
-    return finish({
-      action: 'failed', stop: true, phase: 'stopped', stopReason: 'session',
-      stopText: '登录态已失效', lastStep: STOCK_STEP.FAILED, lastDetail: '登录态已失效',
-      message: '登录态已失效，备货已停线：' + String(out.detail || ''),
-    });
+    return finish(sessionInvalidPatch(out.detail));
   }
   const state = out && out.state ? out.state : 'unknown';
   const detail = String((out && out.detail) || '').slice(0, 200);
