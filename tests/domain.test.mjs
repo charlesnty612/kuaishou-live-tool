@@ -339,5 +339,55 @@ await testAsync('P1-7 手动停线：任务停掉但账号不标失效、不写�
   await d.dispose();
 });
 
+await testAsync('P1-8 本机登录态被清空：校验失败也要广播，且 hasCookies 归零', async () => {
+  const dir = path.join(t.dir, 'check-no-cookies');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  equal(d.snapshot().accounts[0].hasCookies, true, '授权后应标为已有登录态');
+  // 只记「最后一次 accounts 广播」的载荷：校验开始时那次 checking 广播不能顶替结论。
+  const views = [];
+  const inner = d.emit;
+  d.emit = (name, payload) => { if (name === 'accounts') views.push(payload); return inner(name, payload); };
+  await new SecretStore({ dir: dirs(dir).secrets }).remove('账号_10010001');
+
+  const r = await d.services.accounts.checkAccount('账号_10010001');
+  assert(!r.ok, '没有登录态时校验必须失败');
+  equal(r.error.code, 'NO_COOKIES');
+  const acc = d.snapshot().accounts[0];
+  equal(acc.status, 'offline', '校验失败后不应还显示在线/校验中');
+  equal(acc.hasCookies, false, '登录态文件已删，界面不能还说"已有登录态"');
+  equal(acc.cookieCount, 0, 'cookieCount 应同步归零');
+  assert(views.length >= 2, '失败分支没有补发 accounts 广播（只剩开始校验那一次）');
+  const last = views[views.length - 1].find((a) => a.id === '账号_10010001');
+  equal(last.status, 'offline', '补发的广播必须带离线状态，不能还是 checking');
+  equal(last.hasCookies, false, '补发的广播必须带 hasCookies=false');
+  await d.dispose();
+});
+
+await testAsync('P1-8 网络类失败：不动 hasCookies，但仍要广播退出「校验中」', async () => {
+  const dir = path.join(t.dir, 'check-network-fail');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const views = [];
+  const inner = d.emit;
+  d.emit = (name, payload) => { if (name === 'accounts') views.push(payload); return inner(name, payload); };
+  // 平台业务失败会被 AccountChecker 归一成 ok(offline)，所以要命中的是非 NO_COOKIES
+  // 的前置失败分支：直接让 check 返回一个网络类失败。
+  const origCheck = d.checker.check;
+  d.checker.check = async () => fail(new AppError('NETWORK', '网络异常'));
+
+  const r = await d.services.accounts.checkAccount('账号_10010001');
+  d.checker.check = origCheck;
+  assert(!r.ok, '探测失败时校验应失败');
+  equal(r.error.code, 'NETWORK');
+  const acc = d.snapshot().accounts[0];
+  equal(acc.hasCookies, true, '网络失败不能把登录态说成没有（那是本地事实）');
+  assert(views.length >= 2, '失败分支没有补发 accounts 广播（只剩开始校验那一次）');
+  equal(views[views.length - 1].find((a) => a.id === '账号_10010001').status, 'offline');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

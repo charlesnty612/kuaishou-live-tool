@@ -223,10 +223,18 @@ export function createAccountsService(deps) {
       if (!isOk(res)) {
         rec.status = 'offline';
         rec.lastMessage = res.error.message;
+        // 只有「本机登录态确实没了」才复位；网络/超时失败不能顺手把 hasCookies 改成 false。
+        // hasCookies 是落盘的字段（toAccountView 不推导），所以这里必须显式写。
+        if (res.error.code === 'NO_COOKIES') {
+          rec.cookieCount = 0;
+          rec.hasCookies = false;
+        }
         rec.lastCheckedAt = now();
         rec.updatedAt = now();
         await persist();
         await log(id, 'error', 'check_failed', res.error.message);
+        // 不广播的话界面会一直停在「校验中」，还继续显示「已有登录态」。
+        emit('accounts', snapshot().accounts);
         return res;
       }
       const v = res.value;
