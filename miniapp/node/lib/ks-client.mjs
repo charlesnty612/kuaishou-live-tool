@@ -74,10 +74,13 @@ export class KsClient {
       try { this.session.jar.absorbSetCookie(res.headers); } catch { /* 会话头解析失败不影响本次响应 */ }
       return { status: res.status, headers: res.headers, body };
     } catch (e) {
+      // 外部取消与网络错误必须分开：落进 network 会让非幂等写报「平台可能已执行」，
+      // 调用方拿到那个码会去只读回查、甚至再发一次写请求。
+      const cancelled = !timedOut && (Boolean(signal?.aborted) || e?.name === 'AbortError');
       const err = new Error(timedOut
         ? '请求超时（' + Math.round(this.timeoutMs / 1000) + ' 秒未响应）'
-        : ('网络错误：' + (e?.message || String(e))));
-      err.kind = timedOut ? 'timeout' : 'network';
+        : (cancelled ? '请求已取消' : ('网络错误：' + (e?.message || String(e)))));
+      err.kind = timedOut ? 'timeout' : (cancelled ? 'aborted' : 'network');
       throw err;
     } finally {
       clearTimeout(timer);
@@ -109,13 +112,23 @@ export class KsClient {
     const maxAttempts = isIdempotent ? this.retries + 1 : 1;
     let attempt = 0;
     let lastFailure = null;
+    // 取消可能发生在入口，也可能发生在退避等待期间：每次发请求前都要再判一次。
+    const cancelled = () => appError(ERROR_CODES.ABORTED,
+      '请求已取消，本次未发出（没有发送到平台，未重放）', { path: pathName, aborted: true });
+    if (signal?.aborted) return cancelled();
 
     for (;;) {
       attempt += 1;
+      if (signal?.aborted) return cancelled();
       let res;
       try {
         res = await this.#once({ method: upper, url, headers, payload, signal });
       } catch (e) {
+        if (e.kind === 'aborted') {
+          // 已 abort：幂等写不重试、不进退避；非幂等写也不能报「可能已执行」。
+          return appError(ERROR_CODES.ABORTED,
+            '请求已取消（已中止，未拿到平台确认），未重试', { path: pathName, aborted: true });
+        }
         if (!isIdempotent) {
           // 非幂等写：没有拿到确认 ≠ 平台没执行。只报告"结果未知"，绝不重放。
           return appError(ERROR_CODES.INDETERMINATE_WRITE,

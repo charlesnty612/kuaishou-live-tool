@@ -171,4 +171,46 @@ await testAsync('Cookie 刷新：响应 Set-Cookie 被吸收进会话', async ()
   assert(client.session.jar.headerFor('https://zs.kwaixiaodian.com/x').includes('userId=2002'), '会话没有更新 cookie');
 });
 
+await testAsync('P1-3 入口已取消：非幂等写不发请求、不进退避，返回 ABORTED', async () => {
+  const slept = [];
+  const { client, calls } = mkClient(() => resp({ body: { result: 1 } }), { sleep: async (ms) => { slept.push(ms); } });
+  const ac = new AbortController();
+  ac.abort();
+  const r = await client.request({ path: '/rest/pc/live/assistant/shopCar/item/modify', body: {}, signal: ac.signal });
+  assert(!r.ok, '应失败');
+  equal(r.error.code, ERROR_CODES.ABORTED);
+  equal(r.error.extra.aborted, true);
+  equal(calls.length, 0, '已取消仍发出了请求');
+  equal(slept.length, 0, '已取消仍进退避');
+});
+
+await testAsync('P1-3 在飞中被取消（非幂等写）：报 ABORTED 而不是「可能已执行」', async () => {
+  const slept = [];
+  const ac = new AbortController();
+  const { client, calls } = mkClient((url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  }), { sleep: async (ms) => { slept.push(ms); } });
+  const p = client.request({ path: '/rest/pc/live/assistant/shopCar/item/modify', body: {}, signal: ac.signal });
+  ac.abort();
+  const r = await p;
+  equal(r.error.code, ERROR_CODES.ABORTED);
+  assert(r.error.code !== ERROR_CODES.INDETERMINATE_WRITE, '取消不该报「可能已执行」');
+  equal(calls.length, 1, '取消后重发了');
+  equal(slept.length, 0, '取消后退避了');
+});
+
+await testAsync('P1-3 在飞中被取消（幂等写）：不重试、不进退避', async () => {
+  const slept = [];
+  const ac = new AbortController();
+  const { client, calls } = mkClient((url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  }), { sleep: async (ms) => { slept.push(ms); }, retries: 3 });
+  const p = client.request({ path: '/rest/pc/live/assistant/sys/info', body: {}, idempotent: true, signal: ac.signal });
+  ac.abort();
+  const r = await p;
+  equal(r.error.code, ERROR_CODES.ABORTED);
+  equal(calls.length, 1, '幂等写取消后仍重试了');
+  equal(slept.length, 0, '幂等写取消后退避了');
+});
+
 summary();

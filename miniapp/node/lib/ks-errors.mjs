@@ -43,6 +43,9 @@ export const ERROR_CODES = Object.freeze({
   PLATFORM_ERROR: 'PLATFORM_ERROR',
   HTTP_ERROR: 'HTTP_ERROR',
   TIMEOUT: 'TIMEOUT',
+  // 外部 AbortSignal 取消：与 TIMEOUT / NETWORK_ERROR 分开，调用方才能区分
+  // 「我们主动不发了」与「发出去了但没拿到确认」。
+  ABORTED: 'ABORTED',
   NO_COOKIES: 'NO_COOKIES',
 });
 
