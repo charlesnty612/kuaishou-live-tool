@@ -10,6 +10,13 @@ import {
   isSelfMessageWithReason, matchKeyword, resolveMentionUser, buildMentionedReply,
 } from './reply.mjs';
 
+/** 弹幕监听游标：纯构造，服务层据此落盘/续接；recentIds 供重启预热去重。 */
+export function danmakuCursor(liveId, {
+  seenCount = 0, streak = 0, selfSkipped = 0, newCount = 0, recentIds = [],
+} = {}) {
+  return { liveStreamId: liveId, seenCount, streak, selfSkipped, newCount, recentIds };
+}
+
 export const DANMAKU_DEFAULTS = Object.freeze({
   pollIntervalMs: 3000,
   retryTimes: 2,

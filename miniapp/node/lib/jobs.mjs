@@ -339,6 +339,25 @@ export function createJob({
   };
 }
 
+// P2-6/P2-7/P2-8 统一终态守卫（纯函数）：五个长驻服务共用这一套语义，
+// 避免在 services/ 之间互相 import。entryStatus / viewStatus 均为 JOB_STATUS 的字符串值。
+/**
+ * 暂停判定：STOPPED 是不可逆终态（reject，严禁写 PAUSED）；PAUSED 幂等（idempotent）；
+ * 仅 RUNNING 可推进（proceed）；两边都无状态也 reject。
+ */
+export function pauseVerdict(entryStatus, viewStatus) {
+  if (entryStatus === JOB_STATUS.STOPPED || viewStatus === JOB_STATUS.STOPPED) return 'reject';
+  const s = entryStatus || viewStatus;
+  if (!s) return 'reject';
+  if (s === JOB_STATUS.PAUSED) return 'idempotent';
+  return 'proceed';
+}
+
+/** 无内存 entry 时的停止判定：仅「台账存在且非 STOPPED」可收口成终态（重启后的 PAUSED 要能停）。 */
+export function canStopWithoutEntry(view) {
+  return Boolean(view) && view.status !== JOB_STATUS.STOPPED;
+}
+
 /** 一条记录 -> 界面视图（与状态机 view() 同形，字段口径只有这一份）。 */
 export function jobViewOf(record) {
   const rec = record && typeof record === 'object' ? record : {};

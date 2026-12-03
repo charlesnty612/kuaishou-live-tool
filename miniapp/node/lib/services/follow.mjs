@@ -6,7 +6,7 @@ import {
   resolveMentionUser, buildMentionedReply, classifyManualReplyFailure,
 } from '../reply.mjs';
 import { createFieldController, normalizeFieldIntervalMs } from '../field-control.mjs';
-import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, createJob } from '../jobs.mjs';
+import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, createJob, canStopWithoutEntry } from '../jobs.mjs';
 import { maskLiveStreamId } from '../cart.mjs';
 
 export function createFollowService(deps) {
@@ -271,16 +271,20 @@ export function createFollowService(deps) {
   async function svc_stopFieldControl({ accountId, reason = '用户停止' } = {}) {
     const id = String(accountId ?? '');
     const entry = fieldControls.get(id);
-    if (!entry) return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
-    entry.running = false;
-    jobsRuntime.clear(entry);
-    entry.job.stop({ message: String(reason) });
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
-      entry.released = true;
+    const view = entry ? null : jobView(JOB_KINDS.field_control.kind, id);
+    // P2-8 统一终态守卫：重启后内存无 entry，台账非 STOPPED（含 PAUSED）也要能收口成终态。
+    if (!entry && !canStopWithoutEntry(view)) return fail(new AppError('FIELD_CONTROL_NOT_RUNNING', '当前没有在跑的定时场控'));
+    if (entry) {
+      entry.running = false;
+      jobsRuntime.clear(entry);
+      entry.job.stop({ message: String(reason) });
+      if (!entry.released) {
+        jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
+        entry.released = true;
+      }
     }
-    await jobs.stop(JOB_KINDS.field_control.kind, id, { message: String(reason), cursor: entry.ctrl.cursor });
-    fieldControls.delete(id);
+    await jobs.stop(JOB_KINDS.field_control.kind, id, { message: String(reason), cursor: entry ? entry.ctrl.cursor : view.cursor });
+    if (entry) fieldControls.delete(id);
     await log(id, 'info', 'field_control_stop', '定时场控已停止：' + String(reason));
     emit('fieldControl', { accountId: id, view: svc_fieldControlView(id) });
     return ok(svc_fieldControlView(id));

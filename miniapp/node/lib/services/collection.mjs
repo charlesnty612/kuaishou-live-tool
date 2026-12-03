@@ -4,7 +4,7 @@ import { ok, fail, isOk, AppError } from '../result.mjs';
 import { CATEGORIES } from '../catalog.mjs';
 import { PRESET, PRESET_META, PRICE_BANDS, COMMISSION_BANDS, PAGE_SIZE as COLLECT_PAGE_SIZE, HOURS_MIN, HOURS_MAX, RHYTHM_SAFE_MS, ZERO_DATA_MULTIPLIERS, EMPTY_BACKOFF_MS, COLLECTION_STATUS, COLLECTION_STOP, dwellMsOf, buildGroups, trimToBudget, priceBandLabel, commissionBandLabel, fullRoundRetryMs, createCollectionRun } from '../collection.mjs';
 import { collectOneGroup, mergeGroupCounts, describeGroup, GROUP_RESULT } from '../collection-service.mjs';
-import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
+import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planCollectionResume, RESUME_ACTION } from '../job-reconcile.mjs';
 
 export function createCollectionService(deps) {
@@ -184,12 +184,12 @@ export function createCollectionService(deps) {
   async function svc_pauseCollection({ accountId, reason = '用户暂停采集', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
     const id = String(accountId ?? '');
     const entry = collectionEntry(id);
-    if (!entry) {
-      const view = jobView(JOB_KINDS.collection.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(svc_collectionView(id));
-      return fail(new AppError('COLLECTION_NOT_RUNNING', '当前没有在跑的自动采集'));
-    }
-    if (entry.run.status === COLLECTION_STATUS.RUNNING && !entry.run.pause(reason)) {
+    const view = jobView(JOB_KINDS.collection.kind, id);
+    // 统一终态守卫：STOPPED 不可暂停（也不写台账），PAUSED 幂等，仅 RUNNING 推进。
+    const verdict = pauseVerdict(entry && entry.run.status, view && view.status);
+    if (verdict === 'reject') return fail(new AppError('COLLECTION_NOT_RUNNING', '当前没有在跑的自动采集'));
+    if (verdict === 'idempotent') return ok(svc_collectionView(id));
+    if (!entry.run.pause(reason)) {
       return fail(new AppError('COLLECTION_NOT_RUNNING',
         '当前采集状态是「' + entry.run.view().status + '」，不能暂停；只有运行中才能暂停'));
     }
@@ -198,9 +198,7 @@ export function createCollectionService(deps) {
       jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await jobsRuntime.sync(JOB_KINDS.collection.kind, id, {
-      status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
-    });
+    await jobsRuntime.pause(JOB_KINDS.collection.kind, id, { reason: reasonCode, message: String(reason) });
     await log(id, 'info', 'collection_pause', '自动采集已暂停：' + String(reason), { reason: reasonCode });
     emit('collection', { accountId: id, view: svc_collectionView(id) });
     return ok(svc_collectionView(id));

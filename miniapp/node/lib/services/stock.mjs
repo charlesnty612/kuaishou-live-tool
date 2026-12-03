@@ -7,7 +7,7 @@ import { COLLECTION_STATUS } from '../collection.mjs';
 import { MIN_SOLD_DEFAULT } from '../catalog.mjs';
 import { applyShelfOne } from '../shelf-service.mjs';
 import { runStockStep } from '../stock-service.mjs';
-import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
+import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planStockResume, RESUME_ACTION } from '../job-reconcile.mjs';
 
 export function createStockService(deps) {
@@ -147,22 +147,19 @@ export function createStockService(deps) {
   async function svc_pauseStock({ accountId, reason = '用户暂停备货', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
     const id = String(accountId ?? '');
     const entry = stockEntry(id);
-    if (!entry) {
-      const view = jobView(JOB_KINDS.stock.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(svc_stockView(id));
-      return fail(new AppError('STOCK_NOT_RUNNING', '当前没有在跑的备货'));
-    }
-    if (entry.status === COLLECTION_STATUS.RUNNING) entry.status = COLLECTION_STATUS.PAUSED;
+    const view = jobView(JOB_KINDS.stock.kind, id);
+    // 统一终态守卫：STOPPED 不可暂停（也不写台账），PAUSED 幂等，仅 RUNNING 推进。
+    const verdict = pauseVerdict(entry && entry.status, view && view.status);
+    if (verdict === 'reject') return fail(new AppError('STOCK_NOT_RUNNING', '当前没有在跑的备货'));
+    if (verdict === 'idempotent') return ok(svc_stockView(id));
+    entry.status = COLLECTION_STATUS.PAUSED;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
     if (!entry.released) {
       jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await jobsRuntime.sync(JOB_KINDS.stock.kind, id, {
-      status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
-      cursor: entry.cursor,
-    });
+    await jobsRuntime.pause(JOB_KINDS.stock.kind, id, { reason: reasonCode, message: String(reason), cursor: entry.cursor });
     await log(id, 'info', 'stock_pause', '备货已暂停：' + String(reason), { reason: reasonCode });
     emit('stock', { accountId: id, view: svc_stockView(id) });
     return ok(svc_stockView(id));

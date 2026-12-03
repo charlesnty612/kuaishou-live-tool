@@ -6,7 +6,7 @@ import { BACKLOG_DEFAULTS, BACKLOG_KIND_TEXT, backlogBuckets, normalizeInterval 
 import { fillOneBacklog, BACKLOG_STEP } from '../backlog-service.mjs';
 import { SHELF_OWNER, shelfOwnerText } from '../stock.mjs';
 import { COLLECTION_STATUS, errorBackoffMs } from '../collection.mjs';
-import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
+import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planBacklogResume, RESUME_ACTION } from '../job-reconcile.mjs';
 
 export function createBacklogService(deps) {
@@ -111,21 +111,19 @@ export function createBacklogService(deps) {
   async function svc_pauseBacklog({ accountId, reason = '用户暂停补上架', reasonCode = JOB_PAUSE_REASON.USER } = {}) {
     const id = String(accountId ?? '');
     const entry = backlogEntry(id);
-    if (!entry) {
-      const view = jobView(JOB_KINDS.backlog.kind, id);
-      if (view && view.status === JOB_STATUS.PAUSED) return ok(svc_backlogView(id));
-      return fail(new AppError('BACKLOG_NOT_RUNNING', '当前没有在跑的自动补上架'));
-    }
-    if (entry.status === COLLECTION_STATUS.RUNNING) entry.status = COLLECTION_STATUS.PAUSED;
+    const view = jobView(JOB_KINDS.backlog.kind, id);
+    // 统一终态守卫：STOPPED 不可暂停（也不写台账），PAUSED 幂等，仅 RUNNING 推进。
+    const verdict = pauseVerdict(entry && entry.status, view && view.status);
+    if (verdict === 'reject') return fail(new AppError('BACKLOG_NOT_RUNNING', '当前没有在跑的自动补上架'));
+    if (verdict === 'idempotent') return ok(svc_backlogView(id));
+    entry.status = COLLECTION_STATUS.PAUSED;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
     if (!entry.released) {
       jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
       entry.released = true;
     }
-    await jobsRuntime.sync(JOB_KINDS.backlog.kind, id, {
-      status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
-    });
+    await jobsRuntime.pause(JOB_KINDS.backlog.kind, id, { reason: reasonCode, message: String(reason) });
     await log(id, 'info', 'backlog_pause', '自动补上架已暂停：' + String(reason), { reason: reasonCode });
     emit('backlog', { accountId: id, view: svc_backlogView(id) });
     return ok(svc_backlogView(id));
@@ -137,6 +135,9 @@ export function createBacklogService(deps) {
     const entry = backlogEntry(id);
     if (entry && entry.status === COLLECTION_STATUS.RUNNING) {
       return fail(new AppError('BACKLOG_RUNNING', '该账号的自动补上架已经在跑，不需要「继续」'));
+    }
+    if (entry && entry.status === COLLECTION_STATUS.STOPPED) {
+      return fail(new AppError('BACKLOG_NOT_RUNNING', '当前自动补上架已停止（停止是终态）：要再跑请重新点「开始补上架」'));
     }
     const saved = jobView(JOB_KINDS.backlog.kind, id);
     const cursor = saved ? saved.cursor : {};

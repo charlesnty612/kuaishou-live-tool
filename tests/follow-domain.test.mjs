@@ -322,4 +322,40 @@ await testAsync('P1-5 进程重启 resume：预热旧窗口不重复回复，随
   await d2.dispose();
 });
 
+await testAsync('P2-8 弹幕：重启后 PAUSED 态可直接 stop 收口为 stopped', async () => {
+  const dir = path.join(t.dir, 'p28-danmaku');
+  const client = makeClient({ comments: () => [] });
+  const { d, timers } = await setup(dir, client);
+  await d.startDanmaku({ accountId: ACCOUNT });
+  await d.pauseDanmaku({ accountId: ACCOUNT, reason: '进程重启前暂停' });
+  await d.dispose();
+  const d2 = new LiveAssistantDomain({ dataDir: dir, clientFactory: () => client, followSleep: async () => {} });
+  await d2.init();
+  const r = await d2.stopDanmaku({ accountId: ACCOUNT });
+  assert(r.ok, JSON.stringify(r));
+  equal(r.value.status, 'stopped');
+  equal(await d2.jobView('danmaku', ACCOUNT).status, 'stopped');
+  equal(client.calls.publish.length, 0, '重启后 stop 不应触发发评论');
+  await d2.dispose();
+});
+
+await testAsync('P2-8 场控：重启后 PAUSED 态可直接 stop 收口为 stopped', async () => {
+  const dir = path.join(t.dir, 'p28-field');
+  const client = makeClient();
+  const { d } = await setup(dir, client);
+  await d.saveFieldMsgs({ accountId: ACCOUNT, text: '欢迎' });
+  const s = await d.startFieldControl({ accountId: ACCOUNT });
+  assert(s.ok, JSON.stringify(s));
+  await d.pauseFieldControl({ accountId: ACCOUNT, reason: '进程重启前暂停' });
+  await d.dispose();
+  const d2 = new LiveAssistantDomain({ dataDir: dir, clientFactory: () => client, followSleep: async () => {} });
+  await d2.init();
+  const r = await d2.stopFieldControl({ accountId: ACCOUNT });
+  assert(r.ok, JSON.stringify(r));
+  equal(r.value.status, 'stopped');
+  equal(await d2.jobView('field_control', ACCOUNT).status, 'stopped');
+  equal(client.calls.publish.length, 0, '重启后 stop 不应触发发评论');
+  await d2.dispose();
+});
+
 summary();

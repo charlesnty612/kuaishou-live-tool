@@ -2,8 +2,8 @@
 // 只依赖 ports / store / jobs-runtime / 纯工具；共享助手以 deps 注入。
 import { ok, fail, AppError, isOk } from '../result.mjs';
 import { maskLiveStreamId } from '../cart.mjs';
-import { createDanmakuPoller } from '../danmaku.mjs';
-import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, createJob } from '../jobs.mjs';
+import { createDanmakuPoller, danmakuCursor } from '../danmaku.mjs';
+import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, createJob, canStopWithoutEntry } from '../jobs.mjs';
 
 export function createDanmakuService(deps) {
   const {
@@ -53,7 +53,7 @@ export function createDanmakuService(deps) {
     try {
       const job = createJob({ kind: JOB_KINDS.danmaku.kind, accountId: id, now: now });
       job.start();
-      const startCursor = { liveStreamId: live.id, seenCount: 0, streak: 0, selfSkipped: 0, newCount: 0, recentIds: initialSeen };
+      const startCursor = danmakuCursor(live.id, { recentIds: initialSeen });
       job.setCursor(startCursor);
       const entry = {
         job, client, taskId: claim.taskId, record: claim.record, released: false,
@@ -109,10 +109,10 @@ export function createDanmakuService(deps) {
         entry.selfSkipped += Number(out.selfSkipped) || 0;
         if (out.newCount) await log(id, 'info', 'danmaku_new', '新增 ' + out.newCount + ' 条弹幕');
         if (comments === null) await log(id, 'warn', 'danmaku_error', '弹幕拉取失败：' + lastErr);
-        const cursor = {
-          liveStreamId: live.id, seenCount: poller.seenSize, streak: poller.streak,
+        const cursor = danmakuCursor(live.id, {
+          seenCount: poller.seenSize, streak: poller.streak,
           selfSkipped: entry.selfSkipped, newCount: entry.newCount, recentIds: poller.recentSeenIds(200),
-        };
+        });
         try {
           await jobsRuntime.syncCursor(JOB_KINDS.danmaku.kind, id, cursor);
           // pause/stop 写台账用的是 entry.job.cursor，同步成最新避免覆盖 recentIds。
@@ -214,17 +214,21 @@ export function createDanmakuService(deps) {
   async function svc_stopDanmaku({ accountId, reason = '用户停止' } = {}) {
     const id = String(accountId ?? '');
     const entry = danmakuPollers.get(id);
-    if (!entry) return fail(new AppError('DANMAKU_NOT_RUNNING', '当前没有在跑的弹幕监听'));
-    entry.running = false;
-    if (entry.poller) entry.poller.stop();
-    jobsRuntime.clear(entry);
-    entry.job.stop({ message: String(reason) });
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
-      entry.released = true;
+    const view = entry ? null : jobView(JOB_KINDS.danmaku.kind, id);
+    // P2-8 统一终态守卫：重启后内存无 entry，台账非 STOPPED（含 PAUSED）也要能收口成终态。
+    if (!entry && !canStopWithoutEntry(view)) return fail(new AppError('DANMAKU_NOT_RUNNING', '当前没有在跑的弹幕监听'));
+    if (entry) {
+      entry.running = false;
+      if (entry.poller) entry.poller.stop();
+      jobsRuntime.clear(entry);
+      entry.job.stop({ message: String(reason) });
+      if (!entry.released) {
+        jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
+        entry.released = true;
+      }
     }
-    await jobs.stop(JOB_KINDS.danmaku.kind, id, { message: String(reason), cursor: entry.job.cursor });
-    danmakuPollers.delete(id);
+    await jobs.stop(JOB_KINDS.danmaku.kind, id, { message: String(reason), cursor: entry ? entry.job.cursor : view.cursor });
+    if (entry) danmakuPollers.delete(id);
     await log(id, 'info', 'danmaku_stop', '弹幕监听已停止：' + String(reason));
     emit('danmaku', { accountId: id, view: svc_danmakuView(id) });
     return ok(svc_danmakuView(id));

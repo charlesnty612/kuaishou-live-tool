@@ -585,5 +585,42 @@ await testAsync('D6 恢复前对账失败：保持暂停、零写请求', async 
   await d.dispose();
 });
 
+await testAsync('P2-6 补上架：stop 后 pause 被拒且台账仍 stopped，resume 也被拒', async () => {
+  const dir = t.dir + '-p26';
+  const { d } = await makeDomain(dir, makeClient());
+  const accountId = await seedAccount(d);
+  await seedBacklog(d, accountId, [1, 2, 3]);
+  const started = await d.startBacklog({ accountId });
+  assert(started.ok, JSON.stringify(started));
+  const stopped = await d.stopBacklog({ accountId });
+  assert(stopped.ok, JSON.stringify(stopped));
+  const paused = await d.pauseBacklog({ accountId });
+  assert(!paused.ok, 'stop 后 pause 必须失败');
+  equal(paused.error.code, 'BACKLOG_NOT_RUNNING');
+  const rec = await latest(dir, 'backlog');
+  equal(rec.status, 'stopped', '台账不能被 pause 覆写回 paused');
+  const resumed = await d.resumeBacklog({ accountId });
+  assert(!resumed.ok, 'stop 后 resume 必须失败');
+  equal(resumed.error.code, 'BACKLOG_NOT_RUNNING');
+  await d.dispose();
+});
+
+await testAsync('P2-7 采集：stop 后 pause 被拒且台账仍 stopped', async () => {
+  const dir = t.dir + '-p27col';
+  const { d } = await makeDomain(dir, makeClient());
+  const accountId = await seedAccount(d);
+  await d.addKeywords({ accountId, text: '口红\t好评' });
+  const started = await d.startCollection({ accountId, hours: 1, preset: 'off' });
+  assert(started.ok, JSON.stringify(started));
+  const stopped = await d.stopCollection({ accountId });
+  assert(stopped.ok, JSON.stringify(stopped));
+  const paused = await d.pauseCollection({ accountId });
+  assert(!paused.ok, 'stop 后 pause 必须失败');
+  equal(paused.error.code, 'COLLECTION_NOT_RUNNING');
+  const rec = await latest(dir, 'collection');
+  equal(rec.status, 'stopped', '台账不能被 pause 覆写回 paused');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

@@ -115,5 +115,19 @@ await testAsync('自动补上架跑着时，备货不能启动：同样给 SHELF
   await d.dispose();
 });
 
+await testAsync('P2-7 备货：stop 后 pause 被拒且台账仍 stopped', async () => {
+  const dir = t.dir + '-p27stk';
+  const d = await makeDomain(dir, makeClient());
+  const accountId = await seed(d);
+  const started = await d.startStock({ accountId, keyword: '口红' });
+  assert(started.ok, JSON.stringify(started));
+  const stopped = await d.stopStock({ accountId });
+  assert(stopped.ok, JSON.stringify(stopped));
+  const paused = await d.pauseStock({ accountId });
+  assert(!paused.ok, 'stop 后 pause 必须失败');
+  equal(paused.error.code, 'STOCK_NOT_RUNNING');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();
