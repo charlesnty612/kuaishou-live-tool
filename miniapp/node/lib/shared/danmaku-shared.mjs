@@ -58,12 +58,14 @@ export async function fetchCommentsWithRetry(client, liveStreamId) {
  * 返回 false 表示可继续排下一拍（是否真的排由调用方决定，本函数不排拍、不持状态）。
  */
 export async function runDanmakuTick({
-  id, entry, poller, client, liveId, jobsRuntime, log, onShouldStop,
+  id, entry, poller, client, liveId, jobsRuntime, log, onShouldStop, isStale = null,
 }) {
   if (!entry.running || poller.stopped) return false;
   const { comments, lastErr } = await fetchCommentsWithRetry(client, liveId);
-  if (!entry.running || poller.stopped) return false;
+  if (!entry.running || poller.stopped || (isStale && isStale())) return false;
   const out = await poller.processComments(comments === null ? [] : comments, null);
+  // P1-26：这一拍跨越了暂停/恢复/停止（代次变了）就到此为止，不计数、不写游标、不再排拍。
+  if (isStale && isStale()) return false;
   // P3-6：累计本会话新增/自身过滤数，与 seenCount 同口径；不再用 seenSize 冒充、不再每拍清零。
   entry.newCount += Number(out.newCount) || 0;
   entry.selfSkipped += Number(out.selfSkipped) || 0;

@@ -40,6 +40,8 @@ export function createDanmakuService(deps) {
       const entry = {
         job, client, taskId: claim.taskId, record: claim.record, released: false,
         running: true, poller: null, newCount: 0, selfSkipped: 0, liveId: live.id,
+        // P1-26：代次。暂停/恢复/停止各推一次，在途的一拍据它判断自己是否已过期。
+        generation: 1,
         lastComments: [], autoReplies: [], timer: null, hasTimer: false, fetchOnce: null,
       };
       const sender = commentSenderFor(id);
@@ -56,15 +58,17 @@ export function createDanmakuService(deps) {
       });
       // 每轮拉取作为一拍：挂到 entry.fetchOnce 供同进程 resume 复用。
       const svc_fetchOnce = async () => {
+        const gen = entry.generation;
         const stopNow = await runDanmakuTick({
           id, entry, poller, client, liveId: live.id, jobsRuntime,
+          isStale: () => entry.generation !== gen,
           log: (level, kind, message) => log(id, level, kind, message),
           // P1-27：poller 只记原因，停线在这里做——此时游标已经落盘。
           onShouldStop: (msg) => svc_pauseDanmaku({
             accountId: id, reason: msg || '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE,
           }),
         });
-        if (stopNow) return;
+        if (stopNow || entry.generation !== gen) return;
         if (entry.running && !poller.stopped) followSchedule(entry, svc_fetchOnce, 3000);
       };
       entry.fetchOnce = svc_fetchOnce;
@@ -98,6 +102,7 @@ export function createDanmakuService(deps) {
       return fail(new AppError('DANMAKU_NOT_RUNNING', '当前没有在跑的弹幕监听'));
     }
     entry.running = false;
+    entry.generation += 1;
     if (entry.poller) entry.poller.stop();
     jobsRuntime.clear(entry);
     entry.job.pause({ reason: reasonCode, message: String(reason) });
@@ -137,6 +142,7 @@ export function createDanmakuService(deps) {
       entry.client = client;
       entry.taskId = claim.taskId; entry.record = claim.record; entry.released = false;
       entry.running = true;
+      entry.generation += 1;
       entry.poller.resume();
       entry.job.resume();
       await jobs.upsert({
@@ -161,6 +167,7 @@ export function createDanmakuService(deps) {
     if (!entry && !canStopWithoutEntry(view)) return fail(new AppError('DANMAKU_NOT_RUNNING', '当前没有在跑的弹幕监听'));
     if (entry) {
       entry.running = false;
+      entry.generation += 1;
       if (entry.poller) entry.poller.stop();
       jobsRuntime.clear(entry);
       entry.job.stop({ message: String(reason) });
