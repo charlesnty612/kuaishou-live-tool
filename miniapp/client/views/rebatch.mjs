@@ -105,8 +105,9 @@ function renderStock() {
   $('btn-st-resume').disabled = status !== 'paused' || state.busy || Boolean(ownedByBacklog);
   $('btn-st-stop').disabled = (status !== 'running' && status !== 'paused') || state.busy;
 
-  // 「谁在负责上架」是服务端判定的互斥结果：界面照画，不自己猜。
-  if (owner && owner.text) $('st-owner').textContent = owner.text;
+  // 「谁在负责上架」是服务端判定的互斥结果：界面照画，不自己猜；没有归属时复位，
+  // 否则切到无归属的账号会一直挂着上一个账号的文案（P0-17）。
+  $('st-owner').textContent = owner && owner.text ? owner.text : '—';
 
   const note = $('st-note');
   if (!view) {
@@ -139,6 +140,14 @@ function renderStock() {
   } else {
     note.classList.add('hidden');
   }
+}
+
+// P0-17：中控切号后要一次刷新「换车 / 备货 / 讲解」三块，不能只刷一半。
+// 讲解文案是上一场留下的现场值，切号后先复位成「—」，再由新账号的状态覆写。
+function renderLivePanels() {
+  renderRebatch();
+  renderStock();
+  $('explaining-text').textContent = '正在讲解：—';
 }
 
 async function rebatchAction(path, okText, confirmText) {

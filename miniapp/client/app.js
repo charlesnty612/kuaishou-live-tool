@@ -88,6 +88,7 @@ function bind() {
     $('cart-note').classList.add('hidden');
     renderCart();
     renderRotation();
+    renderLivePanels();
     renderLive(state.data || {});
   });
   $('btn-live-probe').addEventListener('click', () => { void probeLive(); });
