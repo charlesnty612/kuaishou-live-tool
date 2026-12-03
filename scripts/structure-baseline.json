@@ -4,7 +4,7 @@
   "clientMaxLines": 500,
   "shared": {
     "shared/account-access.mjs": 16,
-    "shared/comment-sender.mjs": 63,
+    "shared/comment-sender.mjs": 73,
     "shared/live-view.mjs": 43,
     "shared/offline-stop.mjs": 95
   },

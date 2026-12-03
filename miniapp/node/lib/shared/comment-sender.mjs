@@ -38,15 +38,25 @@ export function commentSenderFor({ commentSenders, clientFor, profileFor, now, s
       }
       return r;
     },
-    verify: async ({ liveId, content }) => {
+    // P3-5：精确匹配（非 includes）；时间字段缺失时不做时间过滤，保守降级。
+    verify: async ({ liveId, content, sentAt }) => {
       const client = await clientFor();
       if (!client) return false;
       const r = await client.fetchLatestComments({ liveStreamId: liveId });
-      if (!isOk(r)) return false;
+      if (!isOk(r) || !Array.isArray(r.value)) return false;
       const profile = await profileFor();
-      const body = String(content || '').replace(/^@\S+\s/, '');
-      return r.value.some((c) => isSelfMessage(c, profile)
-        && String(c && c.commentContent || '').includes(body));
+      const norm = (s) => String(s ?? '').trim();
+      const want = norm(content);
+      const body = want.replace(/^@\S+\s+/, '');
+      const since = Number(sentAt) > 0 ? Number(sentAt) - 5000 : null;
+      return want && r.value.some((c) => {
+        if (!isSelfMessage(c, profile)) return false;
+        const t = Number(c && (c.createTime ?? c.timestamp ?? c.time));
+        const ms = t > 1e12 ? t : (t > 1e9 ? t * 1000 : NaN);
+        if (since !== null && Number.isFinite(ms) && ms < since) return false;
+        const got = norm(c && c.commentContent);
+        return got === want || got.replace(/^@\S+\s+/, '') === body;
+      });
     },
     now,
     sleep: sleep || undefined,

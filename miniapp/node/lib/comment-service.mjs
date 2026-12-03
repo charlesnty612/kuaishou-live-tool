@@ -8,7 +8,7 @@
 // 节流与登记的读-等-写在同一串行队列内完成，避免并发两条同时算出 wait≈0。
 import { isOk, isFail } from './result.mjs';
 import { ERROR_CODES } from './ks-errors.mjs';
-import { truncate } from './reply.mjs';
+import { truncate, createSerialAbortableQueue } from './reply.mjs';
 
 export const COMMENT_MAX_LEN = 40;
 export const DEFAULT_COMMENT_MIN_INTERVAL_MS = 3000;
@@ -35,15 +35,12 @@ export function createCommentSender({
   const interval = Math.max(0, Number(minIntervalMs) || 0);
   const limit = Math.max(1, Number(maxLen) || COMMENT_MAX_LEN);
   let lastTs = 0;                 // 上次「已登记发送」的时刻；0 = 从未发过
-  let queue = Promise.resolve();
+  // P1-4：perform 入队后才执行；等待中的调用可被中止，不把评论通道堵成长锁。
+  const enqueue = createSerialAbortableQueue();
 
-  const finalize = (out) => {
-    const p = queue.then(() => out, () => out);
-    queue = p.then(() => {}, () => {});
-    return p;
-  };
-
-  async function perform({ liveId, content, minIntervalMs: perCallInterval }) {
+  async function perform({ liveId, content, minIntervalMs: perCallInterval }, isCancelled = () => false) {
+    // 排队期间已被中止：绝不发这条非幂等写，队列继续推进。
+    if (isCancelled()) return { state: 'aborted', message: '评论发送已中止', truncated: false, waitedMs: 0, liveId, content, verified: false, quotaReturned: false };
     const body = truncate(content, limit);
     const truncated = String(content === null || content === undefined ? '' : content).length > limit;
     const gap = perCallInterval === undefined ? interval : Math.max(0, Number(perCallInterval) || 0);
@@ -76,13 +73,14 @@ export function createCommentSender({
       const message = (r.error && r.error.message) || '发送失败';
       if (DEFINITE_FAILURE_CODES.has(code)) {
         // 平台明确拒绝：评论确实没发出去，归还配额到「发送前」，下次可立即重试。
-        lastTs = prevTs;
+        // 只有 lastTs 仍是本次登记值才回滚，绝不抹掉期间其它已登记发送的时刻。
+        if (lastTs === registeredAt) lastTs = prevTs;
         return { ...base, state: 'rejected', message, verified: false, quotaReturned: true, code };
       }
       // 结果未知：只读回查，绝不重发。配额保持「可能已发出」的登记时刻。
       let verified = false;
       if (typeof verify === 'function') {
-        try { verified = Boolean(await verify({ liveId, content: body })); }
+        try { verified = Boolean(await verify({ liveId, content: body, sentAt: registeredAt })); }
         catch { verified = false; }
       }
       return {
@@ -101,7 +99,7 @@ export function createCommentSender({
   }
 
   return {
-    send(args) { return finalize(perform(args)); },
+    send(args) { return enqueue(() => perform(args), args && args.abortSignal); },
     /** 供测试/重置：清空节流时钟（例如账号换场）。 */
     reset() { lastTs = 0; },
     get lastTs() { return lastTs; },

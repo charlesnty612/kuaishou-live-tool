@@ -10,6 +10,27 @@ import { COOKIE_ID_KEYS } from './accounts.mjs';
 export const MENTION_MAX_LEN = 40;
 export const SELF_ID_COOKIE_KEYS = COOKIE_ID_KEYS;
 
+/**
+ * 串行可中止队列（纯函数，零 IO）：入队后才执行 fn；signal 中止时本次不执行写、对外拒绝，
+ * 队列继续推进不堵通道。fn 收到 isCancelled() 判定是否在排队期间已被中止。
+ */
+export function createSerialAbortableQueue() {
+  let tail = Promise.resolve();
+  return function enqueue(fn, signal) {
+    let cancelled = false;
+    const isCancelled = () => cancelled;
+    const run = tail.then(() => fn(isCancelled), () => fn(isCancelled));
+    tail = run.then(() => {}, () => {});
+    if (!signal || typeof signal.addEventListener !== 'function') return run;
+    let fireAborted;
+    const aborted = new Promise((_resolve, reject) => { fireAborted = () => reject(Object.assign(new Error('评论发送已中止'), { code: 'ABORTED' })); });
+    const onAbort = () => { cancelled = true; fireAborted(); };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    return Promise.race([run, aborted]);
+  };
+}
+
 /** 把可能的 id 值统一成 strip 后的非空字符串，避免 "123" 与 123 漏判。 */
 export function coerceId(v) {
   if (v === null || v === undefined) return '';

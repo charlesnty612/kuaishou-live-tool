@@ -158,4 +158,57 @@ test('COMMENT_MAX_LEN 为 40', () => {
   equal(COMMENT_MAX_LEN, 40);
 });
 
+// ---------- P1-4：perform 必须在入队后才执行（不是先执行后排队） ----------
+await testAsync('并发：A 明确失败回滚后，B 与 C 仍满足最小间隔（不是 2ms 连发）', async () => {
+  const env = mkEnv();
+  let releaseA;
+  const aGate = new Promise((r) => { releaseA = r; });
+  const sendAt = [];
+  const sender = createCommentSender({
+    send: async ({ content }) => {
+      sendAt.push({ content, at: env.clock.now() });
+      if (content === 'A') {
+        await aGate;
+        return appError(ERROR_CODES.PLATFORM_ERROR, '内容违规');
+      }
+      return ok({ result: 1 });
+    },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: 3000,
+  });
+  const pA = sender.send({ liveId: '9001', content: 'A' });
+  const pB = sender.send({ liveId: '9001', content: 'B' });
+  const pC = sender.send({ liveId: '9001', content: 'C' });
+  releaseA();
+  const [a, b, c] = await Promise.all([pA, pB, pC]);
+  equal(a.state, 'rejected');
+  equal(b.state, 'sent');
+  equal(c.state, 'sent');
+  const bt = sendAt.find((x) => x.content === 'B').at;
+  const ct = sendAt.find((x) => x.content === 'C').at;
+  assert(ct - bt >= 3000, 'B→C 间隔必须 >= 3000，实际 ' + (ct - bt));
+});
+
+await testAsync('等待中的调用可被中止，不把评论通道堵死', async () => {
+  const env = mkEnv();
+  let releaseA;
+  const aGate = new Promise((r) => { releaseA = r; });
+  const sender = createCommentSender({
+    send: async ({ content }) => { if (content === 'A') await aGate; return ok({ result: 1 }); },
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: 3000,
+  });
+  const pA = sender.send({ liveId: '9001', content: 'A' });
+  let fireAbort;
+  const signal = { aborted: false, addEventListener: (_n, fn) => { fireAbort = fn; }, removeEventListener: () => {} };
+  const pB = sender.send({ liveId: '9001', content: 'B', abortSignal: signal });
+  signal.aborted = true;
+  if (typeof fireAbort === 'function') fireAbort();
+  releaseA();
+  await pA.catch(() => {});
+  let rejected = false;
+  try { await pB; } catch { rejected = true; }
+  equal(rejected, true, '等待中的 B 应能被中止');
+  const c = await sender.send({ liveId: '9001', content: 'C' });
+  equal(c.state, 'sent', '中止不该把通道堵死，后续评论仍能发');
+});
+
 summary();

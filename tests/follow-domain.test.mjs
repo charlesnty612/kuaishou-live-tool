@@ -169,6 +169,40 @@ await testAsync('手动 @ 回复结果未知：只发一次，标待人工确认
   await d.dispose();
 });
 
+await testAsync('短内容回查：只用完整相等匹配，不再用 includes 误判', async () => {
+  // 发的内容是「好」；平台列表里只有旧句「你好呀」——子串包含但并非本次发的。
+  const clientBad = makeClient({
+    comments: () => [{ commentId: 'm1', fromUserId: '999', fromUserName: '李四', commentContent: '在吗' },
+                     { commentId: 'own1', fromUserId: '10010001', fromUserName: '测试小店', commentContent: '你好呀' }],
+    publish: () => appError(ERROR_CODES.INDETERMINATE_WRITE, '写请求结果未知'),
+  });
+  const { d: d1, timers: timers1 } = await setup(path.join(t.dir, 'verify-short-bad'), clientBad);
+  await d1.startDanmaku({ accountId: ACCOUNT });
+  await timers1.flush(1);
+  const r1 = await d1.sendManualReply({ accountId: ACCOUNT, commentId: 'm1', content: '好' });
+  assert(r1.ok, JSON.stringify(r1));
+  equal(r1.value.state, 'needs_confirm', '子串命中不该误判为已发送');
+  equal(r1.value.verified, false);
+  await d1.dispose();
+
+  // 列表里出现精确的「好」（带 @ 前缀也认）才判 sent。
+  const clientGood = makeClient({
+    comments: () => [
+      { commentId: 'm1', fromUserId: '999', fromUserName: '李四', commentContent: '在吗' },
+      { commentId: 'own1', fromUserId: '10010001', fromUserName: '测试小店', commentContent: '好' },
+    ],
+    publish: () => appError(ERROR_CODES.INDETERMINATE_WRITE, '写请求结果未知'),
+  });
+  const { d: d2, timers: timers2 } = await setup(path.join(t.dir, 'verify-short-good'), clientGood);
+  await d2.startDanmaku({ accountId: ACCOUNT });
+  await timers2.flush(1);
+  const r2 = await d2.sendManualReply({ accountId: ACCOUNT, commentId: 'm1', content: '好' });
+  assert(r2.ok, JSON.stringify(r2));
+  equal(r2.value.state, 'sent', '精确匹配自己发的「好」应判 sent');
+  equal(r2.value.verified, true);
+  await d2.dispose();
+});
+
 await testAsync('手动 @ 回复：选中弹幕不存在给可读提示，不静默失败', async () => {
   const dir = path.join(t.dir, 'nocmt');
   const { d } = await setup(dir, makeClient());
