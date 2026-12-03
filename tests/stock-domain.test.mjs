@@ -444,4 +444,33 @@ await testAsync('P0-9 备货接线：ensureLocal 传 shelved:false，未知结�
   equal(out.action, 'unknown');
 });
 
+// ---------------------------------------------------------------------------
+// 看守用例（只加断言，不改行为）：备货翻页节流等待中被停止。
+// 这条分支在正常跑满整批时一次都走不到，单独钉住它的返回体与「不再发搜索」。
+// ---------------------------------------------------------------------------
+await testAsync('备货翻页节流等待中被停止：返回 user 停线，且不再发搜索', async () => {
+  let searches = 0;
+  let stopped = false;
+  const client = {
+    async searchItems() { searches += 1; return { ok: true, value: { result: 1, data: { itemList: [] } } }; },
+  };
+  const cursor = emptyStockCursor({ need: 5, keyword: '关键词', pageIntervalMs: 2000, maxPages: 5 });
+  cursor.pageNo = 1;        // 第 N 页（不是第一步）
+  cursor.pcursor = 20;
+  cursor.pageItems = [];
+  cursor.pageExhausted = false;
+  const out = await runStockStep({
+    client, cursor, rows: [],
+    deps: { applyShelf: async () => ({ writeCalls: 1, state: 'success' }) },
+    sleep: async () => { stopped = true; },
+    isStopped: () => stopped,
+  });
+  equal(out.action, 'done');
+  equal(out.stop, true);
+  equal(out.stopReason, 'user');
+  equal(out.cursor.stopText, '收到停止信号');
+  equal(searches, 0, '节流等待中被停止，不该再发搜索请求');
+  equal(out.writeCalls, 0);
+});
+
 summary();
