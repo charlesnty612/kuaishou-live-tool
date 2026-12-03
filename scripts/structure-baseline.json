@@ -4,13 +4,14 @@
   "clientMaxLines": 500,
   "shared": {
     "shared/account-access.mjs": 16,
-    "shared/comment-sender.mjs": 73,
+    "shared/comment-sender.mjs": 63,
     "shared/live-view.mjs": 43,
     "shared/offline-stop.mjs": 95,
     "shared/snapshot-meta.mjs": 75,
     "shared/danmaku-shared.mjs": 111,
     "shared/cart-outcome.mjs": 133,
-    "shared/stock-verdict.mjs": 39
+    "shared/stock-verdict.mjs": 39,
+    "shared/comment-verify.mjs": 29
   },
   "services": {
     "backlog-service.mjs": 132,

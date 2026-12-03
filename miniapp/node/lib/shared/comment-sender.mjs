@@ -2,8 +2,9 @@
 // client / profile / 发送器 Map 全部由调用方注入，本模块不持有状态。
 import { isOk, appError } from '../result.mjs';
 import { ERROR_CODES, businessMessage } from '../ks-errors.mjs';
-import { buildSelfProfile, isSelfMessage } from '../reply.mjs';
+import { buildSelfProfile } from '../reply.mjs';
 import { createCommentSender } from '../comment-service.mjs';
+import { verifySentInList } from './comment-verify.mjs';
 
 /** 该账号的任务客户端：优先复用监听器/场控的 client，否则按登录态重建。 */
 export async function followClient({ pollers, controls, cookiesFor, clientFactory }, id) {
@@ -38,25 +39,14 @@ export function commentSenderFor({ commentSenders, clientFor, profileFor, now, s
       }
       return r;
     },
-    // P3-5：精确匹配（非 includes）；时间字段缺失时不做时间过滤，保守降级。
+    // P3-5：精确匹配（非 includes）；时间字段缺失时不做时间过滤，保守降级。判定见 comment-verify.mjs。
     verify: async ({ liveId, content, sentAt }) => {
       const client = await clientFor();
       if (!client) return false;
       const r = await client.fetchLatestComments({ liveStreamId: liveId });
       if (!isOk(r) || !Array.isArray(r.value)) return false;
       const profile = await profileFor();
-      const norm = (s) => String(s ?? '').trim();
-      const want = norm(content);
-      const body = want.replace(/^@\S+\s+/, '');
-      const since = Number(sentAt) > 0 ? Number(sentAt) - 5000 : null;
-      return want && r.value.some((c) => {
-        if (!isSelfMessage(c, profile)) return false;
-        const t = Number(c && (c.commentTime ?? c.createTime ?? c.timestamp ?? c.time)); // commentTime 毫秒（桌面 page.py:1646），后三键兜底
-        const ms = t > 1e12 ? t : (t > 1e9 ? t * 1000 : NaN);
-        if (since !== null && Number.isFinite(ms) && ms < since) return false;
-        const got = norm(c && c.commentContent);
-        return got === want || got.replace(/^@\S+\s+/, '') === body;
-      });
+      return verifySentInList(r.value, { content, sentAt, profile });
     },
     now,
     sleep: sleep || undefined,
