@@ -52,6 +52,10 @@ export function createCommentSender({
     const wait = prevTs === 0 ? 0 : gap - (sendAt - prevTs);
     const waitedMs = Math.max(0, wait);
     if (waitedMs > 0) await sleep(waitedMs);
+    const base = { truncated, waitedMs, liveId, content: body };
+    // P0-12：唤醒后复检。排队/等待期间被中止就不许发这条非幂等写，也不登记发送时刻
+    // （登记了就等于白吃一次节流窗口，下一条会被无谓延后）。
+    if (isCancelled()) return { ...base, state: 'aborted', message: '评论发送已中止，未发出', verified: false, quotaReturned: true };
     const registeredAt = now();
     lastTs = registeredAt;
 
@@ -62,8 +66,6 @@ export function createCommentSender({
     } catch (e) {
       r = { ok: false, error: { code: ERROR_CODES.NETWORK_ERROR, message: String(e?.message || e) } };
     }
-
-    const base = { truncated, waitedMs, liveId, content: body };
 
     if (isOk(r)) {
       return { ...base, state: 'sent', message: 'ok', verified: false, quotaReturned: false };
@@ -99,7 +101,7 @@ export function createCommentSender({
   }
 
   return {
-    send(args) { return enqueue(() => perform(args), args && args.abortSignal); },
+    send(args) { return enqueue((isCancelled) => perform(args, isCancelled), args && args.abortSignal); },
     /** 供测试/重置：清空节流时钟（例如账号换场）。 */
     reset() { lastTs = 0; },
     get lastTs() { return lastTs; },

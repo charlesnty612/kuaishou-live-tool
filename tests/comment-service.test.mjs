@@ -211,4 +211,27 @@ await testAsync('等待中的调用可被中止，不把评论通道堵死', asy
   equal(c.state, 'sent', '中止不该把通道堵死，后续评论仍能发');
 });
 
+// ---------- P0-12：排队/等待期间的中止必须真的拦住这条非幂等写 ----------
+await testAsync('P0-12 退避等待中被中止：这条不发，且不吃掉节流窗口', async () => {
+  const clock = fakeClock();
+  let abortFn = null;
+  const sleep = async (ms) => { clock.advance(ms); if (abortFn) { const fn = abortFn; abortFn = null; fn(); } };
+  const signal = { aborted: false, addEventListener: (_n, fn) => { abortFn = fn; }, removeEventListener: () => {} };
+  const sent = [];
+  const sender = createCommentSender({
+    send: async ({ content }) => { sent.push(content); return ok({ result: 1 }); },
+    now: clock.now, sleep, minIntervalMs: 3000,
+  });
+  await sender.send({ liveId: '9001', content: 'A' });
+  equal(sent, ['A']);
+  const aborted = sender.send({ liveId: '9001', content: 'B', abortSignal: signal });
+  let rejected = false;
+  try { await aborted; } catch { rejected = true; }
+  equal(rejected, true, '中止要如实拒绝调用方');
+  equal(sent, ['A'], '等待中被中止的这条绝对不能发出去');
+  const c = await sender.send({ liveId: '9001', content: 'C' });
+  equal(c.waitedMs, 0, '被中止的那条没有消耗节流窗口：下一条不必再等');
+  equal(sent, ['A', 'C']);
+});
+
 summary();
