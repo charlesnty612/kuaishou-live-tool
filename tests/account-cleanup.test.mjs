@@ -102,6 +102,23 @@ await testAsync('重新导入同一账号：可用，且不会复活旧数据、
   equal(await domain.secrets.has(A), true, '重导后没有登录态');
 });
 
+await testAsync('P3-1 子库清理抛错：系统日志 msg 是含分库名的字符串，不是 [object Object]', async () => {
+  const C = '账号_30030003';
+  const imp = await postJson(port, '/api/account/import-cookie', { text: JSON.stringify(cookies('30030003')) });
+  equal(imp.status, 200, imp.raw);
+  const origRemove = domain.stats.remove;
+  domain.stats.remove = async () => { throw new Error('模拟统计库清理失败'); };
+  let del;
+  try { del = await postJson(port, '/api/account/remove', { accountId: C, confirm: true }); }
+  finally { domain.stats.remove = origRemove; }
+  equal(del.status, 200, del.raw);
+  const sysLogs = await domain.logs.recent('__system__', 200);
+  const rows = sysLogs.filter((r) => r.kind === 'account_cleanup_failed');
+  assert(rows.length >= 1, '没有清理失败日志');
+  assert(typeof rows[0].msg === 'string', 'msg 必须是字符串');
+  assert(rows[0].msg.includes('stats'), 'msg 应含分库名：' + rows[0].msg);
+  assert(!rows[0].msg.includes('[object Object]'), 'msg 不能是 [object Object]：' + rows[0].msg);
+});
 await dispose();
 t.cleanup();
 summary();

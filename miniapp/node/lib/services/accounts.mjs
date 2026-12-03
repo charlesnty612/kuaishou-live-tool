@@ -201,7 +201,7 @@ export function createAccountsService(deps) {
     const id = String(accountId || '');
     if (!id) return fail(new AppError('NO_ACCOUNT', '请先选择账号'));
     const rec = find(id);
-    if (rec.error) return fail(rec.error);
+    if (!rec) return fail(new AppError('ACCOUNT_NOT_FOUND', '账号不存在：' + id));
     const cookies = await cookiesFor(id);
     const res = await backendOpener.open({ accountId: id, which, cookies: cookies || [] });
     if (isOk(res)) {
@@ -390,7 +390,8 @@ export function createAccountsService(deps) {
     const cleaned = [];
     const clean = async (name, fn) => {
       try { await fn(); cleaned.push(name); } catch (e) {
-        log(SYSTEM_ACCOUNT_ID, 'warn', 'account_cleanup_failed', { account: maskAccountLabel(id), part: name, error: e?.message || String(e) });
+        await log(SYSTEM_ACCOUNT_ID, 'warn', 'account_cleanup_failed', '账号清理失败：' + name,
+          { account: maskAccountLabel(id), part: name, error: e?.message || String(e) });
       }
     };
 

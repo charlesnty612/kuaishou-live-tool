@@ -2,10 +2,14 @@
 // 用假 launcher/page，不真起浏览器；验证的是注入与落点报告这条代码路径。
 // 真实"是否登录态"的端到端证据在 docs/a5-backend-browser-evidence.md。
 import path from 'node:path';
-import { testAsync, test, assert, equal, summary } from './_harness.mjs';
+import { testAsync, test, assert, equal, tempDir, summary } from './_harness.mjs';
 import {
   BACKEND_URLS, profileDirFor, toPlaywrightCookies, BackendOpener,
 } from '../miniapp/node/lib/backend.mjs';
+import { LiveAssistantDomain } from '../miniapp/node/lib/domain.mjs';
+import { Authorizer } from '../miniapp/node/lib/auth.mjs';
+import { dirs } from '../miniapp/node/lib/paths.mjs';
+import { ok } from '../miniapp/node/lib/result.mjs';
 
 function fakeLauncher({ failLaunch = false, urlOverride = null } = {}) {
   const calls = { launches: [], addCookies: [], gotos: [], closes: 0, listener: null };
@@ -140,6 +144,24 @@ testAsync('dispose 关闭所有已打开的浏览器 context', async () => {
   await opener.dispose();
   equal(calls.closes, 2, '没有关闭全部 context');
   equal(opener.contexts.size, 0);
+});
+
+const t4 = tempDir('ks-be-domain-');
+await testAsync('P2-2 不存在的账号调用 openBackend：返回 ACCOUNT_NOT_FOUND，不抛 TypeError', async () => {
+  const authorizer = new Authorizer({
+    dataDir: dirs(t4.dir).authProfiles,
+    launcherFactory: () => ({ async launch() { return { async cookies() { return []; }, async close() {} }; } }),
+    timeoutMs: 5000, pollMs: 10,
+  });
+  const d = new LiveAssistantDomain({
+    dataDir: t4.dir, authorizer,
+    clientFactory: () => ({ async sysInfo() { return ok({ result: 1 }); } }), checkTimeoutMs: 3000,
+  });
+  await d.init();
+  const r = await d.openBackend({ accountId: '账号_不存在', which: 'zs' });
+  assert(!r.ok, '不存在账号应失败');
+  equal(r.error.code, 'ACCOUNT_NOT_FOUND');
+  await d.dispose();
 });
 
 summary();
