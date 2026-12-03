@@ -228,4 +228,28 @@ test('withRebatchPlan 把游标归零但保留历史计数（进度是累计的�
   equal(next.updatedAt, 123);
 });
 
+// ---------------------------------------------------------------------------
+// P1-10（升 P0）：固定区以 Set 传入时仍必须被排除
+// 修复前 toIdList(Set) 得空集 -> 固定商品被当可上车候选写进小黄车。
+// ---------------------------------------------------------------------------
+test('P1-10 toIdList：入参为 Set 时与等价数组一致（正整数、保序、去重）', () => {
+  equal(toIdList(new Set([3, '3', 7, 0, -1, 'abc', 9])), [3, 7, 9]);
+  equal(toIdList(new Set()), []);
+  equal(toIdList(['1', 1, 2]), [1, 2]);
+});
+
+test('P1-10 pickAddableRows：fixedIds 为 Set 时固定商品仍被排除', () => {
+  const rows = [101, 102, 103].map((id) => row(id));
+  equal(pickAddableRows(rows, { fixedIds: [101] }), [102, 103]);
+  equal(pickAddableRows(rows, { fixedIds: new Set([101]) }), [102, 103]);
+});
+
+test('P1-10 buildRebatchPlan：内部以 Set 传固定区，固定商品不得进上车计划', () => {
+  const rows = [101, 102, 103].map((id) => row(id));
+  const plan = buildRebatchPlan({ curIds: [21], fixedIds: [101], rows });
+  equal(plan.reason, REBATCH_REASON.OK);
+  equal(plan.evict, [21]);
+  equal(plan.add, [102]);
+});
+
 summary();

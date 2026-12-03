@@ -73,7 +73,10 @@ export const REBATCH_OUTCOME = Object.freeze({
 export function toIdList(raw) {
   const out = [];
   const seen = new Set();
-  for (const v of Array.isArray(raw) ? raw : []) {
+  // P1-10：固定区等多处以 Set 传入。旧写法只遍历数组，Set 会被当成空集，
+  // 于是固定区过滤整体失效、固定商品被当上车候选写进小黄车。Set 同样按迭代取值。
+  const values = raw instanceof Set ? raw : (Array.isArray(raw) ? raw : []);
+  for (const v of values) {
     const n = strictInt(v);
     if (n === null || n <= 0) continue;
     if (seen.has(n)) continue;
