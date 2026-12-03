@@ -84,7 +84,8 @@ function renderCollection(data) {
   const stopped = Boolean(view && view.status === 'stopped');
   const pill = $('col-state');
   pill.textContent = view ? (view.statusText || '未开始') : '未开始';
-  pill.className = 'pill ' + (running ? 'pill-ok' : (paused ? 'pill-warn' : (stopped ? 'pill-bad' : 'pill-wait')));
+  // P2-11：app.css 只定义了 pill-ok / pill-wait / pill-bad，pill-warn 会落到裸 .pill（没有告警色）。
+  pill.className = 'pill ' + (running ? 'pill-ok' : (paused ? 'pill-wait' : (stopped ? 'pill-bad' : 'pill-wait')));
   $('btn-col-start').disabled = running || paused;
   $('btn-col-pause').disabled = !running;
   $('btn-col-resume').disabled = !paused;
@@ -130,7 +131,7 @@ function renderCollection(data) {
     : '本地库还没有商品';
   const blPill = $('bl-state');
   blPill.textContent = (bl && bl.statusText) || '未开始';
-  blPill.className = 'pill ' + (bl && bl.running ? 'pill-ok' : (bl && bl.paused ? 'pill-warn' : 'pill-wait'));
+  blPill.className = 'pill ' + (bl && bl.running ? 'pill-ok' : (bl && bl.paused ? 'pill-wait' : 'pill-wait'));
   // P1-35：备货正在负责上架时，补上架的启动/继续必须禁用（两条线共用同一个非幂等写）。
   const blOwner = (data.shelfOwner || {})[id] || null;
   const ownerBusy = Boolean(blOwner && blOwner.owner === 'stock');

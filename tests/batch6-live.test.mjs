@@ -47,4 +47,45 @@ await testAsync('P0-17 切号：换车/备货/上架归属/讲解文案一起刷
   equal(env.el('explaining-text').textContent, '正在讲解：—', '讲解文案属于上一场，切号后必须复位');
 });
 
+// ---------- P2-11：暂停态用已定义的 pill-wait，不再落到裸 .pill ----------
+
+await testAsync('P2-11 采集暂停态：用 pill-wait（与初始态一致），不出现未定义的 pill-warn', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.el('col-account').value = '1';
+  env.probe.state.data = { collection: { 1: { status: 'paused', statusText: '已暂停', keywords: [], run: null } } };
+  const es = env.eventSources[0];
+  es.onmessage({ data: JSON.stringify({
+    type: 'collection',
+    payload: { accountId: '1', view: { status: 'paused', statusText: '已暂停', keywords: [], run: null } },
+  }) });
+  await flush();
+  const cls = env.el('col-state').className;
+  assert(cls.includes('pill-wait'), '暂停态应使用 pill-wait：' + cls);
+  assert(!cls.includes('pill-warn'), 'pill-warn 在 app.css 里没有定义，不能再用：' + cls);
+});
+
+await testAsync('P2-11 补上架暂停态：同样使用 pill-wait', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.el('col-account').value = '1';
+  env.probe.state.data = {};
+  const es = env.eventSources[0];
+  es.onmessage({ data: JSON.stringify({
+    type: 'backlog',
+    payload: {
+      accountId: '1',
+      view: {
+        status: 'paused', statusText: '已暂停', running: false, paused: true,
+        owner: 'none', ownerText: '备货已关：当前没有任务在负责上架',
+        buckets: { pending: 1, total: 1 }, counters: {},
+      },
+    },
+  }) });
+  await flush();
+  const cls = env.el('bl-state').className;
+  assert(cls.includes('pill-wait'), '补上架暂停态应使用 pill-wait：' + cls);
+  assert(!cls.includes('pill-warn'), 'pill-warn 没有定义，不能再用：' + cls);
+});
+
 summary();
