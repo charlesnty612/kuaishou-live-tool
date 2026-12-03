@@ -21,7 +21,7 @@ import {
   CART_READ, CART_OP, CODE_ALREADY_EXPLAINING, CODE_EXPLAIN_TOO_FREQUENT,
   EXPLAIN_MIN_INTERVAL_MS, SNAPSHOT_STALE_INVALID_THRESHOLD,
   parseOnsale, explainingItemId, liveStreamIdFrom, cartErrorText, isSnapshotStale,
-  isCapacityFull, parseNotOnShelfIds, classifyExplain, explainWaitMs,
+  isCapacityFull, parseNotOnShelfIds, classifyExplain, explainWaitMs, recomputeCartRetryTarget,
 } from './cart.mjs';
 import { isOk } from './result.mjs';
 
@@ -71,33 +71,36 @@ export async function writeCart({
   let writeCalls = 0;
   let before = (Array.isArray(beforeIds) ? beforeIds : []).map(Number).filter(Number.isSafeInteger);
   const after = (Array.isArray(afterIds) ? afterIds : []).map(Number).filter(Number.isSafeInteger);
+  // P0-1：首次快照与目标永久保留；重试只按新快照重算目标，绝不沿用旧 after。
+  const origBefore = before.slice();
+  let currentAfter = after.slice();
 
   // 结果车况：ADD/MOVE 的 afterIds 本身就是操作后的完整车况；
   // REMOVE 的 afterIds 是「本次要下车的列表」，操作后的车况 = 快照 - 待删。
   // 把两者混用会让界面上的「车上 N 件」显示成被删掉的那批数量。
-  const remainingAfter = (snapshot) => {
-    if (String(opType).toUpperCase() !== CART_OP.REMOVE) return after;
-    const drop = new Set(after);
+  const remainingAfter = (snapshot, targetAfter) => {
+    if (String(opType).toUpperCase() !== CART_OP.REMOVE) return targetAfter;
+    const drop = new Set(targetAfter);
     return (Array.isArray(snapshot) ? snapshot : []).filter((x) => !drop.has(x));
   };
 
-  const send = async (snapshot) => {
+  const send = async (snapshot, targetAfter) => {
     writeCalls += 1;
     try {
-      return await client.cartModify({ liveStreamId, opType, beforeIds: snapshot, afterIds: after });
+      return await client.cartModify({ liveStreamId, opType, beforeIds: snapshot, afterIds: targetAfter });
     } catch (e) {
       // 替身抛异常也按「没拿到确认」处理，与 Result 失败同路。
       return { ok: false, error: { code: 'NETWORK_ERROR', message: String(e?.message || e) } };
     }
   };
 
-  const res = await send(before);
+  const res = await send(before, currentAfter);
   if (isOk(res)) {
     const body = res.value;
     const err = cartErrorText(body);
     if (!err && (Number(body?.result) === 1 || body?.result === '1')) {
       events.push({ kind: 'ok', detail: '' });
-      return { outcome: CART_WRITE.OK, errText: '', curIds: remainingAfter(before), events, writeCalls, capacityFull: false, notOnShelf: [] };
+      return { outcome: CART_WRITE.OK, errText: '', curIds: remainingAfter(before, currentAfter), events, writeCalls, capacityFull: false, notOnShelf: [] };
     }
     if (err) {
       // 快照过期：允许重读快照后重试**一次**（用的是新快照，不是重放旧请求）。
@@ -117,11 +120,33 @@ export async function writeCart({
             writeCalls, capacityFull: false, notOnShelf: [], snapshotStale: true, staleRefreshFailed: true,
           };
         }
+        // P0-1：按新快照重算目标；noop=目标已达成不再写，abort=成员已变放弃重试。
+        const plan = recomputeCartRetryTarget({ opType, origBefore, origAfter: after, freshIds: fresh.ids });
+        if (plan.action === 'noop') {
+          events.push({ kind: 'snapshot_stale_already_achieved', detail: plan.reason });
+          return { outcome: CART_WRITE.OK, errText: '', curIds: fresh.ids, events, writeCalls, capacityFull: false, notOnShelf: [] };
+        }
+        if (plan.action === 'abort') {
+          events.push({ kind: 'snapshot_stale_abort', detail: plan.reason });
+          return { outcome: CART_WRITE.FAILED, errText: plan.reason, curIds: fresh.ids, events, writeCalls, capacityFull: false, notOnShelf: [], snapshotStale: true };
+        }
         events.push({ kind: 'snapshot_stale_retry', detail: '重读快照 ' + fresh.ids.length + ' 项后重试一次' });
         before = fresh.ids;
-        const retry = await send(before);
+        currentAfter = plan.afterIds;
+        const retry = await send(before, currentAfter);
         if (!isOk(retry)) {
           const c = classifyWriteFailure(retry.error);
+          // 明确拒绝直接失败；其余（超时/未知）只读回查，绝不把非幂等写当没发生再发一次。
+          if (c.outcome !== CART_WRITE.FAILED) {
+            const verdict = await recheckCart(client, { opType, beforeIds: before, afterIds: currentAfter });
+            events.push({ kind: 'recheck', detail: verdict.verdict });
+            return {
+              outcome: verdict.verdict === RECHECK.ACHIEVED ? CART_WRITE.OK
+                : (verdict.verdict === RECHECK.NOT_ACHIEVED ? CART_WRITE.FAILED : CART_WRITE.UNKNOWN),
+              errText: verdict.detail, curIds: verdict.curIds || before,
+              events, writeCalls, capacityFull: false, notOnShelf: [], sessionInvalid: c.sessionInvalid,
+            };
+          }
           return { outcome: c.outcome, errText: c.errText, curIds: before, events, writeCalls, capacityFull: false, notOnShelf: [], sessionInvalid: c.sessionInvalid };
         }
         const retryBody = retry.value;
@@ -133,8 +158,19 @@ export async function writeCart({
             snapshotStale: isSnapshotStale(retryErr),
           };
         }
+        // 成功但没有明确 result=1：只读回查确认，不能凭「没报错」就当写成功。
+        if (!(Number(retryBody?.result) === 1 || retryBody?.result === '1')) {
+          const verdict = await recheckCart(client, { opType, beforeIds: before, afterIds: currentAfter });
+          events.push({ kind: 'recheck', detail: verdict.verdict });
+          return {
+            outcome: verdict.verdict === RECHECK.ACHIEVED ? CART_WRITE.OK
+              : (verdict.verdict === RECHECK.NOT_ACHIEVED ? CART_WRITE.FAILED : CART_WRITE.UNKNOWN),
+            errText: verdict.detail, curIds: verdict.curIds || remainingAfter(before, currentAfter),
+            events, writeCalls, capacityFull: false, notOnShelf: [],
+          };
+        }
         events.push({ kind: 'ok_after_retry', detail: '' });
-        return { outcome: CART_WRITE.OK, errText: '', curIds: remainingAfter(before), events, writeCalls, capacityFull: false, notOnShelf: [] };
+        return { outcome: CART_WRITE.OK, errText: '', curIds: remainingAfter(before, currentAfter), events, writeCalls, capacityFull: false, notOnShelf: [] };
       }
       events.push({ kind: 'failed', detail: err });
       return {
@@ -144,7 +180,7 @@ export async function writeCart({
     }
     // 没有 error_msg 但 result 也不是 1：平台没给明确结论。
     events.push({ kind: 'unknown', detail: '平台没有给出明确结果' });
-    const verdict = await recheckCart(client, { opType, beforeIds: before, afterIds: after });
+    const verdict = await recheckCart(client, { opType, beforeIds: before, afterIds: currentAfter });
     events.push({ kind: 'recheck', detail: verdict.verdict });
     return {
       outcome: verdict.verdict === RECHECK.ACHIEVED ? CART_WRITE.OK
@@ -157,10 +193,10 @@ export async function writeCart({
   // 没拿到平台确认（超时 / 断连 / 5xx / 限流）：只读回查，绝不重发写请求。
   const c = classifyWriteFailure(res.error);
   events.push({ kind: 'no_confirmation', detail: c.errText });
-  const verdict = await recheckCart(client, { opType, beforeIds: before, afterIds: after });
+  const verdict = await recheckCart(client, { opType, beforeIds: before, afterIds: currentAfter });
   events.push({ kind: 'recheck', detail: verdict.verdict });
   if (verdict.verdict === RECHECK.ACHIEVED) {
-    return { outcome: CART_WRITE.OK, errText: '', curIds: verdict.curIds || remainingAfter(before), events, writeCalls, capacityFull: false, notOnShelf: [] };
+    return { outcome: CART_WRITE.OK, errText: '', curIds: verdict.curIds || remainingAfter(before, currentAfter), events, writeCalls, capacityFull: false, notOnShelf: [] };
   }
   if (verdict.verdict === RECHECK.NOT_ACHIEVED) {
     return {

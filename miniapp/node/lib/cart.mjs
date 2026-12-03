@@ -370,6 +370,50 @@ export function buildCartModifyPayload({ liveStreamId, beforeIds, afterIds, opTy
   };
 }
 
+/**
+ * 快照过期重试时按新快照重算目标列表（P0-1）。
+ *
+ * 纯函数：不改入参、不发请求。三种 op 的目标语义不同：
+ *   ADD    目标是操作后完整车况；只补「本次真增量里仍不在新快照」的那批，
+ *          保留新快照里新出现的商品——绝不复活别处撤下的商品，也不挤掉新商品。
+ *   REMOVE 目标是「本次待删列表」；只删仍在新快照上的，结果车况由 writeCart 算。
+ *   MOVE   目标是操作后的完整顺序；成员集合被别处改动时放弃自动重试，交回用户确认。
+ *
+ * 返回 { action: 'retry' | 'noop' | 'abort', afterIds, reason }。
+ */
+export function recomputeCartRetryTarget({ opType, origBefore = [], origAfter = [], freshIds = [] } = {}) {
+  const op = String(opType || '').toUpperCase();
+  const before = Array.isArray(origBefore) ? origBefore.map(Number).filter(Number.isSafeInteger) : [];
+  const after = Array.isArray(origAfter) ? origAfter.map(Number).filter(Number.isSafeInteger) : [];
+  const fresh = Array.isArray(freshIds) ? freshIds.map(Number).filter(Number.isSafeInteger) : [];
+  const freshSet = new Set(fresh);
+
+  if (op === CART_OP.ADD) {
+    const beforeSet = new Set(before);
+    const delta = after.filter((x) => !beforeSet.has(x));
+    const missing = delta.filter((x) => !freshSet.has(x));
+    if (!missing.length) return { action: 'noop', afterIds: fresh, reason: '目标商品均已在新车况中' };
+    return { action: 'retry', afterIds: fresh.concat(missing), reason: '' };
+  }
+  if (op === CART_OP.REMOVE) {
+    const drop = after.filter((x) => freshSet.has(x));
+    if (!drop.length) return { action: 'noop', afterIds: [], reason: '待下车商品均已不在车上' };
+    return { action: 'retry', afterIds: drop, reason: '' };
+  }
+  if (op === CART_OP.MOVE) {
+    const beforeSet = new Set(before);
+    const sameMembers = fresh.length === beforeSet.size && fresh.every((x) => beforeSet.has(x));
+    if (!sameMembers) {
+      return {
+        action: 'abort', afterIds: [],
+        reason: '车况成员已变动（有新增或撤下商品），取消自动重试 MOVE，请重读车况后确认',
+      };
+    }
+    return { action: 'retry', afterIds: after, reason: '' };
+  }
+  return { action: 'abort', afterIds: [], reason: '未知操作类型，取消自动重试' };
+}
+
 /** 讲解请求体。itemId 必须是正整数，否则平台只会回一个看着像业务的失败。 */
 export function buildRecordStartPayload({ liveStreamId, itemId, setLatest = true } = {}) {
   const live = normalizeLiveStreamId(liveStreamId);

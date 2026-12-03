@@ -22,6 +22,8 @@ import {
 } from '../miniapp/node/lib/cart-service.mjs';
 import { ok, fail, AppError } from '../miniapp/node/lib/result.mjs';
 import { test, testAsync, assert, equal, summary } from './_harness.mjs';
+// P0-1：纯模块命名空间导入，函数缺失时给出可读的用例级 FAIL（而不是整个文件加载崩溃）。
+import * as cartLib from '../miniapp/node/lib/cart.mjs';
 
 // ---------------------------------------------------------------------------
 // 替身：记录每一次调用，测试据此断言「发了几次写」
@@ -393,7 +395,104 @@ await testAsync('写车遇到快照过期：重读快照后允许重试一次（
   equal(out.outcome, CART_WRITE.OK);
   equal(cli.calls.modify.length, 2, '快照过期只允许一次重试');
   equal(cli.calls.modify[1].beforeIds, [1, 9], '第二次必须用刚读回来的新快照');
+  equal(cli.calls.modify[1].afterIds, [1, 9, 2], '重试必须按新快照重算目标：保留新出现的 9 号，只补真正缺的 2 号');
+  equal(out.curIds, [1, 9, 2], '结果车况是重算后的目标');
   assert(!String(out.events.map((e) => e.kind)).includes('retry2'));
+});
+
+// ---------------------------------------------------------------------------
+// P0-1 快照过期重算：新快照里多出/少了商品时，目标列表必须按新快照重算。
+// ---------------------------------------------------------------------------
+test('recomputeCartRetryTarget：ADD 保留新快照新出现的商品，只补真正缺的增量', () => {
+  const fn = cartLib.recomputeCartRetryTarget;
+  assert(typeof fn === 'function', 'recomputeCartRetryTarget 纯函数应存在');
+  const r = fn({ opType: 'ADD', origBefore: [1], origAfter: [1, 2], freshIds: [1, 9] });
+  equal(r, { action: 'retry', afterIds: [1, 9, 2], reason: '' });
+});
+
+test('recomputeCartRetryTarget：ADD 目标已在新车况 -> noop，不发第二次写', () => {
+  const r = cartLib.recomputeCartRetryTarget({ opType: 'ADD', origBefore: [1], origAfter: [1, 2], freshIds: [1, 2, 9] });
+  equal(r.action, 'noop');
+  equal(r.afterIds, [1, 2, 9], 'noop 时 afterIds 用最新车况，供 curIds 显示');
+  assert(String(r.reason).includes('均已在'));
+});
+
+test('recomputeCartRetryTarget：ADD 目标商品被别处撤下也不复活，只追加还缺的', () => {
+  const r = cartLib.recomputeCartRetryTarget({ opType: 'ADD', origBefore: [1, 2], origAfter: [1, 2, 3], freshIds: [2] });
+  equal(r, { action: 'retry', afterIds: [2, 3], reason: '' });
+});
+
+test('recomputeCartRetryTarget：REMOVE 按新快照裁剪待删列表', () => {
+  const r = cartLib.recomputeCartRetryTarget({ opType: 'REMOVE', origAfter: [1, 2], freshIds: [2, 3] });
+  equal(r, { action: 'retry', afterIds: [2], reason: '' });
+});
+
+test('recomputeCartRetryTarget：REMOVE 待删的都已不在车 -> noop', () => {
+  const r = cartLib.recomputeCartRetryTarget({ opType: 'REMOVE', origAfter: [1], freshIds: [2, 3] });
+  equal(r.action, 'noop');
+  equal(r.afterIds, []);
+});
+
+test('recomputeCartRetryTarget：MOVE 成员集合变化 -> abort，不再自动重试', () => {
+  const r = cartLib.recomputeCartRetryTarget({ opType: 'MOVE', origBefore: [1, 2], origAfter: [2, 1], freshIds: [1, 9] });
+  equal(r.action, 'abort');
+  equal(r.afterIds, []);
+  assert(String(r.reason).includes('成员已变动'));
+});
+
+test('recomputeCartRetryTarget：MOVE 仅顺序变化 -> 用原目标序重试', () => {
+  const r = cartLib.recomputeCartRetryTarget({ opType: 'MOVE', origBefore: [1, 2], origAfter: [2, 1], freshIds: [2, 1] });
+  equal(r, { action: 'retry', afterIds: [2, 1], reason: '' });
+});
+
+await testAsync('快照过期重算 ADD：别处撤下 1 号 -> 重试用 [2] 快照，目标 [2,3]，不复活 1 号', async () => {
+  const cli = makeCartClient({
+    onsaleScript: ok({ data: { commodityCardList: cards([2]) } }),
+    modifyScript: [ok({ result: 0, error_msg: '挂车商品已产生变更' }), ok({ result: 1 })],
+  });
+  const out = await writeCart({ client: cli, liveStreamId: 1001, opType: 'ADD', beforeIds: [1, 2], afterIds: [1, 2, 3] });
+  equal(out.outcome, CART_WRITE.OK);
+  equal(cli.calls.modify.length, 2);
+  equal(cli.calls.modify[1].beforeIds, [2]);
+  equal(cli.calls.modify[1].afterIds, [2, 3]);
+  equal(out.curIds, [2, 3]);
+});
+
+await testAsync('快照过期重算 ADD：目标商品已在 fresh -> 只写一次，直接判 ok', async () => {
+  const cli = makeCartClient({
+    onsaleScript: ok({ data: { commodityCardList: cards([1, 2, 9]) } }),
+    modifyScript: [ok({ result: 0, error_msg: '挂车商品已产生变更' })],
+  });
+  const out = await writeCart({ client: cli, liveStreamId: 1001, opType: 'ADD', beforeIds: [1], afterIds: [1, 2] });
+  equal(out.outcome, CART_WRITE.OK);
+  equal(cli.calls.modify.length, 1, '目标已在车上，不再发第二次写');
+  equal(out.curIds, [1, 2, 9]);
+  assert(String(out.events.map((e) => e.kind)).includes('snapshot_stale_already_achieved'));
+});
+
+await testAsync('快照过期重算 REMOVE：部分待删已不在车 -> 只删仍在的，结果车况按新快照', async () => {
+  const cli = makeCartClient({
+    onsaleScript: ok({ data: { commodityCardList: cards([2, 3]) } }),
+    modifyScript: [ok({ result: 0, error_msg: '挂车商品已产生变更' }), ok({ result: 1 })],
+  });
+  const out = await writeCart({ client: cli, liveStreamId: 1001, opType: 'REMOVE', beforeIds: [1, 2, 3], afterIds: [1, 2] });
+  equal(out.outcome, CART_WRITE.OK);
+  equal(cli.calls.modify.length, 2);
+  equal(cli.calls.modify[1].afterIds, [2], '1 号已不在车，重试只删 2 号');
+  equal(out.curIds, [3], '结果车况 = 新快照 [2,3] - 删除 [2]');
+});
+
+await testAsync('快照过期重算 MOVE：成员集合变化 -> 只写一次、失败、snapshotStale', async () => {
+  const cli = makeCartClient({
+    onsaleScript: ok({ data: { commodityCardList: cards([1, 2, 9]) } }),
+    modifyScript: [ok({ result: 0, error_msg: '挂车商品已产生变更' })],
+  });
+  const out = await writeCart({ client: cli, liveStreamId: 1001, opType: 'MOVE', beforeIds: [1, 2], afterIds: [2, 1] });
+  equal(out.outcome, CART_WRITE.FAILED);
+  equal(out.snapshotStale, true);
+  equal(cli.calls.modify.length, 1, '成员已变，放弃自动重试 MOVE');
+  assert(String(out.errText).includes('成员已变动'));
+  assert(String(out.events.map((e) => e.kind)).includes('snapshot_stale_abort'));
 });
 
 await testAsync('快照过期 + 刷新读车失败：放弃本批，不再发写', async () => {

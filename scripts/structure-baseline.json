@@ -10,7 +10,7 @@
   },
   "services": {
     "backlog-service.mjs": 132,
-    "cart-service.mjs": 449,
+    "cart-service.mjs": 485,
     "catalog-service.mjs": 256,
     "collection-service.mjs": 176,
     "comment-service.mjs": 109,
