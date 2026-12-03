@@ -7,7 +7,8 @@
     "shared/comment-sender.mjs": 73,
     "shared/live-view.mjs": 43,
     "shared/offline-stop.mjs": 95,
-    "shared/snapshot-meta.mjs": 75
+    "shared/snapshot-meta.mjs": 75,
+    "shared/danmaku-shared.mjs": 111
   },
   "services": {
     "backlog-service.mjs": 132,
@@ -21,7 +22,7 @@
     "services/cart.mjs": 417,
     "services/catalog.mjs": 395,
     "services/collection.mjs": 563,
-    "services/danmaku.mjs": 244,
+    "services/danmaku.mjs": 187,
     "services/follow.mjs": 321,
     "services/logs.mjs": 71,
     "services/rebatch.mjs": 443,

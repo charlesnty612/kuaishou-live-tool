@@ -1,9 +1,10 @@
 // 弹幕监听服务：从 domain.mjs 纯搬迁，无行为变更。
 // 只依赖 ports / store / jobs-runtime / 纯工具；共享助手以 deps 注入。
-import { ok, fail, AppError, isOk } from '../result.mjs';
+import { ok, fail, AppError } from '../result.mjs';
 import { maskLiveStreamId } from '../cart.mjs';
-import { createDanmakuPoller, danmakuCursor } from '../danmaku.mjs';
+import { danmakuCursor } from '../danmaku.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, createJob, canStopWithoutEntry } from '../jobs.mjs';
+import { buildDanmakuView, buildDanmakuPoller, runDanmakuTick } from '../shared/danmaku-shared.mjs';
 
 export function createDanmakuService(deps) {
   const {
@@ -14,30 +15,11 @@ export function createDanmakuService(deps) {
 
   function svc_danmakuView(accountId) {
     const id = String(accountId ?? '');
-    const entry = danmakuPollers.get(id);
-    const rec = jobs.view(JOB_KINDS.danmaku.kind, id);
-    if (!entry && !rec) return null;
-    const base = rec || {};
-    return {
-      kind: JOB_KINDS.danmaku.kind,
-      accountId: id,
-      status: base.status || (entry && entry.poller && entry.poller.stopped ? 'paused' : 'idle'),
-      statusText: base.statusText || '',
-      running: Boolean(base.running),
-      paused: Boolean(base.paused),
-      pauseReason: String(base.pauseReason || ''),
-      pauseReasonText: String(base.pauseReasonText || ''),
-      resumeHint: String(base.resumeHint || ''),
-      seenCount: entry ? entry.poller.seenSize : 0,
-      streak: entry ? entry.poller.streak : 0,
-      newCount: entry ? entry.newCount : 0,
-      selfSkipped: entry ? entry.selfSkipped : 0,
-      autoReplies: entry ? entry.autoReplies.slice(-20) : [],
-      lastComments: entry ? entry.lastComments.slice(-30) : [],
-      liveStreamIdMasked: base.cursor && base.cursor.liveStreamId
-        ? maskLiveStreamId(base.cursor.liveStreamId) : '—',
-      message: String(base.message || ''),
-    };
+    return buildDanmakuView({
+      id,
+      entry: danmakuPollers.get(id),
+      rec: jobs.view(JOB_KINDS.danmaku.kind, id),
+    });
   }
 
   // 启动主体：全新启动(warmup=false) 与 重启恢复(warmup=true + 历史 recentIds) 共用。
@@ -61,27 +43,11 @@ export function createDanmakuService(deps) {
         lastComments: [], autoReplies: [], timer: null, hasTimer: false, fetchOnce: null,
       };
       const sender = commentSenderFor(id);
-      const poller = createDanmakuPoller({
-        liveId: live.id, accountId: id, profile,
-        getKeywords: () => replyStore.listKeywordReplies(id).filter((r) => Number(r.enabled) === 1),
-        emitDanmaku: (c) => {
-          entry.lastComments.push(c);
-          if (entry.lastComments.length > 200) entry.lastComments.shift();
-          emit('danmaku', { accountId: id, kind: 'comment', comment: c });
-        },
-        emitAutoReply: (e) => {
-          entry.autoReplies.push(e);
-          if (entry.autoReplies.length > 100) entry.autoReplies.shift();
-          emit('danmaku', { accountId: id, kind: 'autoReply', ...e });
-        },
-        emitLog: (m) => { void log(id, 'info', 'danmaku', String(m)); },
-        emitError: (m) => { void log(id, 'warn', 'danmaku_error', String(m)); },
-        emitLiveStopped: (m) => {
-          void svc_pauseDanmaku({ accountId: id, reason: String(m), reasonCode: JOB_PAUSE_REASON.RECONCILE });
-        },
-        sendReply: async (p) => sender.send({ liveId: p.liveId, content: p.content }),
-        warmup, initialSeen,
-        now: now, sleep: followSleep || undefined,
+      const poller = buildDanmakuPoller({
+        liveId: live.id, accountId: id, profile, entry, replyStore, emit,
+        log: (level, kind, message) => log(id, level, kind, message),
+        pause: (reason) => svc_pauseDanmaku({ accountId: id, reason, reasonCode: JOB_PAUSE_REASON.RECONCILE }),
+        sender, warmup, initialSeen, now: now, sleep: followSleep || undefined,
       });
       entry.poller = poller;
       danmakuPollers.set(id, entry);
@@ -91,38 +57,15 @@ export function createDanmakuService(deps) {
       });
       // 每轮拉取作为一拍：挂到 entry.fetchOnce 供同进程 resume 复用。
       const svc_fetchOnce = async () => {
-        if (!entry.running || poller.stopped) return;
-        let comments = null;
-        let lastErr = null;
-        for (let attempt = 0; attempt <= 2; attempt += 1) {
-          try {
-            const r = await client.fetchLatestComments({ liveStreamId: live.id });
-            if (!isOk(r)) { lastErr = r.error?.message || '拉取失败'; break; }
-            comments = r.value;
-            break;
-          } catch (e) { lastErr = String(e?.message || e); }
-        }
-        if (!entry.running || poller.stopped) return;
-        const out = await poller.processComments(comments === null ? [] : comments, null);
-        // P3-6：累计本会话新增/自身过滤数，与 seenCount 同口径；不再用 seenSize 冒充、不再每拍清零。
-        entry.newCount += Number(out.newCount) || 0;
-        entry.selfSkipped += Number(out.selfSkipped) || 0;
-        if (out.newCount) await log(id, 'info', 'danmaku_new', '新增 ' + out.newCount + ' 条弹幕');
-        if (comments === null) await log(id, 'warn', 'danmaku_error', '弹幕拉取失败：' + lastErr);
-        const cursor = danmakuCursor(live.id, {
-          seenCount: poller.seenSize, streak: poller.streak,
-          selfSkipped: entry.selfSkipped, newCount: entry.newCount, recentIds: poller.recentSeenIds(200),
+        const stopNow = await runDanmakuTick({
+          id, entry, poller, client, liveId: live.id, jobsRuntime,
+          log: (level, kind, message) => log(id, level, kind, message),
+          // emitLiveStopped 已触发 pause；这里仅当仍在跑时才兜一次，避免重复停线。
+          onShouldStop: () => svc_pauseDanmaku({
+            accountId: id, reason: '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE,
+          }),
         });
-        try {
-          await jobsRuntime.syncCursor(JOB_KINDS.danmaku.kind, id, cursor);
-          // pause/stop 写台账用的是 entry.job.cursor，同步成最新避免覆盖 recentIds。
-          entry.job.setCursor(cursor);
-        } catch { /* 台账写入失败不阻断监听 */ }
-        // emitLiveStopped 已触发 pause；这里仅当仍在跑时才兜一次，避免重复停线。
-        if (out.shouldStop && entry.running) {
-          await svc_pauseDanmaku({ accountId: id, reason: '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE });
-          return;
-        }
+        if (stopNow) return;
         if (entry.running && !poller.stopped) followSchedule(entry, svc_fetchOnce, 3000);
       };
       entry.fetchOnce = svc_fetchOnce;
