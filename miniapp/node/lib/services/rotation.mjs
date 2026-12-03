@@ -344,9 +344,12 @@ export function createRotationService(deps) {
           message: String(out.message || ''),
         });
       } else {
-        // 游标每拍落一次：崩溃时最多丢掉「正在飞的那一拍」，不会丢掉整轮进度。
-        await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, { status: JOB_STATUS.RUNNING, cursor: entry.rotation.cursor() });
-        svc_rotationSchedule(id, out.waitMs);
+        // 在飞时用户可能已暂停/停止：只补游标（不传 status 即沿用原值），绝不写回运行中、
+        // 也不再排下一拍。否则界面显示在跑、磁盘也记 running，实际已经停了。
+        const live = entry.rotation.status === ROTATION_STATUS.RUNNING;
+        const cursor = entry.rotation.cursor();
+        await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, live ? { status: JOB_STATUS.RUNNING, cursor } : { cursor });
+        if (live) svc_rotationSchedule(id, out.waitMs);
       }
       emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return out;

@@ -442,5 +442,47 @@ await testAsync('P2-15 任务状态变更推送 jobs 事件；每拍游标微调
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// 暂停与在途一拍并发：收尾不得把台账从 paused 写回 running
+// ---------------------------------------------------------------------------
+await testAsync('E-race 讲解请求在飞时暂停：该拍收尾后台账仍是 paused，且不再排下一拍', async () => {
+  const dir = t.dir + '-race';
+  const client = makeClient();
+  // 让 recordStart 挂起，制造「暂停时有一拍讲解请求在飞」的窗口。
+  let releaseStart = null;
+  const gate = new Promise((r) => { releaseStart = r; });
+  client.recordStart = async (args) => {
+    client.calls.start.push(Number(args.itemId));
+    await gate;
+    return ok({ result: 1 });
+  };
+  const { d, timers } = await makeDomain(dir, client);
+  const accountId = await seed(d);
+  await d.startRotation({ accountId });
+  equal(d.jobView('rotation', accountId).status, JOB_STATUS.RUNNING, '开始后应为运行中');
+
+  // 一拍启动，卡在 recordStart 上不返回。
+  const tickP = d.rotationTick({ accountId });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const paused = await d.pauseRotation({ accountId, reason: '用户暂停轮换' });
+  assert(paused.ok, '暂停失败：' + (paused.error && paused.error.message));
+  equal(paused.value.status, JOB_STATUS.PAUSED, '暂停接口必须如实返回 paused');
+
+  // 暂停之后、放行之前记下定时器数量：收尾不该再排新的一拍。
+  const scheduledAfterPause = timers.tasks.length;
+
+  releaseStart();
+  await tickP;
+
+  equal(d.jobView('rotation', accountId).status, JOB_STATUS.PAUSED,
+    '在途那一拍收尾把台账从 paused 写回了 ' + d.jobView('rotation', accountId).status);
+  const disk = await latestOnDisk(dir);
+  equal(disk.last.status, 'paused', '磁盘台账也被写回了 ' + disk.last.status);
+  equal(timers.tasks.length, scheduledAfterPause, '暂停后仍在排下一拍定时器');
+
+  await d.dispose();
+});
+
 summary();
 t.cleanup();
