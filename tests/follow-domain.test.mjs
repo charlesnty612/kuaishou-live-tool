@@ -496,4 +496,18 @@ await testAsync('P1-29 自定义间隔 300s：间隔一路带到恢复后的排�
   await d.dispose();
 });
 
+// ---------- P1-32：导入结果要把「输入内重复」也算进 dups ----------
+await testAsync('P1-32 文本内部重复词：dups 报出来，界面与日志口径一致', async () => {
+  const dir = path.join(t.dir, 'import-dups');
+  const { d } = await setup(dir, makeClient());
+  const text = '拍了\t催单\n拍了\t另一句（重复）\n加急\t优先处理';
+  const r = await d.importKeywordReplies({ accountId: ACCOUNT, text });
+  assert(r.ok, JSON.stringify(r));
+  equal(r.value.dups, 1, '输入内重复 1 行必须计入 dups');
+  equal(r.value.added, 2, '去重后两条真正入库');
+  equal(r.value.exists, 0);
+  equal(d.listKeywordReplies({ accountId: ACCOUNT }).value.length, 2);
+  await d.dispose();
+});
+
 summary();

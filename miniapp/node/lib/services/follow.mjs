@@ -48,11 +48,13 @@ export function createFollowService(deps) {
         '没有可导入的行（格式：关键词<Tab>回复；每行一条）' + (parsed.badLines.length ? '，格式错误 ' + parsed.badLines.length + ' 行' : '')));
     }
     const out = await replyStore.importKeywordReplies(id, parsed.pairs);
+    // P1-32：store 收到的是已去重 pairs，它自己的 dups 恒为 0；输入内的重复在 parsed.dups 里。
+    const dups = (parsed.dups || 0) + (out.dups || 0);
     await log(id, 'info', 'reply_kw_import',
-      '批量导入关键词：新增 ' + out.added + '，库内重复 ' + out.exists + '，输入内重复 ' + out.dups
+      '批量导入关键词：新增 ' + out.added + '，库内重复 ' + out.exists + '，输入内重复 ' + dups
       + (parsed.badLines.length ? '，格式错误 ' + parsed.badLines.length + ' 行' : ''));
     emit('reply', { accountId: id, kind: 'keywords' });
-    return ok({ ...out, badLines: parsed.badLines, keywords: replyStore.listKeywordReplies(id) });
+    return ok({ ...out, dups, badLines: parsed.badLines, keywords: replyStore.listKeywordReplies(id) });
   }
 
   async function svc_updateKeywordReply({ accountId, id: kwId = '', replyContent, enabled } = {}) {
