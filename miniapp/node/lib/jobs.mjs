@@ -350,7 +350,8 @@ export function pauseVerdict(entryStatus, viewStatus) {
   const s = entryStatus || viewStatus;
   if (!s) return 'reject';
   if (s === JOB_STATUS.PAUSED) return 'idempotent';
-  return 'proceed';
+  // P1-18：只有 RUNNING 可推进；IDLE 等其它合法态一律拒绝（原先会放行）。
+  return s === JOB_STATUS.RUNNING ? 'proceed' : 'reject';
 }
 
 /** 无内存 entry 时的停止判定：仅「台账存在且非 STOPPED」可收口成终态（重启后的 PAUSED 要能停）。 */

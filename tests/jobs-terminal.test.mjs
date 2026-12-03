@@ -25,4 +25,11 @@ test('canStopWithoutEntry：无台账或 STOPPED 不可停，PAUSED/RUNNING 可�
   equal(canStopWithoutEntry({ status: 'running' }), true);
 });
 
+test('P1-18 pauseVerdict：只有 RUNNING 可推进，IDLE 等其它合法态一律 reject', () => {
+  equal(pauseVerdict('idle', undefined), 'reject');
+  equal(pauseVerdict('idle', 'idle'), 'reject');
+  equal(pauseVerdict('running', 'running'), 'proceed');
+  equal(pauseVerdict('paused', 'running'), 'idempotent', 'PAUSED 幂等优先，不被 RUNNING 视图放行');
+});
+
 summary();
