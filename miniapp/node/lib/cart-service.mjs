@@ -153,7 +153,10 @@ export async function writeCart({
           return {
             outcome: verdict.verdict === RECHECK.ACHIEVED ? CART_WRITE.OK
               : (verdict.verdict === RECHECK.NOT_ACHIEVED ? CART_WRITE.FAILED : CART_WRITE.UNKNOWN),
-            errText: verdict.detail, curIds: verdict.curIds || remainingAfter(before, currentAfter),
+            // P2-4：回查 UNKNOWN/NOT_ACHIEVED 时 curIds 用写前真实快照，
+            // 不猜写后预测态（平台可能已生效，猜预测态会和实际车况对不上）。
+            errText: verdict.detail,
+            curIds: verdict.curIds || (verdict.verdict === RECHECK.ACHIEVED ? remainingAfter(before, currentAfter) : before),
             events, writeCalls, capacityFull: false, notOnShelf: [],
           };
         }

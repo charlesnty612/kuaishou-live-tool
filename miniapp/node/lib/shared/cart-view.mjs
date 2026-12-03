@@ -21,10 +21,11 @@ export function buildCartItems({ ids = [], sales = {}, fixedIds, localRows = [] 
 }
 
 /** 结算结果文案：豁免 / 成交读不到 / 下车未确认三种情况都必须说清楚。 */
-export function settleMessage({ upgraded = 0, removed = 0, removeUnknown = 0, exemptCount = 0, unknownCount = 0 } = {}) {
+export function settleMessage({ upgraded = 0, removed = 0, removeFailed = 0, removeUnknown = 0, exemptCount = 0, unknownCount = 0 } = {}) {
   return '结算完成：升级固定 ' + upgraded + ' 件，清下车 ' + removed + ' 件'
     + (exemptCount > 0 ? '、豁免 ' + exemptCount + ' 件（刚上车尚未讲解）' : '')
     + (unknownCount ? '；' + unknownCount + ' 件成交读不到已保留' : '')
+    + (removeFailed ? '；下车失败 ' + removeFailed + ' 件（未重发）' : '')
     + (removeUnknown ? '；' + removeUnknown + ' 件下车结果未知（未重发）' : '');
 }
 

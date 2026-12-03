@@ -434,6 +434,21 @@ await testAsync('写车 5xx + 回查也读不到：结论是"不知道"，不谎
   equal(cli.calls.modify.length, 1);
 });
 
+await testAsync('P2-4 重试无 result=1 且回查 UNKNOWN：curIds 用写前快照，不猜写后预测态', async () => {
+  const cli = makeCartClient({
+    onsaleScript: [
+      ok({ data: { commodityCardList: cards([1, 9]) } }), // 快照过期后的刷新读车
+      fail(new AppError('NETWORK_ERROR', '回查读车失败')), // recheck 读不到 -> UNKNOWN
+    ],
+    modifyScript: [
+      ok({ result: 0, error_msg: '挂车商品已产生变更' }),
+      ok({ result: 2 }), // 重试成功但没给 result=1 -> 进入 recheck
+    ],
+  });
+  const out = await writeCart({ client: cli, liveStreamId: 1001, opType: 'ADD', beforeIds: [1], afterIds: [1, 2] });
+  equal(out.outcome, CART_WRITE.UNKNOWN);
+  equal(out.curIds, [1, 9], 'UNKNOWN 时用刷新后的真实读车态，不能猜写后预测态 [2]');
+});
 await testAsync('写车遇到快照过期：重读快照后允许重试一次（用的是新快照，不是重放）', async () => {
   const cli = makeCartClient({
     onsaleScript: ok({ data: { commodityCardList: cards([1, 9]) } }), // 平台真实车比我们的快照多一个

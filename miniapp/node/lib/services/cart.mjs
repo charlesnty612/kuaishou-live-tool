@@ -358,9 +358,14 @@ export function createCartService(deps) {
         const batches = [];
         for (let i = 0; i < plan.remove.length; i += CART_BATCH) batches.push(plan.remove.slice(i, i + CART_BATCH));
         let cur = fresh.ids;
-        for (const batch of batches) {
+        for (let i = 0; i < batches.length; i += 1) {
+          const batch = batches[i];
           const out = await removeFromCart({ client, liveStreamId: live.id, ids: batch, sleep: explainSleep || undefined });
-          if (out.readFailed) { removeFailed += batch.length; break; }
+          // P2-5：读车失败后整批链断掉，剩余未跑的批次也算「未清成」，不能只记当前批。
+          if (out.readFailed) {
+            removeFailed += batches.slice(i).reduce((n, b) => n + b.length, 0);
+            break;
+          }
           if (out.outcome === 'ok') { removed += out.removed; cur = out.ids || cur; }
           else if (out.outcome === 'unknown') removeUnknown += batch.length;
           else removeFailed += batch.length;
@@ -379,7 +384,7 @@ export function createCartService(deps) {
         unknownSales: plan.unknown.length, plan,
         count: fresh.ids.length,
         message: settleMessage({
-          upgraded, removed, removeUnknown,
+          upgraded, removed, removeFailed, removeUnknown,
           exemptCount: plan.exempt.length, unknownCount: plan.unknown.length,
         }),
         cart: null, live: liveView(id),

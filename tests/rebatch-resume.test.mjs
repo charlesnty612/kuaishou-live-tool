@@ -146,4 +146,24 @@ test('备货对账是纯函数：不改输入', () => {
   equal(JSON.stringify(p), sp);
 });
 
+test('P2-7 对账 changed：逐项比对 evict，而非只看首元素/恒假的 length 比较', () => {
+  // remainingEvictSaved = [101,102]；平台的 evictable 顺序变成 [101,200,102,300]。
+  // 旧实现只比首元素（101===101）且 length===pairs 恒真 -> changed=false，错。
+  const cursor = rbCursor({
+    plan: { evict: [100, 101, 102], add: [400, 500] }, evictCursor: 1, addCursor: 0,
+    cur: [101, 200, 102, 300],
+  });
+  const r = planRebatchResume({ cursor, platform: rbPlatform({ ids: [101, 200, 102, 300] }) });
+  equal(r.verdict, RESUME_VERDICT.CART_CHANGED, '第二项变了却没判重建');
+  equal(r.action, RESUME_ACTION.REBUILD);
+});
+
+test('P2-7 对账 changed：evict 长度变化（只剩一项）也要判重建', () => {
+  const cursor = rbCursor({
+    plan: { evict: [100, 101, 102], add: [400, 500] }, evictCursor: 1, addCursor: 0,
+    cur: [101, 200, 300],
+  });
+  const r = planRebatchResume({ cursor, platform: rbPlatform({ ids: [101, 200, 300] }) });
+  equal(r.verdict, RESUME_VERDICT.CART_CHANGED, '剩余 2 项变成 1 项却没判重建');
+});
 summary();

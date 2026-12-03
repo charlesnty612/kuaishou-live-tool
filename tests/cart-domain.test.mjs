@@ -7,6 +7,7 @@ import { LiveAssistantDomain } from '../miniapp/node/lib/domain.mjs';
 import { Authorizer } from '../miniapp/node/lib/auth.mjs';
 import { dirs } from '../miniapp/node/lib/paths.mjs';
 import { ok, fail, AppError } from '../miniapp/node/lib/result.mjs';
+import { settleMessage } from '../miniapp/node/lib/shared/cart-view.mjs';
 import { testAsync, assert, equal, tempDir, summary, fakeClock } from './_harness.mjs';
 
 const t = tempDir('ks-cart-domain-');
@@ -676,6 +677,40 @@ await testAsync('P1-2 文案：正式结算在有豁免件时点名豁免件数'
   await d.dispose();
 });
 
+await testAsync('P2-5 settleMessage：removeFailed>0 报失败件数；=0 时文案逐字不变（R6）', async () => {
+  // R6：既有精确串必须逐字保持
+  equal(settleMessage({ upgraded: 0, removed: 0, exemptCount: 1 }),
+    '结算完成：升级固定 0 件，清下车 0 件、豁免 1 件（刚上车尚未讲解）');
+  const withFail = settleMessage({ upgraded: 0, removed: 0, removeFailed: 3, exemptCount: 1 });
+  assert(withFail.includes('失败 3 件'), withFail);
+});
+
+await testAsync('P2-5 分批清车首读失败：剩余批次也计入 removeFailed（不漏报）', async () => {
+  // 51 件 -> 2 批（CART_BATCH=50）；第一批读车失败提前退出，剩余 1 件也要计入失败。
+  const ids51 = Array.from({ length: 51 }, (_, i) => 1000 + i);
+  let onsaleCount = 0;
+  let failOn = -1;
+  const zeroCart = ok({ data: { commodityCardList: cards(ids51, Object.fromEntries(ids51.map((id) => [id, 0]))) } });
+  const client = makeClient({
+    onsale: () => { onsaleCount += 1; return onsaleCount === failOn ? fail(new AppError('NETWORK_ERROR', '清车读失败')) : zeroCart; },
+    waitOnSale: ok({ data: { liveStreamId: 9001 } }),
+    modify: ok({ result: 1 }),
+  });
+  const d = await makeDomain(path.join(t.dir, 'settle-readfail'), client);
+  const acc = await seedAccount(d);
+  await seedItems(d, acc, ids51.map(String));
+  const add = await d.addToCart({ accountId: acc, ids: ids51.map(String) });
+  assert(add.ok, JSON.stringify(add.error));
+  // 全部讲过一轮 -> 不再豁免，进入 remove 计划
+  for (const id of ids51) d.catalog.markExplained(acc, String(id));
+  // settleCart 的第 1 次读车正常，第 2 次（第一批清车的 removeFromCart）读失败
+  onsaleCount = 0; failOn = 2;
+  const r = await d.settleCart({ accountId: acc });
+  assert(r.ok, JSON.stringify(r.error));
+  equal(r.value.removeFailed, 51, '首批读失败后剩余批次没计入');
+  assert(r.value.message.includes('失败 51 件'), r.value.message);
+  await d.dispose();
+});
 await testAsync('C12 结算：写车失败不谎报成功（removed 只计真正的成功）', async () => {
   const client = makeClient({
     onsale: [ok({ data: { commodityCardList: cards([101, 102], { 101: 0, 102: 0 }) } }),

@@ -421,7 +421,12 @@ export function planRebatchResume({ cursor = {}, platform = {} } = {}) {
     };
   }
 
-  const changed = dropped > 0 || plan.evict.length !== pairs || (remainingEvictSaved.length && plan.evict[0] !== remainingEvictSaved[0]);
+  // P2-7：plan.evict = evictable.slice(0, pairs) 恒使 length===pairs，旧比较是恒假；
+  // 且只比首元素会漏掉后续项变化。改为逐项比对实际下车计划与台账剩余，
+  // addOnly 分支 finalPlan.evict 为空、与 remainingEvictSaved 不等即判 changed。
+  const evictChanged = finalPlan.evict.length !== remainingEvictSaved.length
+    || finalPlan.evict.some((id, i) => id !== remainingEvictSaved[i]);
+  const changed = dropped > 0 || evictChanged;
   const note = changed
     ? '恢复前对账：车上集合已变，已按平台现状重建本批计划（剩余 ' + finalPlan.add.length + ' 对'
       + (dropped ? '，其中 ' + dropped + ' 件已在车上不再重复上车' : '') + '）'
