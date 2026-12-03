@@ -622,5 +622,158 @@ await testAsync('P2-7 采集：stop 后 pause 被拒且台账仍 stopped', async
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// E-race：暂停/停止时有一拍在飞，收尾不得把台账写回 running
+// ---------------------------------------------------------------------------
+await testAsync('E-race 采集：暂停时有一拍在飞，收尾后台账仍是 paused 且不再排拍', async () => {
+  const dir = t.dir + '-race-col';
+  let release; const gate = new Promise((r) => { release = r; });
+  const client = makeClient();
+  const baseSearch = client.searchItems;
+  let gated = false;
+  client.searchItems = async (payload) => {
+    if (!gated) { gated = true; await gate; }
+    return baseSearch(payload);
+  };
+  const { d, timers } = await makeDomain(dir, client, {});
+  const accountId = await seedAccount(d);
+  await d.addKeywords({ accountId, text: '口红' });
+  const started = await d.startCollection({ accountId, hours: 1, preset: 'off' });
+  assert(started.ok, JSON.stringify(started));
+
+  const tickP = d.collectionTick({ accountId });
+  for (let i = 0; i < 200 && !gated; i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert(gated, '没有制造出「有一拍在飞」的窗口');
+
+  const paused = await d.pauseCollection({ accountId, reason: '用户暂停采集' });
+  assert(paused.ok, JSON.stringify(paused));
+  equal(paused.value.status, JOB_STATUS.PAUSED, '暂停接口必须如实返回 paused');
+  const scheduledAfterPause = timers.tasks.length;
+
+  release();
+  let out; try { out = await tickP; } catch (e) { out = { action: 'threw:' + e.message }; }
+
+  equal(d.jobView('collection', accountId).status, JOB_STATUS.PAUSED,
+    '在途那一拍收尾把台账写回了 ' + d.jobView('collection', accountId).status
+    + '（tickAction=' + out.action + '）');
+  const rec = await latest(dir, 'collection');
+  equal(rec.status, 'paused', '磁盘台账也被写回了 ' + rec.status);
+  equal(timers.tasks.length, scheduledAfterPause, '暂停后仍在排下一拍定时器');
+  await d.dispose();
+});
+
+await testAsync('E-race 采集：停止时有一拍在飞，收尾后台账仍是 stopped', async () => {
+  const dir = t.dir + '-race-col-stop';
+  let release; const gate = new Promise((r) => { release = r; });
+  const client = makeClient();
+  const baseSearch = client.searchItems;
+  let gated = false;
+  client.searchItems = async (payload) => {
+    if (!gated) { gated = true; await gate; }
+    return baseSearch(payload);
+  };
+  const { d, timers } = await makeDomain(dir, client, {});
+  const accountId = await seedAccount(d);
+  await d.addKeywords({ accountId, text: '口红' });
+  await d.startCollection({ accountId, hours: 1, preset: 'off' });
+
+  const tickP = d.collectionTick({ accountId });
+  for (let i = 0; i < 200 && !gated; i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert(gated, '没有制造出「有一拍在飞」的窗口');
+
+  const stopped = await d.stopCollection({ accountId });
+  assert(stopped.ok, JSON.stringify(stopped));
+  const scheduledAfterStop = timers.tasks.length;
+
+  release();
+  let out; try { out = await tickP; } catch (e) { out = { action: 'threw:' + e.message }; }
+
+  equal(d.jobView('collection', accountId).status, JOB_STATUS.STOPPED,
+    '在途那一拍收尾把停止的终态降级成了 ' + d.jobView('collection', accountId).status
+    + '（tickAction=' + out.action + '）');
+  const rec = await latest(dir, 'collection');
+  equal(rec.status, 'stopped', '磁盘台账被降级成了 ' + rec.status);
+  equal(timers.tasks.length, scheduledAfterStop, '停止后仍在排下一拍定时器');
+  await d.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// E-race backlog：暂停/停止时有一拍在飞，收尾不得把台账写回 running
+// ---------------------------------------------------------------------------
+const makeGatedClient = () => {
+  let release; let gated = false;
+  const gate = new Promise((r) => { release = r; });
+  const client = makeClient();
+  const base = client.saveShelfItem;
+  client.saveShelfItem = async (payload) => {
+    if (!gated) { gated = true; await gate; }
+    return base(payload);
+  };
+  return { client, release: () => release(), isGated: () => gated };
+};
+
+await testAsync('E-race 补上架：暂停时有一拍在飞，收尾后台账仍是 paused 且不再排拍', async () => {
+  const dir = t.dir + '-race-bl';
+  const { client, release, isGated } = makeGatedClient();
+  const { d, timers } = await makeDomain(dir, client, {});
+  const accountId = await seedAccount(d);
+  // 直接落本地库的「待上货架」行：importIds 要过平台校验，这里只需积压池非空。
+  for (const id of [1, 2, 3]) {
+    await d.catalog.addLocal(accountId, { relItemId: String(id), distributeItemId: 'd' + id, title: '商品' + id, soldCountThirtyDays: '9' }, { shelved: false, addedFrom: 'seed' });
+  }
+  const started = await d.startBacklog({ accountId });
+  assert(started.ok, JSON.stringify(started));
+
+  const tickP = d.backlogTick({ accountId });
+  for (let i = 0; i < 200 && !isGated(); i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert(isGated(), '没有制造出「有一拍在飞」的窗口');
+
+  const paused = await d.pauseBacklog({ accountId, reason: '用户暂停补上架' });
+  assert(paused.ok, JSON.stringify(paused));
+  equal(paused.value.status, JOB_STATUS.PAUSED, '暂停接口必须如实返回 paused');
+  const scheduledAfterPause = timers.tasks.length;
+
+  release();
+  let out; try { out = await tickP; } catch (e) { out = { action: 'threw:' + e.message }; }
+
+  equal(d.jobView('backlog', accountId).status, JOB_STATUS.PAUSED,
+    '在途那一拍收尾把台账写回了 ' + d.jobView('backlog', accountId).status
+    + '（tickAction=' + out.action + '）');
+  const rec = await latest(dir, 'backlog');
+  equal(rec.status, 'paused', '磁盘台账也被写回了 ' + rec.status);
+  equal(timers.tasks.length, scheduledAfterPause, '暂停后仍在排下一拍定时器');
+  await d.dispose();
+});
+
+await testAsync('E-race 补上架：停止时有一拍在飞，收尾后台账仍是 stopped', async () => {
+  const dir = t.dir + '-race-bl-stop';
+  const { client, release, isGated } = makeGatedClient();
+  const { d, timers } = await makeDomain(dir, client, {});
+  const accountId = await seedAccount(d);
+  for (const id of [1, 2, 3]) {
+    await d.catalog.addLocal(accountId, { relItemId: String(id), distributeItemId: 'd' + id, title: '商品' + id, soldCountThirtyDays: '9' }, { shelved: false, addedFrom: 'seed' });
+  }
+  await d.startBacklog({ accountId });
+
+  const tickP = d.backlogTick({ accountId });
+  for (let i = 0; i < 200 && !isGated(); i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert(isGated(), '没有制造出「有一拍在飞」的窗口');
+
+  const stopped = await d.stopBacklog({ accountId });
+  assert(stopped.ok, JSON.stringify(stopped));
+  const scheduledAfterStop = timers.tasks.length;
+
+  release();
+  let out; try { out = await tickP; } catch (e) { out = { action: 'threw:' + e.message }; }
+
+  equal(d.jobView('backlog', accountId).status, JOB_STATUS.STOPPED,
+    '在途那一拍收尾把停止终态降级成了 ' + d.jobView('backlog', accountId).status
+    + '（tickAction=' + out.action + '）');
+  const rec = await latest(dir, 'backlog');
+  equal(rec.status, 'stopped', '磁盘台账被降级成了 ' + rec.status);
+  equal(timers.tasks.length, scheduledAfterStop, '停止后仍在排下一拍定时器');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

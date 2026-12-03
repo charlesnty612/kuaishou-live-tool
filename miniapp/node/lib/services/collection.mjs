@@ -365,6 +365,15 @@ export function createCollectionService(deps) {
     try {
       const run = entry.run;
       if (run.status !== COLLECTION_STATUS.RUNNING) return { action: 'idle', stop: false, waitMs: 0 };
+      // 收尾：await 之后用户可能已暂停/停止。此时只能沿用台账原状态（不传 status 即沿用），
+      // 绝不写回 RUNNING、也不再排下一拍；否则界面显示在跑、磁盘也记 running，停止终态会被降级。
+      const settleTail = async (waitMs) => {
+        // 复读 entry.run（不闭包 tick 开头的 run）：暂停→继续会换新 run 对象，
+        // 旧对象的状态已过期，用它判断会把「刚继续」误判成已停。
+        const live = entry.run && entry.run.status === COLLECTION_STATUS.RUNNING;
+        await jobsRuntime.sync(JOB_KINDS.collection.kind, id, live ? { status: JOB_STATUS.RUNNING } : {});
+        if (live) jobsRuntime.schedule(entry, waitMs, () => svc_collectionTick({ accountId: id }));
+      };
 
       // ---- 1) 本词到点：换词（不管有没有新品）----
       if (run.due(now())) {
@@ -383,8 +392,7 @@ export function createCollectionService(deps) {
               { rounds, waitMs: wait });
           }
         }
-        await jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
-        jobsRuntime.schedule(entry, wait, () => svc_collectionTick({ accountId: id }));
+        await settleTail(wait);
         await log(id, 'info', 'collection_keyword_switch',
           '换词：' + (before ? '「' + before + '」' : '') + ' → 「' + run.keyword + '」', { waitMs: wait });
         emit('collection', { accountId: id, view: svc_collectionView(id) });
@@ -458,8 +466,7 @@ export function createCollectionService(deps) {
           return { action: 'paused', stop: true, message, waitMs: 0 };
         }
         const wait = run.nextWaitMs();
-        await jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
-        jobsRuntime.schedule(entry, wait, () => svc_collectionTick({ accountId: id }));
+        await settleTail(wait);
         await log(id, 'warn', 'collection_error',
           '采集请求失败（第 ' + streak + ' 次连续失败，' + err.kind + '）：' + String(err.detail || '')
           + '；' + Math.round(wait / 1000) + ' 秒后重试', { streak, kind: err.kind, waitMs: wait });
@@ -529,8 +536,7 @@ export function createCollectionService(deps) {
         wait = run.nextWaitMs();
       }
 
-      await jobsRuntime.sync(JOB_KINDS.collection.kind, id, { status: JOB_STATUS.RUNNING });
-      jobsRuntime.schedule(entry, wait, () => svc_collectionTick({ accountId: id }));
+      await settleTail(wait);
       emit('collection', { accountId: id, view: svc_collectionView(id) });
       return { action, stop: false, waitMs: wait, ...counts, status: groupOut.status };
     } catch (e) {

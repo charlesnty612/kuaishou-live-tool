@@ -269,6 +269,13 @@ export function createBacklogService(deps) {
     entry.busy = true;
     try {
       if (entry.status !== COLLECTION_STATUS.RUNNING) return { action: 'idle', stop: false, waitMs: 0 };
+      // 收尾：await 之后用户可能已暂停/停止（两者都会把 entry.status 置成非 RUNNING）。
+      // 此时只沿用台账原状态（不传 status），绝不写回 RUNNING、也不再排下一拍。
+      const settleTail = async (waitMs) => {
+        const live = entry.status === COLLECTION_STATUS.RUNNING;
+        await jobsRuntime.sync(JOB_KINDS.backlog.kind, id, live ? { status: JOB_STATUS.RUNNING } : {});
+        if (live) jobsRuntime.schedule(entry, waitMs, () => svc_backlogTick({ accountId: id }));
+      };
       const rows = catalog.listLocal(id);
       const out = await fillOneBacklog({
         rows,
@@ -291,8 +298,7 @@ export function createBacklogService(deps) {
           await log(id, 'info', 'backlog_idle',
             '积压已清空，进入低速轮询（每 ' + Math.round(backlogIdlePollMs / 1000) + ' 秒检查一次新积压）');
         }
-        await jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
-        jobsRuntime.schedule(entry, backlogIdlePollMs, () => svc_backlogTick({ accountId: id }));
+        await settleTail(backlogIdlePollMs);
         emit('backlog', { accountId: id, view: svc_backlogView(id) });
         return { action: 'empty', stop: false, waitMs: backlogIdlePollMs };
       }
@@ -318,8 +324,7 @@ export function createBacklogService(deps) {
           return { action: 'paused', stop: true, message, waitMs: 0 };
         }
         const wait = errorBackoffMs({ streak: entry.errorStreak, baseMs: collectionRhythm.errorBackoffMs });
-        await jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
-        jobsRuntime.schedule(entry, wait, () => svc_backlogTick({ accountId: id }));
+        await settleTail(wait);
         await log(id, 'warn', 'backlog_error',
           '加货架异常（第 ' + entry.errorStreak + ' 次连续失败）：' + String(out.detail || '')
           + '；' + Math.round(wait / 1000) + ' 秒后重试', { streak: entry.errorStreak, waitMs: wait });
@@ -368,8 +373,7 @@ export function createBacklogService(deps) {
         (BACKLOG_KIND_TEXT[out.kind] || String(out.status)) + '：' + String(out.title || out.relItemId || '').slice(0, 60)
         + (out.detail ? '（' + out.detail + '）' : '') + '；剩余待上架 ' + buckets.pending + ' 件',
         { item: out.relItemId, kind: out.kind, writes: out.writeCalls, pending: buckets.pending });
-      await jobsRuntime.sync(JOB_KINDS.backlog.kind, id, { status: JOB_STATUS.RUNNING });
-      jobsRuntime.schedule(entry, entry.intervalMs, () => svc_backlogTick({ accountId: id }));
+      await settleTail(entry.intervalMs);
       emit('backlog', { accountId: id, view: svc_backlogView(id) });
       return {
         action: out.status, stop: false, waitMs: entry.intervalMs,
