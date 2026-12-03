@@ -180,15 +180,26 @@ await testAsync('applyShelfOne：平台要确认时发 ignore + 重发一次同�
   assert(out.writeCalls <= SHELF_MAX_WRITE_CALLS, '写请求数超过上限，说明有多余的重发');
 });
 
-await testAsync('applyShelfOne：ignore 失败时按"不知道"返回，绝不再发第二次 save', async () => {
+await testAsync('applyShelfOne：ignore 失败时按"确定未上架"返回，绝不再发第二次 save', async () => {
   const cli = makeShelfClient({
     save: ok({ pickSuccess: false, data: { remindContent: '新手期支付上限' } }),
     ignore: fail(new AppError('HTTP_ERROR', '标记确认失败')),
   });
   const out = await applyShelfOne({ client: cli, relItemId: 'r1', distributeItemId: 'd1' });
-  equal(out.state, SHELF_STATE.UNKNOWN);
+  equal(out.state, SHELF_STATE.FAILURE);
   equal(cli.calls.save.length, 1, '确认没做成就不能再发写');
   equal(cli.calls.ignore.length, 1);
+});
+
+await testAsync('P1-15 ignore 因登录态失效失败：sessionInvalid 必须透传（否则整批继续撞失效账号）', async () => {
+  const cli = makeShelfClient({
+    save: ok({ pickSuccess: false, data: { remindContent: '新手期支付上限' } }),
+    ignore: fail(new AppError('SESSION_INVALID', '登录态已失效')),
+  });
+  const out = await applyShelfOne({ client: cli, relItemId: 'r1', distributeItemId: 'd1' });
+  equal(out.state, SHELF_STATE.FAILURE);
+  equal(out.sessionInvalid, true, '失效确认没透传，上层不会中止整批');
+  equal(cli.calls.save.length, 1, '确认没做成就不能再发写');
 });
 
 await testAsync('applyShelfOne：平台明确拒绝（4xx）是 failure，可安全换条件再试', async () => {

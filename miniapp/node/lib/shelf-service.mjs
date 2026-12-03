@@ -94,12 +94,15 @@ export async function applyShelfOne({
   events.push({ kind: 'confirm', detail: verdict.remind });
   const ignored = await client.ignoreShelfRemind({ relItemId: rel, remindType: verdict.remindType });
   if (!isOk(ignored)) {
-    events.push({ kind: 'confirm_failed', detail: String(ignored.error?.message || '标记确认失败') });
+    // 平台已明确 pickSuccess=false 且要求确认；确认没做成、第二次 save 未发出
+    // ⇒ 确定未上架，按 FAILURE（可重试），不能打成 UNKNOWN 永久踢出自动链路。
+    const c = classifyCallError(ignored.error);
+    events.push({ kind: 'confirm_failed', detail: c.detail });
     return {
-      state: SHELF_STATE.UNKNOWN,
+      state: SHELF_STATE.FAILURE,
       detail: '平台要求确认，但确认没有成功（' + String(ignored.error?.message || '未知原因').slice(0, 100)
-        + '），未再发写请求；无法确认是否已上架',
-      remind: verdict.remind, authRequired: false, writeCalls: 1, sessionInvalid: false, events,
+        + '），未再发写请求；确定未上架',
+      remind: verdict.remind, authRequired: false, writeCalls: 1, sessionInvalid: c.sessionInvalid, events,
     };
   }
 

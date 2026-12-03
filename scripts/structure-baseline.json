@@ -41,7 +41,7 @@
     "services/rebatch.mjs": 448,
     "services/rotation.mjs": 383,
     "services/stock.mjs": 387,
-    "shelf-service.mjs": 129,
+    "shelf-service.mjs": 132,
     "stock-service.mjs": 345,
     "services/accounts.mjs": 585,
     "services/lifecycle.mjs": 179,
