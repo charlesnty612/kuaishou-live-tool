@@ -40,10 +40,10 @@ export function createRebatchService(deps) {
     const cursor = entry ? entry.cursor : (job && job.cursor) || {};
     const progress = rebatchProgress(cursor || {});
     const status = entry
-      ? (entry.paused ? JOB_STATUS.PAUSED : (entry.done ? JOB_STATUS.STOPPED : JOB_STATUS.RUNNING))
+      ? (entry.done ? JOB_STATUS.STOPPED : (entry.paused ? JOB_STATUS.PAUSED : JOB_STATUS.RUNNING))
       : (job ? job.status : JOB_STATUS.IDLE);
     const statusText = entry
-      ? (entry.paused ? '已暂停' : (entry.done ? '已停止' : '运行中'))
+      ? (entry.done ? '已停止' : (entry.paused ? '已暂停' : '运行中'))
       : (job ? job.statusText : '未开始');
     const titles = {};
     for (const row of catalog.listLocal(id)) titles[String(row.relItemId)] = row.title;
@@ -330,6 +330,7 @@ export function createRebatchService(deps) {
       return ok(jobView(JOB_KINDS.rebatch.kind, id));
     }
     entry.done = true;
+    entry.paused = false; // P0-5：终态优先，清掉暂停位，解除 start/resume 三向死锁
     entry.stopRequested = true;
     entry.message = String(reason);
     jobsRuntime.clear(entry);

@@ -44,6 +44,7 @@ export async function stopRebatchOffline({ entry, jobView, jobsRuntime, jobs, em
     return;
   }
   entry.done = true;
+  entry.paused = false; // N-2：与 P0-5 同型，失效停线也要清暂停位
   entry.stopRequested = true;
   entry.message = String(message);
   jobsRuntime.clear(entry);
