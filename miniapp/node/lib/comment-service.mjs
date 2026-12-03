@@ -18,7 +18,6 @@ const DEFINITE_FAILURE_CODES = new Set([
   ERROR_CODES.PLATFORM_ERROR,
   ERROR_CODES.HTTP_ERROR,
   ERROR_CODES.SESSION_INVALID,
-  ERROR_CODES.RATE_LIMITED,
   'BAD_REQUEST',
 ]);
 
@@ -35,6 +34,7 @@ export function createCommentSender({
   const interval = Math.max(0, Number(minIntervalMs) || 0);
   const limit = Math.max(1, Number(maxLen) || COMMENT_MAX_LEN);
   let lastTs = 0;                 // 上次「已登记发送」的时刻；0 = 从未发过
+  let rateLimitUntil = 0;         // P1-24：被 429 打到之后，这一时刻之前不许再发
   // P1-4：perform 入队后才执行；等待中的调用可被中止，不把评论通道堵成长锁。
   const enqueue = createSerialAbortableQueue();
 
@@ -49,7 +49,7 @@ export function createCommentSender({
     // lastTs===0 表示从未发过，首条不等。读-等-写在同一串行队列内，避免并发失效。
     const prevTs = lastTs;
     const sendAt = now();
-    const wait = prevTs === 0 ? 0 : gap - (sendAt - prevTs);
+    const wait = Math.max(prevTs === 0 ? 0 : gap - (sendAt - prevTs), rateLimitUntil - sendAt);
     const waitedMs = Math.max(0, wait);
     if (waitedMs > 0) await sleep(waitedMs);
     const base = { truncated, waitedMs, liveId, content: body };
@@ -73,6 +73,14 @@ export function createCommentSender({
     if (isFail(r)) {
       const code = r.error && r.error.code;
       const message = (r.error && r.error.message) || '发送失败';
+      if (code === ERROR_CODES.RATE_LIMITED) {
+        // P1-24：429 是平台明确要求降频。归还配额会让下一条 0ms 再发，变成连环 429；
+        // 这里保留登记时刻，并按 retryAfter 顺延冷却（没有 retryAfter 时兜底为常规间隔）。
+        const sec = Number(r.error && r.error.extra && r.error.extra.retryAfter);
+        const cool = Number.isFinite(sec) && sec > 0 ? sec * 1000 : gap;
+        rateLimitUntil = Math.max(rateLimitUntil, registeredAt + Math.max(cool, gap));
+        return { ...base, state: 'rejected', message, verified: false, quotaReturned: false, code };
+      }
       if (DEFINITE_FAILURE_CODES.has(code)) {
         // 平台明确拒绝：评论确实没发出去，归还配额到「发送前」，下次可立即重试。
         // 只有 lastTs 仍是本次登记值才回滚，绝不抹掉期间其它已登记发送的时刻。

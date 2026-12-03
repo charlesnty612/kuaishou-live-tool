@@ -234,4 +234,29 @@ await testAsync('P0-12 退避等待中被中止：这条不发，且不吃掉节
   equal(sent, ['A', 'C']);
 });
 
+// ---------- P1-24：429 不许归还配额（否则下一条 0ms 连发，连环 429） ----------
+await testAsync('P1-24 429 带 retryAfter：不回滚节流时钟，下一条按平台要求顺延冷却', async () => {
+  const env = mkEnv();
+  const sender = createCommentSender({
+    send: async () => appError(ERROR_CODES.RATE_LIMITED, '平台限流（429），请降低频率后再试', { retryAfter: 10 }),
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: 3000,
+  });
+  const out1 = await sender.send({ liveId: '9001', content: 'A' });
+  equal(out1.state, 'rejected', '限流仍是明确拒绝，不回查');
+  equal(out1.quotaReturned, false, '429 不归还配额');
+  const out2 = await sender.send({ liveId: '9001', content: 'B' });
+  assert(out2.waitedMs >= 10000, '必须等满平台要求的 10 秒冷却，实际 ' + out2.waitedMs);
+});
+
+await testAsync('P1-24 429 无 retryAfter：冷却窗口至少不少于常规节流窗口', async () => {
+  const env = mkEnv();
+  const sender = createCommentSender({
+    send: async () => appError(ERROR_CODES.RATE_LIMITED, '平台限流（429）'),
+    now: env.clock.now, sleep: env.sleep, minIntervalMs: 3000,
+  });
+  await sender.send({ liveId: '9001', content: 'A' });
+  const out2 = await sender.send({ liveId: '9001', content: 'B' });
+  assert(out2.waitedMs >= 3000, '没有 retryAfter 时兜底为常规节流窗口，实际 ' + out2.waitedMs);
+});
+
 summary();
