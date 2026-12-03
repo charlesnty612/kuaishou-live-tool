@@ -240,5 +240,37 @@ await testAsync('I1/I6：日志按账号可读，账号名在落盘文本里已�
   await d.dispose();
 });
 
+await testAsync('P1-7 账号执行任务中重新授权：返回 ACCOUNT_BUSY，不覆盖原登录态', async () => {
+  const dir = path.join(t.dir, 'auth-busy');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const secrets = new SecretStore({ dir: dirs(dir).secrets });
+  const before = await secrets.load('账号_10010001');
+  const held = d.locks.acquire('账号_10010001', { label: '自动更换商品', taskId: 'x-auth' });
+  assert(held.ok, '预置占用失败');
+  const r = await d.authorize({});
+  assert(!r.ok, '账号被占用时应拒绝授权');
+  equal(r.error.code, 'ACCOUNT_BUSY');
+  const after = await secrets.load('账号_10010001');
+  equal(after, before, '登录态不应被覆盖');
+  d.locks.release('账号_10010001', 'x-auth');
+  await d.dispose();
+});
+
+await testAsync('P2-1 校验 HTTP200 pickSuccess:false 触发停线通道（sessionInvalid + notifier）', async () => {
+  const dir = path.join(t.dir, 'check-expired-200');
+  const d = makeDomain(dir, { probe: async () => ok({ pickSuccess: false, pickFailMsg: '未登录' }) });
+  await d.init();
+  await d.authorize({}); // 授权后校验也是 200 pickSuccess:false -> expired
+  const snap = d.snapshot();
+  equal(snap.accounts[0].status, 'expired', 'HTTP200 判定失败也要标失效');
+  assert(snap.sessionInvalid.length >= 1, '没写进失效清单');
+  const logs = await d.recentLogs('账号_10010001', 200);
+  const rows = logs.value.rows.filter((r) => r.kind === 'session_invalid');
+  assert(rows.length >= 1, '没触发停线日志');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

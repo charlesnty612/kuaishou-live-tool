@@ -129,4 +129,20 @@ await testAsync('响应不是对象：走异常分支而不是冒充在线', asy
   assert(r.value.message.startsWith('异常:'), r.value.message);
 });
 
+await testAsync('P2-1 HTTP 200 pickSuccess:false + 未登录文案 -> expired（判定失败，非解析异常）', async () => {
+  const c = checkerWith(async () => ok({ pickSuccess: false, pickFailMsg: '未登录' }));
+  const r = await c.check({ accountId: '账号_10010001', cookies: [{ name: 'userId', value: '1' }] });
+  equal(r.value.status, 'expired');
+  assert(r.value.message.includes('未登录'), r.value.message);
+});
+
+await testAsync('P2-1 PLATFORM_ERROR 文案含登录失效关键词 -> expired；普通业务失败仍 offline', async () => {
+  const expired = checkerWith(async () => fail(new AppError(ERROR_CODES.PLATFORM_ERROR, '登录态失效')));
+  const r1 = await expired.check({ accountId: '账号_10010001', cookies: [{ name: 'userId', value: '1' }] });
+  equal(r1.value.status, 'expired');
+  const offline = checkerWith(async () => fail(new AppError(ERROR_CODES.PLATFORM_ERROR, '推广位不存在')));
+  const r2 = await offline.check({ accountId: '账号_10010001', cookies: [{ name: 'userId', value: '1' }] });
+  equal(r2.value.status, 'offline', 'T4：普通业务失败维持 offline');
+});
+
 summary();

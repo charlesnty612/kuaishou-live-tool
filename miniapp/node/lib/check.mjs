@@ -9,7 +9,7 @@
 // 超时用 Promise.race 收口，并**同时**中止底层请求：只 race 不 abort 会让
 // 请求在后台继续挂着，几十次校验后连接池被占满。
 import { ok, fail, AppError, isOk } from './result.mjs';
-import { ERROR_CODES, pickSuccess } from './ks-errors.mjs';
+import { ERROR_CODES, pickSuccess, hasSessionKeyword } from './ks-errors.mjs';
 
 export const CHECK_TIMEOUT_MS = 30000;
 const FAIL_DETAIL_LIMIT = 80;
@@ -90,14 +90,18 @@ export class AccountChecker {
       const client = this.clientFactory({ accountId, cookies, signal: controller.signal });
       const race = await Promise.race([client.sysInfo({ signal: controller.signal }), limit]);
       if (isOk(race)) {
+        // P2-1：HTTP 200 经 judgeLoginState 判定失败=会话失效(expired)；
+        // 只有非对象响应这类解析异常(parseError)才算临时错误(offline)。
         let judged;
+        let parseError = false;
         try {
           judged = judgeLoginState(race.value);
         } catch (e) {
+          parseError = true;
           judged = probeResult({ error: e });
         }
         return ok({
-          status: judged.ok ? 'online' : 'offline',
+          status: judged.ok ? 'online' : (parseError ? 'offline' : 'expired'),
           message: judged.message,
           nickname: judged.ok ? extractNickname(race.value) : '',
         });
@@ -130,7 +134,9 @@ export class AccountChecker {
       return { status: 'offline', message: probeResult({ error: result.error }).message, nickname: '' };
     }
     if (code === ERROR_CODES.PLATFORM_ERROR) {
-      return { status: 'offline', message: '失效:' + String(message).slice(0, FAIL_DETAIL_LIMIT), nickname: '' };
+      // P2-1：平台错误里带登录失效文案才算 expired；普通业务失败维持 offline（T4）。
+      const status = hasSessionKeyword(message) ? 'expired' : 'offline';
+      return { status, message: '失效:' + String(message).slice(0, FAIL_DETAIL_LIMIT), nickname: '' };
     }
     if (code === ERROR_CODES.RATE_LIMITED) {
       return { status: 'offline', message: '平台限流：' + message, nickname: '' };

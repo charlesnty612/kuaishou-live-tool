@@ -285,6 +285,12 @@ export function createAccountsService(deps) {
         '已读到登录态，但没有识别出账号身份字段（需含 userId/sellerId/merchantSellerId 之一）。'
         + '请确认扫码的是商家/达人账号，而不是普通消费者账号。'));
     }
+    // P1-7：与 importCookies 同口径，账号有在跑任务时拒绝覆盖登录态（防新旧 cookie 串用）。
+    if (locks.get(accountId)) {
+      await log(accountId, 'warn', 'auth_account_busy', '该账号正在执行任务，拒绝覆盖登录态');
+      return fail(new AppError('ACCOUNT_BUSY',
+        '该账号正在执行任务，请等它结束或先停止后再重新授权；直接覆盖登录态会让在途请求用新旧两套 cookie。'));
+    }
     await secrets.save(accountId, cookies);
     const existing = find(accountId);
     const record = normalizeAccountRecord({
