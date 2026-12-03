@@ -1,5 +1,7 @@
 const follow = {
-  account: '', selectedCommentId: '', tab: 'replies', fieldMsgsTouched: false,
+  account: '', selectedCommentId: '', tab: 'replies',
+  // 场控文案的编辑状态按账号记：换了账号就别拿上一个账号的半成品去覆盖新账号的库。
+  fieldMsgsTouched: false, fieldMsgsTouchedAccount: '',
 };
 
 function followAccount() { return follow.account || live.account || catalog.account || ''; }
@@ -13,6 +15,8 @@ function renderFollowAccounts(data) {
     || '<option value="">（先扫码添加账号）</option>';
   const keep = accounts.some((a) => a.id === prev) ? prev : (accounts[0] ? accounts[0].id : '');
   sel.value = keep;
+  // 被动切号（当前账号没了、落到第一个）也要清编辑标记：文案属于上一个账号。
+  if (keep !== prev) { follow.fieldMsgsTouched = false; follow.fieldMsgsTouchedAccount = ''; }
   follow.account = keep;
 }
 
@@ -74,10 +78,13 @@ function renderReplies(data) {
 function renderFieldMsgs(data) {
   const rows = (data.fieldMsgs || {})[followAccount()] || [];
   const el = $('field-msgs');
-  if (!follow.fieldMsgsTouched) {
+  // 只有「没编辑过」或「编辑的是当前账号」才刷新；编辑的是别的账号时保留用户手输的内容。
+  if (!follow.fieldMsgsTouched || follow.fieldMsgsTouchedAccount !== followAccount()) {
     el.value = rows.filter((m) => Number(m.enabled) === 1)
       .sort((a, b) => Number(a.sort) - Number(b.sort))
       .map((m) => m.content).join('\n');
+    follow.fieldMsgsTouched = false;
+    follow.fieldMsgsTouchedAccount = '';
   }
   $('field-msgs-status').textContent = rows.filter((m) => Number(m.enabled) === 1).length + ' 条启用文案';
 }
@@ -178,8 +185,16 @@ function importReplies() {
   });
 }
 function saveFieldMsgs() {
+  // 编辑的是另一个账号的文案：拒绝写，避免把上一个账号的半成品存进当前账号。
+  if (follow.fieldMsgsTouched && follow.fieldMsgsTouchedAccount && follow.fieldMsgsTouchedAccount !== followAccount()) {
+    toast('场控文案与当前账号不一致，请切回编辑时的账号后再保存', 'bad');
+    return Promise.resolve(null);
+  }
   const text = $('field-msgs').value;
-  return followAction('/api/follow/field-msgs/save', { text }, '场控文案已保存').then((r) => { if (r) follow.fieldMsgsTouched = false; return r; });
+  return followAction('/api/follow/field-msgs/save', { text }, '场控文案已保存').then((r) => {
+    if (r) { follow.fieldMsgsTouched = false; follow.fieldMsgsTouchedAccount = ''; }
+    return r;
+  });
 }
 function fieldStart() {
   const raw = $('field-interval').value.trim();
@@ -211,7 +226,13 @@ function manualReply() {
 }
 
 function bindFollow() {
-  $('follow-account').addEventListener('change', () => { follow.account = $('follow-account').value; follow.selectedCommentId = ''; renderFollow(state.data || {}); });
+  $('follow-account').addEventListener('change', () => {
+    follow.account = $('follow-account').value;
+    follow.selectedCommentId = '';
+    follow.fieldMsgsTouched = false;
+    follow.fieldMsgsTouchedAccount = '';
+    renderFollow(state.data || {});
+  });
   $('btn-follow-ensure').addEventListener('click', () => { void ensureLiveId(); });
   $('btn-dm-start').addEventListener('click', () => { void dmStart(); });
   $('btn-dm-pause').addEventListener('click', () => { void dmPause(); });
@@ -249,7 +270,10 @@ function bindFollow() {
       $('follow-tab-field').classList.toggle('hidden', follow.tab !== 'field');
     });
   });
-  $('field-msgs').addEventListener('input', () => { follow.fieldMsgsTouched = true; });
+  $('field-msgs').addEventListener('input', () => {
+    follow.fieldMsgsTouched = true;
+    follow.fieldMsgsTouchedAccount = followAccount();
+  });
   $('btn-field-save').addEventListener('click', () => { void saveFieldMsgs(); });
   $('btn-field-start').addEventListener('click', () => { void fieldStart(); });
   $('btn-field-pause').addEventListener('click', () => { void fieldPause(); });

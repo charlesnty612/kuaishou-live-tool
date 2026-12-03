@@ -9,9 +9,13 @@ const LOCAL_ROWS = [
 ];
 
 const stateData = {
-  accounts: [{ id: 'a1', nickname: '店A', status: 'online' }],
+  accounts: [{ id: 'a1', nickname: '店A', status: 'online' }, { id: 'a2', nickname: '店B', status: 'online' }],
   live: {}, rotation: {}, rebatch:{}, stock: {}, jobs: [],
-  fieldMsgs: {}, replyKeywords: {}, danmaku: {}, shelfOwner: {},
+  fieldMsgs: {
+    a1: [{ id: 'f1', content: 'A账号的场控文案', enabled: 1, sort: 1 }],
+    a2: [{ id: 'f2', content: 'B账号的场控文案', enabled: 1, sort: 1 }],
+  },
+  replyKeywords: {}, danmaku: {}, shelfOwner: {},
 };
 
 function makeRoute(overrides = {}) {
@@ -153,6 +157,49 @@ await testAsync('P1-8 响应里的 accountId 与本地库账号不符时不覆�
   await env.probe.shelveSelected();
   await flush();
   equal(env.probe.catalog.view, before, '别人的账号视图被覆写到了本地库视图上');
+});
+
+// ---------------------------------------------------------------------------
+// P2-9：场控文案的编辑状态必须按账号隔离
+// ---------------------------------------------------------------------------
+await testAsync('P2-9 A 账号编辑场控文案后切到 B 账号，textarea 刷新为 B 的文案', async () => {
+  const env = await envWith({});
+  env.probe.follow.account = 'a1';
+  env.probe.renderFieldMsgs(env.probe.state.data);
+  equal(env.el('field-msgs').value, 'A账号的场控文案', 'A 账号的文案没渲染出来');
+  env.fire('field-msgs', 'input'); // 用户在 A 账号下编辑了文案（尚未保存）
+  env.probe.follow.account = 'a2';
+  env.probe.renderFieldMsgs(env.probe.state.data);
+  equal(env.el('field-msgs').value, 'B账号的场控文案', '切到 B 账号后 textarea 没有刷新成 B 的文案');
+});
+
+await testAsync('P2-9 切号后（界面尚未重绘）点保存不会把 A 账号的内容写进当前账号', async () => {
+  const env = await envWith({
+    '/api/follow/field-msgs/save': () => ({ ok: true, data: { ok: true, count: 1 } }),
+  });
+  env.probe.follow.account = 'a1';
+  env.probe.renderFieldMsgs(env.probe.state.data);
+  env.fire('field-msgs', 'input');
+  // 切到 B 账号，但界面还没重绘（renderFieldMsgs 未跑）：此时点保存必须被拒。
+  env.probe.follow.account = 'a2';
+  env.fetchCalls.length = 0;
+  env.fire('btn-field-save', 'click');
+  await flush();
+  equal(env.calls('/api/follow/field-msgs/save').length, 0, '切号后仍然把场控文案发了出去');
+  assert(env.el('toast').textContent.includes('账号'), '缺少账号不一致的提示：' + env.el('toast').textContent);
+});
+
+await testAsync('P2-9 同一账号内编辑后保存照常发出（不误拦）', async () => {
+  const env = await envWith({
+    '/api/follow/field-msgs/save': () => ({ ok: true, data: { ok: true, count: 1 } }),
+  });
+  env.probe.follow.account = 'a1';
+  env.probe.renderFieldMsgs(env.probe.state.data);
+  env.fire('field-msgs', 'input');
+  env.fetchCalls.length = 0;
+  env.fire('btn-field-save', 'click');
+  await flush();
+  equal(env.calls('/api/follow/field-msgs/save').length, 1, '同账号编辑后保存被误拦了');
 });
 
 summary();
