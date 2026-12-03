@@ -2,7 +2,8 @@
 // 只依赖 ports / store / jobs-runtime / 纯工具；共享助手以 deps 注入。
 import { ok, fail, isOk, AppError } from '../result.mjs';
 import { CATEGORIES } from '../catalog.mjs';
-import { PRESET, PRESET_META, PRICE_BANDS, COMMISSION_BANDS, PAGE_SIZE as COLLECT_PAGE_SIZE, HOURS_MIN, HOURS_MAX, RHYTHM_SAFE_MS, ZERO_DATA_MULTIPLIERS, EMPTY_BACKOFF_MS, COLLECTION_STATUS, COLLECTION_STOP, dwellMsOf, buildGroups, trimToBudget, priceBandLabel, commissionBandLabel, fullRoundRetryMs, createCollectionRun } from '../collection.mjs';
+import { PRESET, PAGE_SIZE as COLLECT_PAGE_SIZE, COLLECTION_STATUS, COLLECTION_STOP, ZERO_DATA_MULTIPLIERS, EMPTY_BACKOFF_MS, dwellMsOf, buildGroups, trimToBudget, fullRoundRetryMs, createCollectionRun } from '../collection.mjs';
+import { buildCollectionMeta } from '../shared/snapshot-meta.mjs';
 import { collectOneGroup, mergeGroupCounts, describeGroup, GROUP_RESULT } from '../collection-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS, pauseVerdict } from '../jobs.mjs';
 import { planCollectionResume, RESUME_ACTION } from '../job-reconcile.mjs';
@@ -22,24 +23,15 @@ export function createCollectionService(deps) {
     return list.map((keyword) => ({ keyword, groups: kept.map((gr) => ({ ...gr })) }));
   }
 
-  /** 采集参数表：界面照画，不自己抄档位/节奏/上限。 */
+  /** 采集参数表：界面照画，不自己抄档位/节奏/上限（组装逻辑在 shared/snapshot-meta）。 */
   function svc_collectionMeta() {
-    return {
-      presets: PRESET_META.map((x) => ({ ...x })),
-      priceBands: PRICE_BANDS.map(([min, max]) => ({ min, max, label: priceBandLabel(min, max) })),
-      commissionBands: COMMISSION_BANDS.map(([min, max]) => ({ min, max, label: commissionBandLabel(min, max) })),
-      rhythm: { ...collectionRhythm },
-      rhythmSafe: { ...RHYTHM_SAFE_MS },
-      hours: { default: collectionHours, min: HOURS_MIN, max: HOURS_MAX },
-      limits: {
-        maxErrors: collectionMaxErrors,
-        maxEmptyRounds: collectionMaxEmptyRounds,
-        pagesPerGroup: collectionPagesPerGroup,
-        pageSize: COLLECT_PAGE_SIZE,
-        zeroDataMultipliers: [...ZERO_DATA_MULTIPLIERS],
-        emptyBackoffMs: EMPTY_BACKOFF_MS,
-      },
-    };
+    return buildCollectionMeta({
+      rhythm: collectionRhythm,
+      hours: collectionHours,
+      maxErrors: collectionMaxErrors,
+      maxEmptyRounds: collectionMaxEmptyRounds,
+      pagesPerGroup: collectionPagesPerGroup,
+    });
   }
 
   /** 某一账号的采集视图（界面唯一来源）：关键词、累计计数、运行态、台账、积压。 */

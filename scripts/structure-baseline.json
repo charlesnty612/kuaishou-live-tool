@@ -20,7 +20,7 @@
     "services/backlog.mjs": 411,
     "services/cart.mjs": 417,
     "services/catalog.mjs": 395,
-    "services/collection.mjs": 571,
+    "services/collection.mjs": 563,
     "services/danmaku.mjs": 244,
     "services/follow.mjs": 321,
     "services/logs.mjs": 71,
