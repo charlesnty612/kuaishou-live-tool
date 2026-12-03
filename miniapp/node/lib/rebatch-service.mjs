@@ -245,6 +245,8 @@ export async function runRebatchStep({
         log('rebatch_capacity_partial', text, { added: got, rest: rest.length });
         return finish({
           action: 'capacity_partial', stop: false, phase: 'add', waitMs: interval,
+          // P2-5：真实写车成功的退出点必须推进 step，否则 hardStepCap 永远触不到。
+          step: advanceRebatch(base, { cur, capacityFull }).step,
           message: text,
         });
       }
@@ -285,6 +287,8 @@ export async function runRebatchStep({
     stop: !moreWork,
     phase: moreWork ? 'evict' : 'done',
     waitMs: moreWork ? interval : 0,
+    // P2-5：每批真写车成功后推进 step，让 hardStepCap 兜底真正生效。
+    step: advanceRebatch(base, { cur, capacityFull }).step,
   });
 }
 

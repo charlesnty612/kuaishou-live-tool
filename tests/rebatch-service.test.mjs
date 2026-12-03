@@ -301,4 +301,23 @@ await testAsync('游标每步整体返回一份新对象：调用方不必猜哪
   assert(Array.isArray(out.cursor.cur) && out.cursor.cur.length === 2, '车上快照要按平台回读结果更新');
 });
 
+await testAsync('P2-5 真实写车一步后 step 推进；触到 hardStepCap 即停且不再发写', async () => {
+  const evict = ids(100, 20);
+  const add = ids(200, 20);
+  const client = makeClient({ initialCart: evict.slice(), writes: [] });
+  const c = cursorFor(evict, add, evict.slice());
+  c.batchSize = 5;
+  c.hardStepCap = 2;
+  const out1 = await runRebatchStep({ client, liveStreamId: 9001, cursor: c, sleep: async () => {} });
+  equal(out1.action, 'removed_batch', '第一步应有真实写车');
+  equal(out1.cursor.step, 1, '真实写车一步后 step 必须 +1');
+  const out2 = await runRebatchStep({ client, liveStreamId: 9001, cursor: out1.cursor, sleep: async () => {} });
+  equal(out2.cursor.step, 2, '第二步 step 继续 +1');
+  const writesBefore = client.calls.writes.length;
+  const out3 = await runRebatchStep({ client, liveStreamId: 9001, cursor: out2.cursor, sleep: async () => {} });
+  equal(out3.stop, true);
+  equal(out3.stopReason, 'hard_cap', '触顶应硬停：' + out3.stopReason);
+  equal(client.calls.writes.length, writesBefore, 'hard_cap 后不再发写车请求');
+});
+
 summary();
