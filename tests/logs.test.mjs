@@ -1,6 +1,6 @@
 // I1 日志：分账号、按水位裁剪、写入即脱敏、水位线可查。
 import path from 'node:path';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { LogStore, logFileKey, DEFAULT_RETENTION_ROWS } from '../miniapp/node/lib/logs.mjs';
 import { test, testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
 
@@ -138,6 +138,32 @@ await testAsync('P2-2 导出：头部时间与文件名都用注入时钟', asyn
     + '_' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
   assert(out.text.includes('导出时间: ' + expectTime), '头部没有用注入时钟：' + out.text.split('\n')[1]);
   assert(out.filename.includes(expectStamp), '文件名没有用注入时钟：' + out.filename);
+});
+
+await testAsync('P1-2 临时名唯一：占用/残留的 meta.json.tmp 挡不住本次写入', async () => {
+  const dir = path.join(t.dir, 'stale-tmp');
+  await mkdir(dir, { recursive: true });
+  const id = '账号_T0000001';
+  const seed = [1, 2, 3]
+    .map((n) => JSON.stringify({ ts: n, level: 'info', kind: 'event', account: id, msg: 'm' + n }))
+    .join('\n') + '\n';
+  await writeFile(path.join(dir, logFileKey(id) + '.jsonl'), seed, 'utf8');
+  // 确定性探针：在固定名 meta.json.tmp 上放一个只读占位（等价于上次异常退出留下的残留、
+  // 或被别的进程/扫描器占用）。老实现固定写这个路径会直接失败；pid + 序号的名字不会碰它。
+  const staleTmp = path.join(dir, 'meta.json.tmp');
+  await writeFile(staleTmp, 'stale', 'utf8');
+  await chmod(staleTmp, 0o444);
+  try {
+    const store = new LogStore({ dir, retentionRows: 1, trimSlack: 0 });
+    const out = await store.trim(id);
+    equal(out.trimmed, true, '裁剪没有发生：' + JSON.stringify(out));
+    equal(out.dropped, 2);
+    const meta = JSON.parse(await readFile(path.join(dir, 'meta.json'), 'utf8'));
+    assert(meta.accounts[id], 'meta 里没有本次裁剪的记录');
+    equal(await readFile(staleTmp, 'utf8'), 'stale', '固定名的占位被覆盖了');
+  } finally {
+    await chmod(staleTmp, 0o666);
+  }
 });
 
 test('默认保留条数与设计口径一致', () => {

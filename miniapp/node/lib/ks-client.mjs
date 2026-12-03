@@ -113,8 +113,11 @@ export class KsClient {
     let attempt = 0;
     let lastFailure = null;
     // 取消可能发生在入口，也可能发生在退避等待期间：每次发请求前都要再判一次。
-    const cancelled = () => appError(ERROR_CODES.ABORTED,
-      '请求已取消，本次未发出（没有发送到平台，未重放）', { path: pathName, aborted: true });
+    // attempt ≥ 2 说明上一次请求已经真实发出（只有幂等请求会重试），此时不能说「没有发送到平台」。
+    const cancelled = () => appError(ERROR_CODES.ABORTED, attempt < 2
+      ? '请求已取消，本次未发出（没有发送到平台，未重放）'
+      : '请求已取消：此前已发出过一次请求，平台可能已收到；本次未重发，也不再退避',
+    { path: pathName, aborted: true });
     if (signal?.aborted) return cancelled();
 
     for (;;) {

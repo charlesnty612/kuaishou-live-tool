@@ -213,4 +213,43 @@ await testAsync('P1-3 在飞中被取消（幂等写）：不重试、不进退�
   equal(slept.length, 0, '幂等写取消后退避了');
 });
 
+await testAsync('P1-3 退避等待期间取消（幂等写）：不得声称「没有发送到平台」', async () => {
+  const ac = new AbortController();
+  const slept = [];
+  const { client, calls } = mkClient(() => { throw new Error('ECONNRESET'); }, {
+    sleep: async (ms) => { slept.push(ms); ac.abort(); }, retries: 2,
+  });
+  const r = await client.request({ path: '/rest/pc/live/assistant/sys/info', body: {}, idempotent: true, signal: ac.signal });
+  equal(r.error.code, ERROR_CODES.ABORTED);
+  equal(calls.length, 1, '取消后不该再发请求');
+  equal(slept.length, 1, '应进入过一次退避等待');
+  assert(!r.error.message.includes('没有发送到平台'), '第 2 次进入时仍声称「没有发送到平台」：' + r.error.message);
+  // 对照：入口取消时一次都没有发出，文案必须与退避期取消不同。
+  const ac2 = new AbortController();
+  ac2.abort();
+  const entry = await client.request({ path: '/rest/pc/live/assistant/sys/info', body: {}, idempotent: true, signal: ac2.signal });
+  equal(entry.error.code, ERROR_CODES.ABORTED);
+  assert(entry.error.message.includes('没有发送到平台'), entry.error.message);
+  assert(r.error.message !== entry.error.message, '退避期取消与入口取消的文案相同：' + r.error.message);
+});
+
+await testAsync('P1-3 入口取消与在飞取消的文案必须可区分（一字不差即泄漏语义）', async () => {
+  const ac1 = new AbortController();
+  ac1.abort();
+  const c1 = mkClient(() => resp({ body: { result: 1 } }));
+  const entry = await c1.client.request({ path: '/rest/pc/x', body: {}, idempotent: true, signal: ac1.signal });
+  const ac2 = new AbortController();
+  const c2 = mkClient((url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  }));
+  const p = c2.client.request({ path: '/rest/pc/x', body: {}, idempotent: true, signal: ac2.signal });
+  ac2.abort();
+  const inflight = await p;
+  equal(entry.error.code, ERROR_CODES.ABORTED);
+  equal(inflight.error.code, ERROR_CODES.ABORTED);
+  assert(entry.error.message !== inflight.error.message, '入口取消与在飞取消的文案一字不差：' + entry.error.message);
+  assert(entry.error.message.includes('没有发送到平台'), entry.error.message);
+  assert(inflight.error.message.includes('未拿到平台确认'), inflight.error.message);
+});
+
 summary();

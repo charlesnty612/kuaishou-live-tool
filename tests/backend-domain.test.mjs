@@ -150,6 +150,35 @@ await testAsync('P1-4 同账号并发 open：只 launch 一次，第二次复用
   equal([r1.value.reused, r2.value.reused].filter(Boolean).length, 1, '应恰好一个复用');
 });
 
+await testAsync('P1-4 首次 open 失败不留在途占位：第二次必须重新 launch 并成功', async () => {
+  let n = 0;
+  let launches = 0;
+  const factory = () => ({
+    async launch() {
+      launches += 1;
+      n += 1;
+      if (n === 1) throw new Error('profile locked');
+      const page = {
+        async goto() {}, async waitForTimeout() {}, async title() { return 'FAKE TITLE'; },
+        url() { return 'https://cps.kwaixiaodian.com/ok'; },
+      };
+      return {
+        pages: () => [page], newPage: async () => page,
+        addCookies: async () => {}, close: async () => {}, on: () => {},
+      };
+    },
+  });
+  const opener = new BackendOpener({ dataDir: '/data', launcherFactory: factory });
+  const first = await opener.open({ accountId: '账号_重试', which: 'cps', cookies: COOKIES });
+  equal(first.ok, false);
+  equal(first.error.code, 'BROWSER_LAUNCH_FAILED');
+  equal(opener.opening.size, 0, '失败的 launch 留下了在途占位（第二次 open 会复用这次失败）');
+  const second = await opener.open({ accountId: '账号_重试', which: 'cps', cookies: COOKIES });
+  equal(second.ok, true, '第二次 open 没有重新 launch：' + JSON.stringify(second));
+  equal(launches, 2, '第二次没有真正重新 launch');
+  equal(opener.contexts.size, 1);
+});
+
 testAsync('dispose 关闭所有已打开的浏览器 context', async () => {
   const { factory, calls } = fakeLauncher();
   const opener = new BackendOpener({ dataDir: '/data', launcherFactory: factory });
