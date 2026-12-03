@@ -992,5 +992,23 @@ await testAsync('P1-23 备货 resume 持久化失败：还原暂停条目', asyn
   await d.dispose();
 });
 
+await testAsync('P2-6 采集空扫换词：绕回整圈也计白扫并递进退避（30s→60s）', async () => {
+  const dir = t.dir + '-p26w';
+  const client = makeClient({ search: () => searchPage([]) });
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seedAccount(d);
+  await d.addKeywords({ accountId, text: '保温杯' });
+  await d.startCollection({ accountId, hours: 1, preset: 'off' });
+  const waits = [];
+  for (let i = 0; i < 20 && waits.length < 2; i += 1) {
+    const out = await d.collectionTick({ accountId });
+    if (out && (out.action === 'switch_keyword_empty' || out.action === 'switch_keyword_zero')) waits.push(out.waitMs);
+  }
+  equal(waits.length, 2, '两个整圈都应触发换词');
+  assert(waits[0] >= 30000, '整圈白扫至少要退避 30 秒（原先零数据分支用 keywordSwitchMs，可能为 0）：' + waits[0]);
+  assert(waits[1] > waits[0], '第二次整圈白扫必须递进加大退避：' + waits.join(' → '));
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

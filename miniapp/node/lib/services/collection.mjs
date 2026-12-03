@@ -499,10 +499,11 @@ export function createCollectionService(deps) {
       let action = 'collected';
       if (run.zeroExhausted()) {
         const before = run.keyword;
-        run.advanceKeyword();
+        const moved = run.advanceKeyword();
         entry.seen.clear();
         entry.seenKeyword = run.keyword;
-        wait = collectionRhythm.keywordSwitchMs;
+        wait = moved.wrapped ? fullRoundRetryMs({ emptyFullRounds: run.recordFullRound({ accepted: entry.passAccepted }) }) : collectionRhythm.keywordSwitchMs;
+        if (moved.wrapped) entry.passAccepted = 0;
         action = 'switch_keyword_zero';
         await log(id, 'warn', 'collection_zero_data',
           '关键词「' + before + '」连续 ' + ZERO_DATA_MULTIPLIERS.length
@@ -511,10 +512,11 @@ export function createCollectionService(deps) {
       } else if (run.emptyExhausted()) {
         const before = run.keyword;
         run.nextGroup();
-        run.advanceKeyword();
+        const moved = run.advanceKeyword();
         entry.seen.clear();
         entry.seenKeyword = run.keyword;
-        wait = EMPTY_BACKOFF_MS;
+        wait = moved.wrapped ? fullRoundRetryMs({ emptyFullRounds: run.recordFullRound({ accepted: entry.passAccepted }) }) : EMPTY_BACKOFF_MS;
+        if (moved.wrapped) entry.passAccepted = 0;
         action = 'switch_keyword_empty';
         await log(id, 'info', 'collection_empty_rounds',
           '关键词「' + before + '」连续 ' + collectionMaxEmptyRounds + ' 轮没有新品，'
