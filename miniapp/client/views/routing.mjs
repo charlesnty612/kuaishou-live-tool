@@ -100,6 +100,8 @@ function handleEventMessage(ev) {
       if (v) state.data.shelfOwner[msg.payload.accountId] = { accountId: msg.payload.accountId, owner: v.owner, text: v.ownerText };
     }
     renderStock();
+    // P1-35：一侧的归属变化会改变另一侧按钮的禁用态，两块必须一起重画。
+    renderCollection(state.data || {});
   }
   if (msg.type === 'collection' && msg.payload && msg.payload.accountId) {
     // 采集每拍推一次：只替换那一格，避免整页重拉（每拍都会发生，重拉会把输入框刷掉）。
@@ -117,8 +119,13 @@ function handleEventMessage(ev) {
     if (state.data) {
       state.data.backlog = state.data.backlog || {};
       state.data.backlog[msg.payload.accountId] = msg.payload.view || null;
+      // P1-35：补上架视图也带 owner/ownerText，和 stock 分支双向同步同一份互斥状态。
+      state.data.shelfOwner = state.data.shelfOwner || {};
+      const bv = msg.payload.view;
+      if (bv) state.data.shelfOwner[msg.payload.accountId] = { accountId: msg.payload.accountId, owner: bv.owner, text: bv.ownerText };
     }
     renderCollection(state.data || {});
+    renderStock();
   }
   if (msg.type === 'danmaku' && msg.payload && msg.payload.accountId) {
     // 弹幕/自动回复每拍都会推：只替换那一格，不整页重拉（重拉会把输入框刷掉）。

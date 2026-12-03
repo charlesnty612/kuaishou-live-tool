@@ -131,9 +131,12 @@ function renderCollection(data) {
   const blPill = $('bl-state');
   blPill.textContent = (bl && bl.statusText) || '未开始';
   blPill.className = 'pill ' + (bl && bl.running ? 'pill-ok' : (bl && bl.paused ? 'pill-warn' : 'pill-wait'));
-  $('btn-bl-start').disabled = Boolean(bl && (bl.running || bl.paused));
+  // P1-35：备货正在负责上架时，补上架的启动/继续必须禁用（两条线共用同一个非幂等写）。
+  const blOwner = (data.shelfOwner || {})[id] || null;
+  const ownerBusy = Boolean(blOwner && blOwner.owner === 'stock');
+  $('btn-bl-start').disabled = ownerBusy || Boolean(bl && (bl.running || bl.paused));
   $('btn-bl-pause').disabled = !(bl && bl.running);
-  $('btn-bl-resume').disabled = !(bl && bl.paused);
+  $('btn-bl-resume').disabled = ownerBusy || !(bl && bl.paused);
   $('btn-bl-stop').disabled = !(bl && (bl.running || bl.paused));
   const blNote = $('bl-note');
   if (bl && (bl.pauseReasonText || bl.message)) {

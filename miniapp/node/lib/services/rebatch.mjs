@@ -330,8 +330,9 @@ export function createRebatchService(deps) {
       }
       await jobs.stop(JOB_KINDS.rebatch.kind, id, { message: String(reason) });
       await log(id, 'warn', 'rebatch_stop', '整批换车已停止：' + String(reason));
+      // P1-34：无内存 entry 时也返回完整视图（svc_rebatchView 能按台账游标算进度）。
       emit('rebatch', { accountId: id, view: svc_rebatchView(id) });
-      return ok(jobView(JOB_KINDS.rebatch.kind, id));
+      return ok(svc_rebatchView(id));
     }
     entry.done = true;
     entry.paused = false; // P0-5：终态优先，清掉暂停位，解除 start/resume 三向死锁

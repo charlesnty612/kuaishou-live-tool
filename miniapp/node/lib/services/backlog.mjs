@@ -31,8 +31,9 @@ export function createBacklogService(deps) {
     const id = String(accountId ?? '');
     if (!id) return null;
     const buckets = backlogBuckets(catalog.listLocal(id), { maxRetries: backlogMaxRetries });
+    const owner = shelfOwner(id);
     return buildBacklogView({
-      id, buckets,
+      id, buckets, owner, ownerText: shelfOwnerText(owner),
       entry: backlogEntry(id),
       job: jobView(JOB_KINDS.backlog.kind, id),
       intervalMs: backlogIntervalMs,

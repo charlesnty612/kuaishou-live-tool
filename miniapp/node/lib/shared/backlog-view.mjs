@@ -17,7 +17,7 @@ export function backlogStatusOf(entry, job) {
 }
 
 /** 补上架的界面视图（参数表与计数一并下发，界面不自己抄一份）。 */
-export function buildBacklogView({ id, buckets, entry, job, intervalMs, idlePollMs, maxRetries }) {
+export function buildBacklogView({ id, buckets, entry, job, intervalMs, idlePollMs, maxRetries, owner, ownerText }) {
   const { running, paused, status, statusText } = backlogStatusOf(entry, job);
   return {
     accountId: id,
@@ -30,6 +30,9 @@ export function buildBacklogView({ id, buckets, entry, job, intervalMs, idlePoll
     pauseReasonText: job ? job.pauseReasonText : '',
     resumeHint: job ? job.resumeHint : '',
     message: entry ? String(entry.message || '') : '',
+    // P1-35：上架职责互斥由服务端判定后随视图下发，界面照画不自己猜。
+    owner: String(owner || 'none'),
+    ownerText: String(ownerText || ''),
     intervalMs,
     idlePollMs,
     maxRetries,

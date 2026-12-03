@@ -18,6 +18,20 @@ export function rotationStatusText(status) {
   })[status] || String(status);
 }
 
+/**
+ * 降级视图：重启后内存里没有状态机（只剩台账记录）时用。
+ * 只补「能从游标推导」的字段（remaining / progress）；运行期才有的值（当前讲解项、pinned、
+ * tooFastStreak）不在台账里，不在这里伪造——编一个出来只会让界面显示假状态。
+ */
+export function withRotationRemaining(rec) {
+  const base = rec && typeof rec === 'object' ? rec : {};
+  const cursor = base.cursor && typeof base.cursor === 'object' ? base.cursor : {};
+  const total = Array.isArray(cursor.queue) ? cursor.queue.length : 0;
+  const idx = Math.max(0, Number(cursor.idx) || 0);
+  const remaining = Math.max(0, total - idx);
+  return { ...base, remaining, progress: { total, idx, remaining } };
+}
+
 /** 轮换视图：本地库标题表交给状态机渲染；直播间 ID 一律打码后再下发。 */
 export function buildRotationView({ id, rotation, localRows, holdMs, backoffMaxMs }) {
   if (!rotation) return null;
