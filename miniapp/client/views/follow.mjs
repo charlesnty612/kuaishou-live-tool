@@ -133,13 +133,17 @@ function renderFollow(data) {
   renderFieldControl(data);
 }
 
+// P1-33：跟播区的写操作一律单飞。连点会重复 POST 非幂等接口（开始/停止/删除…），
+// 第一次还没返回时第二次必须被挡住，而不是再发一遍。
 async function followAction(path, body, okMsg) {
-  try {
-    const data = await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body || {}) });
-    if (okMsg) toast(okMsg);
-    await loadState();
-    return data;
-  } catch (e) { toast(e.message, 'bad'); return null; }
+  return withBusy(async () => {
+    try {
+      const data = await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body || {}) });
+      if (okMsg) toast(okMsg);
+      await loadState();
+      return data;
+    } catch (e) { toast(e.message, 'bad'); return null; }
+  });
 }
 
 function ensureLiveId() {
@@ -167,25 +171,51 @@ function addReply() {
     return r;
   });
 }
+// P1-33：批量规则操作改成顺序串行 + 一次汇总提示。
+// 原来 Promise.all 并发发 N 条、每条 followAction 都 await loadState()（2N 次 /api/state），
+// 且单条失败被 catch 吞成 null，末尾照样弹「已删除」——全失败也报成功。
+async function runReplyBatch(path, bodies, okText, failText) {
+  return withBusy(async () => {
+    let ok = 0;
+    let fail = 0;
+    let firstErr = '';
+    for (const body of bodies) {
+      try {
+        await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body) });
+        ok += 1;
+      } catch (e) {
+        fail += 1;
+        if (!firstErr) firstErr = String(e && e.message ? e.message : e);
+      }
+    }
+    if (fail === 0) toast(okText + '（' + ok + ' 条）', 'ok');
+    else if (ok === 0) toast(failText + '：' + firstErr, 'bad');
+    else toast(failText + '：成功 ' + ok + ' 条，失败 ' + fail + ' 条（' + firstErr + '）', 'bad');
+    await loadState();
+    return { ok, fail, firstErr };
+  });
+}
+
 function delReply() {
   const ids = pickedReplyIds();
   if (!ids.length) { toast('先勾选要删除的规则', 'bad'); return Promise.resolve(null); }
-  return Promise.all(ids.map((id) => followAction('/api/follow/replies/delete', { id }))).then(() => toast('已删除选中规则'));
+  return runReplyBatch('/api/follow/replies/delete', ids.map((id) => ({ id })), '已删除选中规则', '删除失败');
 }
 function toggleReply() {
   const ids = pickedReplyIds();
   if (!ids.length) { toast('先勾选要切换的规则', 'bad'); return Promise.resolve(null); }
   const rows = (state.data && state.data.replyKeywords || {})[followAccount()] || [];
-  return Promise.all(ids.map((id) => {
+  const bodies = ids.map((id) => {
     const row = rows.find((r) => String(r.id) === String(id));
-    return followAction('/api/follow/replies/toggle', { id, enabled: !(row && Number(row.enabled) === 1) });
-  })).then(() => toast('已切换选中规则'));
+    return { id, enabled: !(row && Number(row.enabled) === 1) };
+  });
+  return runReplyBatch('/api/follow/replies/toggle', bodies, '已切换选中规则', '切换失败');
 }
 function setAllReplies(enabled) {
   const rows = (state.data && state.data.replyKeywords || {})[followAccount()] || [];
   if (!rows.length) { toast('没有可操作的规则', 'bad'); return Promise.resolve(null); }
-  return Promise.all(rows.map((r) => followAction('/api/follow/replies/toggle', { id: r.id, enabled })))
-    .then(() => toast(enabled ? '已全部启用' : '已全部停用'));
+  return runReplyBatch('/api/follow/replies/toggle', rows.map((r) => ({ id: r.id, enabled })),
+    enabled ? '已全部启用' : '已全部停用', enabled ? '批量启用失败' : '批量停用失败');
 }
 function importReplies() {
   const text = $('reply-import-text').value;

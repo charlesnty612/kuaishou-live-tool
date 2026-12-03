@@ -106,4 +106,105 @@ await testAsync('P0-16 弹幕标签：只有 sent 显示「已回复」，待确
   assert(aborted.includes('回复中止'), 'aborted 应显示回复中止：' + aborted);
 });
 
+// ---------- P1-33：防连点与批量规则串行化 ----------
+
+await testAsync('P1-33 导入 cookie：同步连点两次只发一次 POST', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.el('cookie-text').value = '[{"name":"userId","value":"1"}]';
+  const before = env.calls('/api/account/import-cookie').length;
+  env.fire('btn-cookie-import-run', 'click');
+  env.fire('btn-cookie-import-run', 'click');
+  await flush(24);
+  equal(env.calls('/api/account/import-cookie').length - before, 1, '连点只能发一次导入');
+});
+
+await testAsync('P1-33 跟播写操作：连点「开启监听」只发一次', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.probe.follow.account = '1';
+  const before = env.calls('/api/follow/danmaku/start').length;
+  env.fire('btn-dm-start', 'click');
+  env.fire('btn-dm-start', 'click');
+  await flush(24);
+  equal(env.calls('/api/follow/danmaku/start').length - before, 1, '连点只能发一次开始请求');
+});
+
+await testAsync('P1-33 全部启用：顺序串行 + 只刷新一次状态 + 一次汇总提示', async () => {
+  const inflight = { now: 0, max: 0 };
+  const env = createClientEnv({
+    route: async (url) => {
+      if (url.startsWith('/api/follow/replies/toggle')) {
+        inflight.now += 1;
+        inflight.max = Math.max(inflight.max, inflight.now);
+        await Promise.resolve();
+        await Promise.resolve();
+        inflight.now -= 1;
+        return { ok: true, data: {} };
+      }
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.follow.account = '1';
+  env.probe.state.data = { replyKeywords: { 1: [
+    { id: 'k1', keyword: 'a', replyContent: 'A', enabled: 0 },
+    { id: 'k2', keyword: 'b', replyContent: 'B', enabled: 0 },
+    { id: 'k3', keyword: 'c', replyContent: 'C', enabled: 0 },
+  ] } };
+  const stateBefore = env.calls('/api/state').length;
+  env.fire('btn-reply-enable-all', 'click');
+  await flush(40);
+  equal(env.calls('/api/follow/replies/toggle').length, 3, '三条规则都要切');
+  equal(inflight.max, 1, '批量操作必须顺序串行（并发就会出现 max>1）');
+  equal(env.calls('/api/state').length - stateBefore, 1, '批量结束后只刷新一次状态');
+  equal(env.el('toast').textContent, '已全部启用（3 条）');
+});
+
+await testAsync('P1-33 全部启用全失败：不得报成功', async () => {
+  const env = createClientEnv({
+    route: (url) => {
+      if (url.startsWith('/api/follow/replies/toggle')) return { ok: false, error: '平台拒绝' };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.follow.account = '1';
+  env.probe.state.data = { replyKeywords: { 1: [
+    { id: 'k1', keyword: 'a', replyContent: 'A', enabled: 0 },
+    { id: 'k2', keyword: 'b', replyContent: 'B', enabled: 0 },
+  ] } };
+  env.fire('btn-reply-enable-all', 'click');
+  await flush(40);
+  const text = env.el('toast').textContent;
+  assert(!text.includes('已全部启用'), '全失败不能报成功：' + text);
+  assert(text.includes('失败'), '要明确报失败：' + text);
+  assert(!env.el('toast').className.includes('ok'), '全失败不能是 ok 色');
+});
+
+await testAsync('P1-33 删除选中全失败：汇总失败且只刷新一次状态', async () => {
+  const env = createClientEnv({
+    route: (url) => {
+      if (url.startsWith('/api/follow/replies/delete')) return { ok: false, error: '规则不存在' };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  const doc = env.ctx && env.ctx.document;
+  assert(doc, '无法访问沙箱 document');
+  const rows = ['k1', 'k2'].map((id) => ({
+    querySelector: () => ({ checked: true }),
+    getAttribute: () => id,
+  }));
+  doc.querySelectorAll = (sel) => (sel === '#reply-body tr' ? rows : []);
+  env.probe.follow.account = '1';
+  const stateBefore = env.calls('/api/state').length;
+  env.fire('btn-reply-del', 'click');
+  await flush(40);
+  equal(env.calls('/api/follow/replies/delete').length, 2, '勾选两条就要发两次删除');
+  equal(env.calls('/api/state').length - stateBefore, 1, '批量结束后只刷新一次状态');
+  assert(!env.el('toast').textContent.includes('已删除'), '全失败不能报已删除：' + env.el('toast').textContent);
+  assert(env.el('toast').textContent.includes('规则不存在'), '要带出失败原因');
+});
+
 summary();
