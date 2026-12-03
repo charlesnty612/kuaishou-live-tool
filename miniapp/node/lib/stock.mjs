@@ -258,3 +258,17 @@ export function stockShouldStop(cursor = {}, { maxConsecutiveFailures = 5 } = {}
   }
   return { stop: false, reason: '' };
 }
+
+/**
+ * 连续失败达上限时的「自动停线」标记（P1-21）。
+ * 返回 true 表示本拍收尾就该停线，并把游标置为 stopped（附可读原因）。
+ * 只认 failures：need_met 由 runStockStep 开头的守卫处理，登录态失效 / 用户停止等
+ * 更具体的原因不在这里覆盖。
+ */
+export function autoStopPatch(cursor = {}) {
+  const verdict = stockShouldStop(cursor);
+  if (!verdict.stop || verdict.reason !== 'failures') return false;
+  cursor.phase = 'stopped';
+  cursor.stopText = '连续失败 ' + num(cursor.consecutiveFailures) + ' 次，已自动停线';
+  return true;
+}

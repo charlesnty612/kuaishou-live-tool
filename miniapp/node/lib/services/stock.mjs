@@ -319,7 +319,7 @@ export function createStockService(deps) {
         deps: {
           applyShelf: (args) => applyShelfOne({ client: entry.client, ...args }),
           markResult: (rel, patch) => catalog.markShelfResult(id, rel, patch),
-          ensureLocal: (item) => catalog.addLocal(id, item, { shelved: true, addedFrom: 'stock' }),
+          ensureLocal: (item) => catalog.addLocal(id, item, { shelved: false, addedFrom: 'stock' }),
           localIds: Array.from(catalog.localIds(id)),
         },
       });

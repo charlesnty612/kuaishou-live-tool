@@ -15,7 +15,7 @@ import { soldGate, buildSearchPayload, extractItems, classifyResponse, summarize
 import { classifyBacklogOutcome } from './backlog.mjs';
 import {
   STOCK_DEFAULTS, STOCK_STEP, idleBackoffMs, nextSearchItem, normalizeStockConfig,
-  pickStockBacklogRow, stockProgress,
+  pickStockBacklogRow, stockProgress, autoStopPatch,
 } from './stock.mjs';
 import { waitSlice } from './collection-service.mjs';
 import { backlogVerdictPatch } from './shared/stock-verdict.mjs';
@@ -78,14 +78,15 @@ export async function runStockStep({
 
   const finish = (patch = {}) => {
     const out = { ...next, ...patch };
+    const autoStop = patch.stop ? false : autoStopPatch(out);
     out.progress = stockProgress(out);
     return {
       action: String(patch.action || 'idle'),
-      stop: Boolean(patch.stop),
-      stopReason: String(patch.stopReason || ''),
+      stop: Boolean(patch.stop) || autoStop,
+      stopReason: String(patch.stopReason || (autoStop ? 'failures' : '')),
       waitMs: Math.max(0, num(patch.waitMs)),
       cursor: out,
-      message: String(patch.message || out.progress.text),
+      message: String((autoStop ? '' : patch.message) || out.progress.text),
       writeCalls,
     };
   };
@@ -303,10 +304,10 @@ export async function runStockStep({
   }
   const state = out && out.state ? out.state : 'unknown';
   const detail = String((out && out.detail) || '').slice(0, 200);
+  if (ensureLocal) await ensureLocal(picked); // 先建行：markShelfResult 对缺行是空操作
   if (state === 'success') {
     next.shelved += 1;
     next.consecutiveFailures = 0;
-    if (ensureLocal) await ensureLocal(picked);
     if (markResult) await markResult(rel, { state: 'success', authRequired: false, detail: '', fatal: false });
     return finish({
       action: 'search', phase: next.phase, stop: false, waitMs: cfg.intervalMs,
@@ -333,7 +334,6 @@ export async function runStockStep({
     });
   }
   next.failed += 1;
-  if (ensureLocal) await ensureLocal(picked);
   if (markResult) await markResult(rel, { state: 'failure', authRequired: false, detail, fatal: false });
   return finish({
     action: 'failed', phase: next.phase, stop: false, waitMs: cfg.intervalMs,

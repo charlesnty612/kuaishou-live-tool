@@ -8,6 +8,9 @@ import {
   stockProgress, emptyStockCursor, stockShouldStop,
 } from '../miniapp/node/lib/stock.mjs';
 import { runStockStep } from '../miniapp/node/lib/stock-service.mjs';
+import { createStockService } from '../miniapp/node/lib/services/stock.mjs';
+import { COLLECTION_STATUS } from '../miniapp/node/lib/collection.mjs';
+import { fail, AppError } from '../miniapp/node/lib/result.mjs';
 import { test, testAsync, assert, equal, summary } from './_harness.mjs';
 
 // ---------------------------------------------------------------------------
@@ -284,6 +287,161 @@ await testAsync('备货到页数上限进 idle 后重置页号，下一拍重新
   const before = calls.length;
   await runStockStep({ client, cursor: o.cursor, rows: [], deps, sleep: async () => {} });
   assert(calls.length > before, '重置后下一拍必须重新发搜索请求');
+});
+
+// ---------------------------------------------------------------------------
+// P0-9 备货落库契约：先确保本地行存在再回写结论（markShelfResult 对缺行是空操作），
+// 且只有明确成功才写 shelvedAt。
+// ---------------------------------------------------------------------------
+const oneItemClient = () => ({
+  async searchItems() {
+    return { ok: true, value: { result: 1, data: { itemList: [
+      { relItemId: '88', distributeItemId: 'd88', itemTitle: '货', zkFinalPrice: '9', soldCountThirtyDays: '9' },
+    ] } } };
+  },
+});
+
+const traceDeps = (result) => {
+  const order = [];
+  return {
+    order,
+    deps: {
+      applyShelf: async () => { order.push('shelf'); return { ...result }; },
+      ensureLocal: async () => { order.push('ensure'); },
+      markResult: async (rel, patch) => { order.push('mark:' + patch.state); },
+      localIds: [],
+    },
+  };
+};
+
+const runSearchStep = (deps) => runStockStep({
+  client: oneItemClient(),
+  cursor: emptyStockCursor({ need: 2, keyword: '关键词' }),
+  rows: [], deps, sleep: async () => {},
+});
+
+await testAsync('P0-9 搜索成功：先落库再回写 success', async () => {
+  const t = traceDeps({ writeCalls: 1, state: 'success' });
+  const out = await runSearchStep(t.deps);
+  equal(out.action, 'search');
+  equal(t.order, ['shelf', 'ensure', 'mark:success']);
+});
+
+await testAsync('P0-9 搜索明确失败：先落库再回写 failure', async () => {
+  const t = traceDeps({ writeCalls: 1, state: 'failure', detail: '平台拒绝' });
+  const out = await runSearchStep(t.deps);
+  equal(out.action, 'failed');
+  equal(t.order, ['shelf', 'ensure', 'mark:failure']);
+});
+
+await testAsync('P0-9 搜索结果未知：必须先落库再标待确认，不许丢行', async () => {
+  const t = traceDeps({ writeCalls: 1, state: 'unknown', detail: '超时' });
+  const out = await runSearchStep(t.deps);
+  equal(out.action, 'unknown');
+  equal(t.order, ['shelf', 'ensure', 'mark:unknown'], 'markShelfResult 对缺行是空操作，必须先 ensureLocal');
+});
+
+await testAsync('P0-9 搜索需手动授权：先落库再回写 failure(auth)', async () => {
+  const t = traceDeps({ writeCalls: 1, state: 'failure', authRequired: true, detail: '需授权' });
+  const out = await runSearchStep(t.deps);
+  equal(out.action, 'auth');
+  equal(t.order, ['shelf', 'ensure', 'mark:failure']);
+});
+
+// ---------------------------------------------------------------------------
+// P1-21 连续失败达上限自动停线（stockShouldStop 的 failures 分支）。
+// ---------------------------------------------------------------------------
+const failStep = async (consecutiveFailures, shelfResult = { writeCalls: 1, state: 'failure', detail: '平台拒绝' }) => {
+  let writes = 0;
+  const cursor = emptyStockCursor({ need: 50, keyword: '关键词' });
+  cursor.consecutiveFailures = consecutiveFailures;
+  const out = await runStockStep({
+    client: shelfClient(), cursor,
+    rows: [{ relItemId: '10', distributeItemId: 'd10', soldCount: 100, shelvedAt: 0, shelfFails: 0 }],
+    deps: { applyShelf: async () => { writes += 1; return shelfResult; } },
+    sleep: async () => {},
+  });
+  return { out, writes };
+};
+
+await testAsync('P1-21 连续失败达上限：本拍收尾即自动停线', async () => {
+  const { out, writes } = await failStep(4);
+  equal(writes, 1, '第 5 次失败这一拍仍如实写一次');
+  equal(out.cursor.consecutiveFailures, 5);
+  equal(out.stop, true);
+  equal(out.stopReason, 'failures');
+  assert(out.message.includes('自动停线'), out.message);
+});
+
+await testAsync('P1-21 未达上限不停线（差一次也不行）', async () => {
+  const { out } = await failStep(3);
+  equal(out.cursor.consecutiveFailures, 4);
+  equal(out.stop, false);
+  equal(out.stopReason, '');
+});
+
+await testAsync('P1-21 登录态失效优先于连续失败原因，不被覆盖', async () => {
+  const { out } = await failStep(5, { writeCalls: 1, state: 'failure', sessionInvalid: true, detail: '登录态已失效' });
+  equal(out.stop, true);
+  equal(out.stopReason, 'session');
+});
+
+// ---------------------------------------------------------------------------
+// P0-9 接线：services/stock.mjs 的 ensureLocal 必须以「未上架」身份落库。
+// ---------------------------------------------------------------------------
+await testAsync('P0-9 备货接线：ensureLocal 传 shelved:false，未知结果先落库后回写', async () => {
+  const order = [];
+  const added = [];
+  const marked = [];
+  const entry = {
+    status: COLLECTION_STATUS.RUNNING, busy: false, released: false,
+    taskId: 't1', record: {}, pageSize: 20, message: '',
+    cursor: emptyStockCursor({ need: 2, keyword: '接线' }),
+    client: {
+      async searchItems() {
+        return { ok: true, value: { result: 1, data: { itemList: [
+          { relItemId: '66', distributeItemId: 'd66', itemTitle: '接线货', zkFinalPrice: '9', soldCountThirtyDays: '9' },
+        ] } } };
+      },
+      async saveShelfItem() { return fail(new AppError('TIMEOUT', '请求超时（20 秒未响应）')); },
+    },
+  };
+  const svc = createStockService({
+    requireAccount: () => ({ id: 'acc' }),
+    cookiesFor: async () => [],
+    log: async () => {},
+    emit: () => {},
+    clientFactory: async () => entry.client,
+    jobView: () => null,
+    now: () => 1_700_000_000_000,
+    stockEntry: () => entry,
+    collectionEntry: () => null,
+    shelfOwner: () => 'none',
+    catalog: {
+      listLocal: () => [],
+      localIds: () => new Set(),
+      addLocal: async (id, item, opts) => { added.push({ id, item, opts }); order.push('ensure'); return { added: true, reason: 'ok' }; },
+      markShelfResult: async (id, rel, patch) => { marked.push({ id, rel, patch }); order.push('mark:' + patch.state); return { updated: true }; },
+    },
+    collectionStore: { listKeywords: () => [] },
+    jobs: { stop: async () => {} },
+    jobsRuntime: {
+      sync: async () => {}, syncCursor: async () => {}, schedule: () => {},
+      clear: () => {}, release: () => {}, pause: async () => {},
+    },
+    stocks: {},
+    stockDefaults: { need: 5, intervalMs: 10000, pageIntervalMs: 0 },
+    stockPageSize: 20,
+    backlogMaxRetries: 3,
+    collectionSleep: async () => {},
+  });
+  const out = await svc.stockTick({ accountId: 'acc' });
+  equal(added.length, 1, 'unknown 结果也必须先落库（否则缺行导致状态丢失）');
+  equal(added[0].opts.shelved, false, '落库时不能预标已上架');
+  equal(added[0].opts.addedFrom, 'stock');
+  equal(marked[0].patch.state, 'unknown');
+  equal(order, ['ensure', 'mark:unknown'], '先落库再回写');
+  equal(out.action, 'unknown');
 });
 
 summary();
