@@ -279,6 +279,18 @@ test('讲解中商品：recordStatus==1 才算，列表空/字段缺都是"没�
   equal(explainingItemId(null), null);
 });
 
+test('直播间 ID：0 与 "0" 不是任何一场直播（N-1 / P1-16）', () => {
+  // strictInt 把 "0" 解析成确凿的 0，但直播间 ID 不接受 0：放过去只会让平台回
+  // 「直播不存在」这类看着像业务失败的错误。
+  equal(normalizeLiveStreamId(0), null);
+  equal(normalizeLiveStreamId('0'), null);
+  equal(normalizeLiveStreamId(' 0 '), null);
+  equal(normalizeLiveStreamId('00'), null);
+  equal(liveStreamIdFrom({ data: { liveStreamId: '0' } }), null);
+  equal(buildCartModifyPayload({ liveStreamId: '0', beforeIds: [1], afterIds: [1], opType: 'add' }), null);
+  equal(buildRecordStartPayload({ liveStreamId: '0', itemId: 5 }), null);
+});
+
 test('直播间 ID：只认正整数，其余一律 null', () => {
   equal(normalizeLiveStreamId(1001), 1001);
   equal(normalizeLiveStreamId('1001'), 1001);

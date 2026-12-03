@@ -106,6 +106,19 @@ await testAsync('手填直播间 ID：非法输入给可读提示，不静默失
   await d.dispose();
 });
 
+await testAsync('手填直播间 ID：0 不是有效直播间，且不会写进 liveSessions（N-1）', async () => {
+  const dir = path.join(t.dir, 'zero-id');
+  const { d } = await setup(dir, makeClient());
+  for (const bad of ['0', '00', ' 0 ']) {
+    const r = await d.ensureLiveId({ accountId: ACCOUNT, liveId: bad });
+    assert(!r.ok, '0 不应通过：' + JSON.stringify(bad));
+    equal(r.error.code, 'BAD_LIVE_ID');
+    assert(/纯数字且大于 0/.test(r.error.message), r.error.message);
+  }
+  assert(!d.liveSessions.get(ACCOUNT), '非法 ID 不能写进 liveSessions');
+  await d.dispose();
+});
+
 await testAsync('手填直播间 ID：合法数字串被接受并标记 manual', async () => {
   const dir = path.join(t.dir, 'goodid');
   const { d } = await setup(dir, makeClient());

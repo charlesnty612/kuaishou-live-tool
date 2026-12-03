@@ -187,7 +187,10 @@ export function explainingItemId(body) {
  * 这类看起来像业务失败的响应，排查时看不到「其实是 ID 形态不对」。
  */
 export function normalizeLiveStreamId(raw) {
-  return strictInt(raw);
+  // 只认正整数：strictInt 把 "0" 解析成确凿的 0，但 0 不是任何一场直播。
+  // 放过去平台只会回「直播不存在」这类看着像业务失败的错误，排查时看不出是 ID 形态不对。
+  const n = strictInt(raw);
+  return n === null || n <= 0 ? null : n;
 }
 
 /** 直播间 ID 在界面/日志/快照里的脱敏显示：只留末 3 位。 */

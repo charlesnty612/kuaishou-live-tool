@@ -465,15 +465,18 @@ export function createAccountsService(deps) {
     const { id, error } = requireAccount(accountId);
     if (error) return fail(error);
     const hint = String(liveId || '').trim();
-    if (hint && !/^\d+$/.test(hint)) {
-      return fail(new AppError('BAD_LIVE_ID', '直播间 ID 必须是纯数字（不含字母、空格或符号），请检查后重试'));
+    // 手填值走与平台返回值同一套归一：必须正整数。只测 /^\d+$/ 会放过 "0"，
+    // 把 0 写进 liveSessions 后，后续所有小黄车/讲解请求都指向一场不存在的直播。
+    const manualId = hint ? normalizeLiveStreamId(hint) : null;
+    if (hint && manualId === null) {
+      return fail(new AppError('BAD_LIVE_ID', '直播间 ID 必须是纯数字且大于 0（0 不是有效直播间，不含字母、空格或符号），请检查后重试'));
     }
     const cookies = await cookiesFor(id);
     if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
     return runExclusive(id, { label: '校验直播间 ID' }, async () => {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });
       const probe = await detectLiveStreamId(client);
-      const finalId = hint || probe.id;
+      const finalId = manualId || probe.id;
       if (!finalId) {
         liveSessions.delete(id);
         return fail(new AppError('NO_LIVE_STREAM', probe.reason || '没有读到当前直播间，请先开播或点「探测直播间」'));
