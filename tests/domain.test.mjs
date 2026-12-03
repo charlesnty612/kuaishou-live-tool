@@ -272,5 +272,72 @@ await testAsync('P2-1 校验 HTTP200 pickSuccess:false 触发停线通道（sess
   await d.dispose();
 });
 
+await testAsync('P0-3 失效停线：弹幕监听/定时场控/讲解轮换一并停掉，台账终态、占位释放', async () => {
+  const dir = path.join(t.dir, 'halt-session-invalid');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const id = '账号_10010001';
+  // 手工摆三份运行态：本用例守的是「停得干不干净」，不是「怎么起的」。
+  const held = d.locks.acquire(id, { label: '弹幕监听', taskId: 'f-dm' });
+  assert(held.ok, '预置占位失败');
+  d.danmakuPollers.set(id, {
+    running: true, released: false, taskId: 'f-dm', record: {}, hasTimer: true,
+    poller: { stopped: false, seenSize: 4, streak: 1, stop() { this.stopped = true; } },
+    job: { cursor: { liveStreamId: '9001', seenCount: 4, recentIds: [5, 6] } },
+    newCount: 0, selfSkipped: 0, autoReplies: [], lastComments: [],
+  });
+  d.fieldControls.set(id, {
+    running: true, released: false, taskId: 'f-fc', record: {}, hasTimer: true,
+    ctrl: { cursor: { round: 2 }, view() { return { kind: 'field_control' }; } },
+  });
+  const rot = { released: true, taskId: 'r-rot', record: {}, rotation: { stop() {}, view() { return {}; }, cursor() { return { queue: [1], idx: 0 }; } } };
+  d.rotations.set(id, rot);
+
+  await d.services.accounts.onSessionInvalid(id, '测试失效');
+
+  assert(!d.danmakuPollers.has(id), '弹幕监听没被停掉（失效后会继续撞平台）');
+  assert(!d.fieldControls.has(id), '定时场控没被停掉');
+  equal(d.jobs.view('danmaku', id).status, 'stopped', '弹幕台账残留非终态');
+  equal(d.jobs.view('field_control', id).status, 'stopped', '场控台账残留非终态');
+  equal(d.jobs.view('rotation', id).status, 'stopped', '轮换台账残留 running');
+  equal(d.locks.get(id), null, '占位没释放');
+  equal(d.snapshot().accounts[0].status, 'expired', '失效入口必须把账号标 expired');
+  await d.dispose();
+});
+
+await testAsync('P1-7 手动停线：任务停掉但账号不标失效、不写失效日志、登录态保留', async () => {
+  const dir = path.join(t.dir, 'halt-manual-stop');
+  const d = makeDomain(dir);
+  await d.init();
+  await d.authorize({});
+  const id = '账号_10010001';
+  const held = d.locks.acquire(id, { label: '弹幕监听', taskId: 'f-dm2' });
+  assert(held.ok, '预置占位失败');
+  d.danmakuPollers.set(id, {
+    running: true, released: false, taskId: 'f-dm2', record: {}, hasTimer: true,
+    poller: { stopped: false, seenSize: 1, streak: 0, stop() { this.stopped = true; } },
+    job: { cursor: { liveStreamId: '9001', seenCount: 1 } },
+    newCount: 0, selfSkipped: 0, autoReplies: [], lastComments: [],
+  });
+
+  const r = await d.services.accounts.stopAccount(id, '用户点了停止');
+  assert(r.ok, JSON.stringify(r));
+
+  const snap = d.snapshot();
+  equal(snap.accounts[0].status, 'online', '手动停不得把账号标成失效');
+  equal(snap.sessionInvalid.length, 0, '手动停不得写失效清单');
+  equal(snap.accounts[0].hasCookies, true, '手动停不该动登录态');
+  assert(!d.danmakuPollers.has(id), '手动停也要把弹幕监听停干净');
+  equal(d.jobs.view('danmaku', id).status, 'stopped', '手动停也要写台账终态');
+  equal(d.locks.get(id), null, '占位没释放');
+
+  const logs = await d.recentLogs(id, 200);
+  const kinds = logs.value.rows.map((row) => row.kind);
+  assert(kinds.includes('stop_requested'), '没记手动停线日志：' + kinds.join(','));
+  assert(!kinds.includes('session_invalid'), '手动停不得冒发登录失效日志：' + kinds.join(','));
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

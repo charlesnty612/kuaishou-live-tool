@@ -11,12 +11,12 @@ import {
 } from '../accounts.mjs';
 import { SYSTEM_ACCOUNT_ID, maskAccountLabel } from '../privacy.mjs';
 import { detectLiveStreamId } from '../cart-service.mjs';
-import { maskLiveStreamId } from '../cart.mjs';
-import { STOP_REASON } from '../rotation.mjs';
+import { maskLiveStreamId, normalizeLiveStreamId } from '../cart.mjs';
 import { JOB_STATUS, JOB_KINDS } from '../jobs.mjs';
 import {
   buildFollowMeta, buildCartMeta, buildCatalogMeta, buildLimits,
 } from '../shared/snapshot-meta.mjs';
+import { createHaltAccountJobs } from '../shared/halt-jobs.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -50,6 +50,24 @@ export function createAccountsService(deps) {
     // 配置
     maxTasks,
   } = deps;
+
+  // 账号停线收口：登录态失效与手动停止共用同一族动作，只差 markExpired。
+  // expire 必须同步写状态：调用方紧接着还要读 sessionInvalid 去发事件。
+  const haltAccountJobs = createHaltAccountJobs({
+    now, aborts, rotationEntry, jobsRuntime, jobs, logger,
+    stopCollectionOffline, stopBacklogOffline, stopRebatchOffline, stopStockOffline,
+    danmakuPollers, fieldControls, danmakuView, fieldControlView, rotationView, emit,
+    expire(id, { at, reason }) {
+      const rec = find(id);
+      getState().sessionInvalid[id] = { at, reason };
+      if (rec) {
+        rec.status = 'expired';
+        rec.lastMessage = '登录态已失效，请重新扫码授权';
+        rec.updatedAt = at;
+      }
+      persist().catch(() => {});
+    },
+  });
 
   function find(accountId) {
     return getState().accounts.find((a) => a.id === String(accountId)) || null;
@@ -398,50 +416,16 @@ export function createAccountsService(deps) {
 
   function onSessionInvalid(accountId, reason = '接口返回登录失效（401/403 或业务鉴权码/登录文案）') {
     const id = String(accountId);
-    const rec = find(id);
-    const at = now();
-    getState().sessionInvalid[id] = { at, reason };
-    if (rec) {
-      rec.status = 'expired';
-      rec.lastMessage = '登录态已失效，请重新扫码授权';
-      rec.updatedAt = at;
-    }
-    // 停掉该账号在跑的任务：先中止在途请求，再让任务自己收尾（不在这里强删锁）。
-    const stops = aborts.get(id);
-    if (stops) for (const stop of [...stops]) { try { stop(); } catch { /* 单个中止失败不阻塞其它 */ } }
-    // 讲解轮换也必须停：登录态失效后每一次 start 都只会失败，
-    // 留着它跑就是持续撞平台、并在日志里刷满同样的错误。
-    const rot = rotationEntry(id);
-    if (rot) {
-      rot.rotation.stop(STOP_REASON.SESSION_INVALID, '登录态已失效，讲解轮换已停止');
-      jobsRuntime.clear(rot);
-      if (!rot.released) {
-        jobsRuntime.release({ taskId: rot.taskId, record: rot.record }, {
-          accountId: id, status: 'failed', error: '登录态已失效',
-        });
-        rot.released = true;
-      }
-      emit('rotation', { accountId: id, view: rotationView(id) });
-    }
-    // 采集与补上架同理：登录态失效后每一次搜索/加货架都只会失败，
-    // 留着它们跑就是持续撞平台、并把同样的错误刷满日志。
-    // 这里用「停」而不是「暂停」：失效不能靠点「继续」恢复，必须先重新扫码授权。
-    // 收口本身要写台账，失败不能变成未处理的 Promise 拒绝（那会让进程打一堆无意义告警）。
-    void stopCollectionOffline(id, '登录态已失效，自动采集已停止')
-      .catch((err) => logger?.warn?.('collection_stop_offline_failed', { error: err?.message || String(err) }));
-    void stopBacklogOffline(id, '登录态已失效，自动补上架已停止')
-      .catch((err) => logger?.warn?.('backlog_stop_offline_failed', { error: err?.message || String(err) }));
-    // 换车与备货同样停线：它们都在写平台（整车增删 / 加货架），失效后继续跑只会把
-    // 同样的错误刷满日志，并让「停在中间态」的真相被噪声埋掉。
-    void stopRebatchOffline(id, '登录态已失效，整批换车已停止')
-      .catch((err) => logger?.warn?.('rebatch_stop_offline_failed', { error: err?.message || String(err) }));
-    void stopStockOffline(id, '登录态已失效，备货已停止')
-      .catch((err) => logger?.warn?.('stock_stop_offline_failed', { error: err?.message || String(err) }));
-    persist().catch(() => {});
+    // 标 expired + 停掉该账号在跑的任务：与手动停共用 haltAccountJobs，只差 markExpired。
+    const halted = haltAccountJobs(id, {
+      reason: '登录态已失效', stopJobReason: '登录态已失效，', markExpired: true,
+    });
+    const invalid = getState().sessionInvalid[id];
     void log(id, 'error', 'session_invalid',
       '登录态已失效，已停止该账号正在跑的任务；请重新扫码授权（5 分钟内不重复提示）');
-    emit('session-invalid', { accountId: id, at, reason: getState().sessionInvalid[id].reason });
+    emit('session-invalid', { accountId: id, at: invalid.at, reason: invalid.reason });
     emit('accounts', snapshot().accounts);
+    return halted;
   }
 
   function registerAbort(accountId, stop) {
@@ -452,13 +436,17 @@ export function createAccountsService(deps) {
     return () => set.delete(stop);
   }
 
-  /** 手动停线入口（供后续任务链与界面使用）。 */
+  /**
+   * 手动停线入口：停掉该账号在跑的任务，但不动登录态。
+   *
+   * 不再借道 notifier.notify 触发 onSessionInvalid：那条通道会同时把账号标成
+   * expired、广播「登录态已失效」——手动停并没有失效，用户只是不想让它继续跑。
+   */
   async function stopAccount(accountId, reason = '手动停止') {
     const id = String(accountId);
-    notifier.reset(id);
-    const triggered = notifier.notify(id);
-    await log(id, 'warn', 'stop_requested', '已请求停止该账号的任务：' + reason);
-    return ok({ triggered });
+    await haltAccountJobs(id, { reason, stopJobReason: '手动停止，', markExpired: false });
+    await log(id, 'warn', 'stop_requested', '已停止该账号正在跑的任务：' + reason);
+    return ok({ stopped: true });
   }
 
   /**

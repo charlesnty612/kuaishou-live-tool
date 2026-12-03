@@ -294,10 +294,10 @@ export class LiveAssistantDomain {
       stockMeta: () => self.#stockService.stockMeta(),
       jobViews: () => self.#jobsService.jobViews(),
       rotationEntry: (id) => self.#rotationEntry(id), jobsRuntime: self.jobsRuntime,
-      stopCollectionOffline: (id, msg) => self.#stopCollectionOffline(id, msg),
+      stopCollectionOffline: (id, msg, code) => self.#stopCollectionOffline(id, msg, code),
       stopBacklogOffline: (id, msg) => self.#stopBacklogOffline(id, msg),
-      stopRebatchOffline: (id, msg) => self.#stopRebatchOffline(id, msg),
-      stopStockOffline: (id, msg) => self.#stopStockOffline(id, msg),
+      stopRebatchOffline: (id, msg, why) => self.#stopRebatchOffline(id, msg, why),
+      stopStockOffline: (id, msg, why) => self.#stopStockOffline(id, msg, why),
       maxTasks: MAX_TASKS,
     });
     this.#lifecycleService = createLifecycleService({
@@ -502,29 +502,29 @@ export class LiveAssistantDomain {
     return offlineShared.entryFor(this.backlogs, accountId);
   }
 
-  async #stopCollectionOffline(id, message) {
+  async #stopCollectionOffline(id, message, code) {
     await offlineShared.stopCollectionOffline({
       entry: this.#collectionEntry(id), jobsRuntime: this.jobsRuntime, jobs: this.jobs,
       emit: (accountId, view) => this.emit('collection', { accountId, view }), view: (id) => this.collectionView(id),
-    }, id, message);
+    }, id, message, code);
   }
 
   /** 换车停线：留下游标（停在中间态的真相不能被清掉），台账收口成终态。 */
-  async #stopRebatchOffline(id, message) {
+  async #stopRebatchOffline(id, message, stopReason) {
     await offlineShared.stopRebatchOffline({
       entry: this.#rebatchEntry(id), jobView: (k, id) => this.jobView(k, id),
       jobsRuntime: this.jobsRuntime, jobs: this.jobs,
       emit: (...args) => this.emit(...args), view: (id) => this.rebatchView(id),
-    }, id, message);
+    }, id, message, stopReason);
   }
 
   /** 备货停线：同样是终态（失效不能靠「继续」恢复）。 */
-  async #stopStockOffline(id, message) {
+  async #stopStockOffline(id, message, stopReason) {
     await offlineShared.stopStockOffline({
       entry: this.#stockEntry(id), jobView: (k, id) => this.jobView(k, id),
       jobsRuntime: this.jobsRuntime, jobs: this.jobs,
       emit: (...args) => this.emit(...args), view: (id) => this.stockView(id),
-    }, id, message);
+    }, id, message, stopReason);
   }
 
   async #stopBacklogOffline(id, message) {

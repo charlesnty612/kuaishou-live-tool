@@ -18,10 +18,10 @@ export function shelfOwner({ stocks, backlogs }, id) {
   return SHELF_OWNER.NONE;
 }
 
-/** 采集失效停线。emit 是注入的「推事件」回调，事件名由调用方定。 */
-export async function stopCollectionOffline({ entry, jobsRuntime, jobs, emit, view }, id, message) {
+/** 采集停线。emit 是注入的「推事件」回调，事件名由调用方定；code 由入口给（失效 / 手动）。 */
+export async function stopCollectionOffline({ entry, jobsRuntime, jobs, emit, view }, id, message, code = COLLECTION_STOP.SESSION_INVALID) {
   if (entry) {
-    entry.run.stop(COLLECTION_STOP.SESSION_INVALID, message);
+    entry.run.stop(code, message);
     jobsRuntime.clear(entry);
     if (!entry.released) {
       jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, {
@@ -35,7 +35,7 @@ export async function stopCollectionOffline({ entry, jobsRuntime, jobs, emit, vi
 }
 
 /** 换车失效停线：留游标、收终态。 */
-export async function stopRebatchOffline({ entry, jobView, jobsRuntime, jobs, emit, view }, id, message) {
+export async function stopRebatchOffline({ entry, jobView, jobsRuntime, jobs, emit, view }, id, message, stopReason = 'session') {
   if (!entry) {
     const v = jobView(JOB_KINDS.rebatch.kind, id);
     if (v && v.status === JOB_STATUS.RUNNING) {
@@ -51,13 +51,13 @@ export async function stopRebatchOffline({ entry, jobView, jobsRuntime, jobs, em
     jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
     entry.released = true;
   }
-  entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'session', stopText: String(message) };
+  entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason, stopText: String(message) };
   await jobs.stop(JOB_KINDS.rebatch.kind, id, { message, cursor: entry.cursor });
   emit('rebatch', { accountId: id, view: view(id) });
 }
 
-/** 备货失效停线：终态，不能靠「继续」恢复。 */
-export async function stopStockOffline({ entry, jobView, jobsRuntime, jobs, emit, view }, id, message) {
+/** 备货停线：终态，不能靠「继续」恢复。 */
+export async function stopStockOffline({ entry, jobView, jobsRuntime, jobs, emit, view }, id, message, stopReason = 'session') {
   if (!entry) {
     const v = jobView(JOB_KINDS.stock.kind, id);
     if (v && v.status === JOB_STATUS.RUNNING) {
@@ -72,7 +72,7 @@ export async function stopStockOffline({ entry, jobView, jobsRuntime, jobs, emit
     jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error: message });
     entry.released = true;
   }
-  entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'session', stopText: String(message) };
+  entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason, stopText: String(message) };
   await jobs.stop(JOB_KINDS.stock.kind, id, { message, cursor: entry.cursor });
   emit('stock', { accountId: id, view: view(id) });
 }

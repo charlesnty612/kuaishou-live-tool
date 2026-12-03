@@ -19,7 +19,8 @@
     "shared/rotation-view.mjs": 34,
     "shared/field-control-view.mjs": 36,
     "shared/rebatch-text.mjs": 53,
-    "shared/catalog-view.mjs": 42
+    "shared/catalog-view.mjs": 42,
+    "shared/halt-jobs.mjs": 115
   },
   "services": {
     "backlog-service.mjs": 132,
