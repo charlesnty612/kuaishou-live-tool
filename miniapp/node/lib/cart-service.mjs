@@ -19,17 +19,18 @@
 //    不再重试）；两次 start 间隔不足会撞 120103005（必须退避一次再试，仍失败就跳过）。
 import {
   CART_READ, CART_OP, CODE_ALREADY_EXPLAINING, CODE_EXPLAIN_TOO_FREQUENT,
-  EXPLAIN_MIN_INTERVAL_MS, SNAPSHOT_STALE_INVALID_THRESHOLD,
+  EXPLAIN_MIN_INTERVAL_MS,
   parseOnsale, explainingItemId, liveStreamIdFrom, cartErrorText, isSnapshotStale,
-  isCapacityFull, parseNotOnShelfIds, classifyExplain, explainWaitMs, recomputeCartRetryTarget,
+  isCapacityFull, parseNotOnShelfIds, classifyExplain, recomputeCartRetryTarget,
 } from './cart.mjs';
 import { isOk } from './result.mjs';
+import {
+  RECHECK, CART_WRITE, recheckCartWith, classifyWriteFailure as classifyWriteFailureShared,
+  createExplainThrottle as createExplainThrottleShared,
+  createSnapshotTracker as createSnapshotTrackerShared, remainingAfter as remainingAfterShared,
+} from './shared/cart-outcome.mjs';
 
-/** 回查结论。 */
-export const RECHECK = Object.freeze({ ACHIEVED: 'achieved', NOT_ACHIEVED: 'not_achieved', UNKNOWN: 'unknown' });
-
-/** 写车的结论：成功 / 明确失败 / 不知道（可能已生效）。 */
-export const CART_WRITE = Object.freeze({ OK: 'ok', FAILED: 'failed', UNKNOWN: 'unknown' });
+export { RECHECK, CART_WRITE };
 
 const defaultSleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
@@ -75,14 +76,8 @@ export async function writeCart({
   const origBefore = before.slice();
   let currentAfter = after.slice();
 
-  // 结果车况：ADD/MOVE 的 afterIds 本身就是操作后的完整车况；
-  // REMOVE 的 afterIds 是「本次要下车的列表」，操作后的车况 = 快照 - 待删。
-  // 把两者混用会让界面上的「车上 N 件」显示成被删掉的那批数量。
-  const remainingAfter = (snapshot, targetAfter) => {
-    if (String(opType).toUpperCase() !== CART_OP.REMOVE) return targetAfter;
-    const drop = new Set(targetAfter);
-    return (Array.isArray(snapshot) ? snapshot : []).filter((x) => !drop.has(x));
-  };
+  // 结果车况由共享助手统一算（REMOVE 的 afterIds 是待删列表，不能当结果）。
+  const remainingAfter = (snapshot, targetAfter) => remainingAfterShared(opType, snapshot, targetAfter);
 
   const send = async (snapshot, targetAfter) => {
     writeCalls += 1;
@@ -210,22 +205,8 @@ export async function writeCart({
   };
 }
 
-/** 把一次写失败归类成 outcome。4xx = 平台明确拒绝；其余 = 不知道。 */
-export function classifyWriteFailure(error) {
-  const code = String(error?.code || '');
-  const status = Number(error?.extra?.status);
-  const msg = String(error?.message || '写车失败');
-  if (code === 'SESSION_INVALID') return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: true };
-  if (code === 'RATE_LIMITED') return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: false };
-  if (code === 'HTTP_ERROR' && Number.isFinite(status) && status >= 400 && status < 500 && status !== 429) {
-    return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: false };
-  }
-  if (code === 'PLATFORM_ERROR') {
-    // 平台明确回了业务错误（有 error_msg），是确定的拒绝。
-    return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: false };
-  }
-  return { outcome: CART_WRITE.UNKNOWN, errText: msg, sessionInvalid: false };
-}
+/** 把一次写失败归类成 outcome（实现见 shared/cart-outcome.mjs）。 */
+export const classifyWriteFailure = classifyWriteFailureShared;
 
 /**
  * 写车之后的**只读回查**：这次变更到底生效没有。
@@ -238,44 +219,8 @@ export function classifyWriteFailure(error) {
  * 只比「本次变更涉及的部分」：拿整份 afterIds 去比，只要平台读数漏报一个
  * **操作前就有**的 id，就会把「其实已经上车」误判成「没上车」。
  */
-export async function recheckCart(client, { opType, beforeIds, afterIds } = {}) {
-  let fresh;
-  try {
-    fresh = await readCart(client);
-  } catch (e) {
-    return { verdict: RECHECK.UNKNOWN, detail: '回查读车失败: ' + String(e?.message || e), curIds: null };
-  }
-  if (!fresh.ok) return { verdict: RECHECK.UNKNOWN, detail: '回查读车失败: ' + fresh.reason, curIds: null };
-  const cur = fresh.ids;
-  const curSet = new Set(cur);
-  const beforeSet = new Set((beforeIds || []).map(Number));
-  const afterList = (afterIds || []).map(Number);
-
-  if (opType === CART_OP.ADD) {
-    const delta = afterList.filter((x) => !beforeSet.has(x));
-    const missing = delta.filter((x) => !curSet.has(x));
-    if (missing.length) {
-      return { verdict: RECHECK.NOT_ACHIEVED, detail: '回查后本批 ' + missing.length + '/' + delta.length + ' 个仍不在车', curIds: cur };
-    }
-    return { verdict: RECHECK.ACHIEVED, detail: '回查后本批 ' + delta.length + ' 个均已在车', curIds: cur };
-  }
-  if (opType === CART_OP.REMOVE) {
-    const still = afterList.filter((x) => curSet.has(x));
-    if (still.length) {
-      return { verdict: RECHECK.NOT_ACHIEVED, detail: '回查后本批 ' + still.length + '/' + afterList.length + ' 个仍在车', curIds: cur };
-    }
-    return { verdict: RECHECK.ACHIEVED, detail: '回查后本批 ' + afterList.length + ' 个均已不在车', curIds: cur };
-  }
-  if (opType === CART_OP.MOVE) {
-    const afterSet = new Set(afterList);
-    const want = afterList.filter((x) => curSet.has(x));
-    const got = cur.filter((x) => afterSet.has(x));
-    const same = want.length === got.length && want.every((x, i) => x === got[i]);
-    return same
-      ? { verdict: RECHECK.ACHIEVED, detail: '回查后共有商品次序与目标一致', curIds: cur }
-      : { verdict: RECHECK.NOT_ACHIEVED, detail: '回查后共有商品次序仍不一致', curIds: cur };
-  }
-  return { verdict: RECHECK.UNKNOWN, detail: '未知操作类型: ' + String(opType), curIds: cur };
+export function recheckCart(client, options = {}) {
+  return recheckCartWith(readCart, client, options);
 }
 
 /**
@@ -366,19 +311,7 @@ export async function removeFromCart({ client, liveStreamId, ids = [], sleep = d
  * 否则两个入口各自算出 wait≈0，间隔看起来配了、实际没生效。
  */
 export function createExplainThrottle({ minIntervalMs = EXPLAIN_MIN_INTERVAL_MS, now = () => Date.now(), sleep = defaultSleep } = {}) {
-  return {
-    minIntervalMs: Math.max(0, Number(minIntervalMs) || 0),
-    lastSentAt: 0,
-    now,
-    sleep,
-    async waitReady() {
-      const wait = explainWaitMs(this.lastSentAt, this.now(), this.minIntervalMs);
-      if (wait > 0) await this.sleep(wait);
-      return wait;
-    },
-    markSent() { this.lastSentAt = this.now(); },
-    reset() { this.lastSentAt = 0; },
-  };
+  return createExplainThrottleShared({ minIntervalMs, now, sleep });
 }
 
 export async function explainItem({
@@ -468,18 +401,8 @@ export async function detectLiveStreamId(client) {
  * 提示用户重新扫码/换直播间，而不是让写车在一整场里无声地全部失败。
  * 单轮瞬态（刷新重试成功）不计数。
  */
-export function createSnapshotTracker({ threshold = SNAPSHOT_STALE_INVALID_THRESHOLD } = {}) {
-  return {
-    threshold: Math.max(1, Number(threshold) || 1),
-    count: 0,
-    note(outcome) {
-      if (outcome && outcome.snapshotStale && outcome.outcome !== CART_WRITE.OK) this.count += 1;
-      else if (outcome && outcome.outcome === CART_WRITE.OK) this.count = 0;
-      return this.count;
-    },
-    reached() { return this.count >= this.threshold; },
-    reset() { this.count = 0; },
-  };
+export function createSnapshotTracker({ threshold } = {}) {
+  return createSnapshotTrackerShared({ threshold });
 }
 
 export { CART_READ, CODE_ALREADY_EXPLAINING, CODE_EXPLAIN_TOO_FREQUENT, EXPLAIN_MIN_INTERVAL_MS };
