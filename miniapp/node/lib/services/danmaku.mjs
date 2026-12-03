@@ -60,7 +60,7 @@ export function createDanmakuService(deps) {
       const svc_fetchOnce = async () => {
         const gen = entry.generation;
         const stopNow = await runDanmakuTick({
-          id, entry, poller, client, liveId: live.id, jobsRuntime,
+          id, entry, poller, client: entry.client, liveId: live.id, jobsRuntime,
           isStale: () => entry.generation !== gen,
           log: (level, kind, message) => log(id, level, kind, message),
           // P1-27：poller 只记原因，停线在这里做——此时游标已经落盘。
