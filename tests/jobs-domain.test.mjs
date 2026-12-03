@@ -484,5 +484,63 @@ await testAsync('E-race 讲解请求在飞时暂停：该拍收尾后台账仍�
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// P0-6：在途暂停/停止不立即放锁，锁延后到 tick 的 finally 收口
+// ---------------------------------------------------------------------------
+await testAsync('P0-6 在途暂停：pause 立即返回但锁不释放，tick 收尾后才释放', async () => {
+  const dir = t.dir + '-defer-pause';
+  const client = makeClient();
+  let releaseStart = null;
+  const gate = new Promise((r) => { releaseStart = r; });
+  client.recordStart = async (args) => {
+    client.calls.start.push(Number(args.itemId));
+    await gate;
+    return ok({ result: 1 });
+  };
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seed(d);
+  await d.startRotation({ accountId });
+  assert(d.locks.get(accountId), '前置：开始后应持有账号锁');
+
+  const tickP = d.rotationTick({ accountId });
+  await new Promise((r) => setTimeout(r, 20));
+  const paused = await d.pauseRotation({ accountId, reason: '用户暂停轮换' });
+  assert(paused.ok, '暂停失败：' + (paused.error && paused.error.message));
+  equal(paused.value.status, JOB_STATUS.PAUSED);
+  assert(d.locks.get(accountId), '在途写没结束前不能放锁（否则后续任务会并发）');
+
+  releaseStart();
+  await tickP;
+  equal(d.locks.get(accountId), null, 'tick 收尾后延后的锁应被释放');
+  await d.dispose();
+});
+
+await testAsync('P0-6 在途停止：stop 立即返回但锁不释放，tick 收尾后才释放', async () => {
+  const dir = t.dir + '-defer-stop';
+  const client = makeClient();
+  let releaseStart = null;
+  const gate = new Promise((r) => { releaseStart = r; });
+  client.recordStart = async (args) => {
+    client.calls.start.push(Number(args.itemId));
+    await gate;
+    return ok({ result: 1 });
+  };
+  const { d } = await makeDomain(dir, client);
+  const accountId = await seed(d);
+  await d.startRotation({ accountId });
+  assert(d.locks.get(accountId), '前置：开始后应持有账号锁');
+
+  const tickP = d.rotationTick({ accountId });
+  await new Promise((r) => setTimeout(r, 20));
+  const stopped = await d.stopRotation({ accountId, reason: '用户停止轮换' });
+  assert(stopped.ok, '停止失败：' + (stopped.error && stopped.error.message));
+  assert(d.locks.get(accountId), '在途写没结束前不能放锁');
+
+  releaseStart();
+  await tickP;
+  equal(d.locks.get(accountId), null, 'tick 收尾后延后的锁应被释放');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

@@ -8,6 +8,7 @@ import { rotationStep } from '../rotation-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
 import { planRotationResume, RESUME_ACTION } from '../job-reconcile.mjs';
 import { rotationLogLevel, rotationStatusText as statusTextShared, buildRotationView } from '../shared/rotation-view.mjs';
+import { shouldDefer, releaseInFinally } from '../shared/defer-release.mjs';
 
 export function createRotationService(deps) {
   const { requireAccount, cookiesFor, ensureLiveId, explainThrottleFor, log, jobView, emit, clientFactory, now, rotationEntry, catalog, jobs, jobsRuntime, rotations, explainHoldMs, explainBackoffMaxMs, explainTooFastLimit } = deps;
@@ -117,7 +118,11 @@ export function createRotationService(deps) {
         '当前轮换状态是「' + statusTextShared(entry.rotation.status) + '」，不能暂停；只有运行中才能暂停'));
     }
     jobsRuntime.clear(entry);
-    if (!entry.released) {
+    if (shouldDefer(entry)) {
+      // P0-6：在途写未结束时不能放锁，否则后续任务与在途写并发。
+      // 只标记延后终态，锁交给 tick 的 finally 收口；pause 仍同步返回。
+      entry.deferRelease = { status: 'done', error: '已暂停' };
+    } else if (!entry.released) {
       jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
       entry.released = true;
     }
@@ -279,7 +284,9 @@ export function createRotationService(deps) {
     }
     entry.rotation.stop(STOP_REASON.MANUAL, reason);
     jobsRuntime.clear(entry);
-    if (!entry.released) {
+    if (shouldDefer(entry)) {
+      entry.deferRelease = { status: 'done', error: String(reason) };
+    } else if (!entry.released) {
       jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
       entry.released = true;
     }
@@ -299,6 +306,9 @@ export function createRotationService(deps) {
     if (!entry) return { action: 'idle', stop: false, waitMs: 0 };
     if (entry.busy) return { action: 'busy', stop: false, waitMs: 0 };
     entry.busy = true;
+    // P0-6 句柄校验：每个 await 之后若 Map 里已不是本 entry，
+    // 就不再写台账 / 排下一拍 / 推视图，避免旧 tick 覆盖新任务状态。
+    const isCurrent = () => rotationEntry(id) === entry;
     try {
       const out = await rotationStep({
         rotation: entry.rotation,
@@ -322,20 +332,24 @@ export function createRotationService(deps) {
         // 每拍停下都要把「为什么停」写进台账：限频是暂停（可恢复），
         // 流消失/读不到车是停止（不可恢复），两者在界面上必须长得不一样。
         const stopped = entry.rotation.status === ROTATION_STATUS.STOPPED;
-        await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
-          status: stopped ? JOB_STATUS.STOPPED : JOB_STATUS.PAUSED,
-          pauseReason: stopped ? '' : JOB_PAUSE_REASON.RATE_LIMIT,
-          message: String(out.message || ''),
-        });
+        if (isCurrent()) {
+          await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
+            status: stopped ? JOB_STATUS.STOPPED : JOB_STATUS.PAUSED,
+            pauseReason: stopped ? '' : JOB_PAUSE_REASON.RATE_LIMIT,
+            message: String(out.message || ''),
+          });
+        }
       } else {
         // 在飞时用户可能已暂停/停止：只补游标（不传 status 即沿用原值），绝不写回运行中、
         // 也不再排下一拍。否则界面显示在跑、磁盘也记 running，实际已经停了。
-        const live = entry.rotation.status === ROTATION_STATUS.RUNNING;
+        const live = isCurrent() && entry.rotation.status === ROTATION_STATUS.RUNNING;
         const cursor = entry.rotation.cursor();
-        await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, live ? { status: JOB_STATUS.RUNNING, cursor } : { cursor });
-        if (live) svc_rotationSchedule(id, out.waitMs);
+        if (isCurrent()) {
+          await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, live ? { status: JOB_STATUS.RUNNING, cursor } : { cursor });
+          if (live) svc_rotationSchedule(id, out.waitMs);
+        }
       }
-      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      if (isCurrent()) emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return out;
     } catch (e) {
       const message = '轮换执行出错，已停止：' + String(e?.message || e);
@@ -346,10 +360,11 @@ export function createRotationService(deps) {
         jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: message });
         entry.released = true;
       }
-      emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      if (isCurrent()) emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return { action: 'stopped', stop: true, waitMs: 0, stopKind: STOP_REASON.ERROR, message };
     } finally {
       entry.busy = false;
+      releaseInFinally({ entry, current: rotationEntry(id), jobsRuntime });
     }
   }
 
