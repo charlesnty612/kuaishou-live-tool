@@ -9,7 +9,9 @@ import {
 import {
   planSettlement, defaultSettleExemptIds, settlementGate, maskLiveStreamId, EXPLAIN_MIN_INTERVAL_MS, CART_TARGET, CART_BATCH,
 } from '../cart.mjs';
-import { SHELF_OWNER, shelfOwnerText } from '../stock.mjs';
+import { buildShelfOwnerView } from '../shared/shelf-view.mjs';
+import { toStringIds, toIntIds } from '../shared/id-list.mjs';
+import { buildCartItems, settleMessage, settleDryRunMessage } from '../shared/cart-view.mjs';
 
 const SHELF_STATE_UNKNOWN_ROW = 'unknown';
 
@@ -55,7 +57,7 @@ export function createCartService(deps) {
   async function svc_shelveItems({ accountId, ids = [] } = {}) {
     const { id, error } = requireAccount(accountId);
     if (error) return fail(error);
-    const list = (Array.isArray(ids) ? ids : [ids]).map((x) => String(x ?? '').trim()).filter(Boolean);
+    const list = toStringIds(ids);
     if (!list.length) return fail(new AppError('BAD_REQUEST', '请先勾选要上架的商品'));
     const cookies = await cookiesFor(id);
     if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
@@ -137,17 +139,8 @@ export function createCartService(deps) {
       });
     }
     const fixed = catalogStore.fixedIds(id);
-    const localById = new Map(catalogStore.listLocal(id).map((x) => [String(x.relItemId), x]));
-    const items = fresh.ids.map((cid) => {
-      const row = localById.get(String(cid)) || null;
-      return {
-        relItemId: String(cid),
-        title: row ? row.title : '',
-        price: row ? row.price : '',
-        inLibrary: Boolean(row),
-        fixed: fixed.has(String(cid)),
-        sold: fresh.sales[cid] === undefined ? null : fresh.sales[cid],
-      };
+    const items = buildCartItems({
+      ids: fresh.ids, sales: fresh.sales, fixedIds: fixed, localRows: catalogStore.listLocal(id),
     });
     const unknownSales = items.filter((x) => x.sold === null).length;
     await log(id, 'info', 'cart_read',
@@ -163,7 +156,7 @@ export function createCartService(deps) {
   async function svc_addToCart({ accountId, ids = [] } = {}) {
     const { id, error } = requireAccount(accountId);
     if (error) return fail(error);
-    const list = (Array.isArray(ids) ? ids : [ids]).map((x) => Number(x)).filter(Number.isSafeInteger);
+    const list = toIntIds(ids);
     if (!list.length) return fail(new AppError('BAD_REQUEST', '请先勾选要上车的商品'));
     const cookies = await cookiesFor(id);
     if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
@@ -210,7 +203,7 @@ export function createCartService(deps) {
   async function svc_removeFromCart({ accountId, ids = [] } = {}) {
     const { id, error } = requireAccount(accountId);
     if (error) return fail(error);
-    const list = (Array.isArray(ids) ? ids : [ids]).map((x) => Number(x)).filter(Number.isSafeInteger);
+    const list = toIntIds(ids);
     if (!list.length) return fail(new AppError('BAD_REQUEST', '请先勾选要下车的商品'));
     const cookies = await cookiesFor(id);
     if (!cookies) return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
@@ -331,9 +324,9 @@ export function createCartService(deps) {
         return ok({
           skipped: false, dryRun: true, plan,
           count: fresh.ids.length, unknownSales: plan.unknown.length,
-          message: '试运行：将升级 ' + plan.upgrade.length + ' 件、清下车 ' + plan.remove.length
-            + ' 件' + (plan.exempt.length > 0 ? '、豁免 ' + plan.exempt.length + ' 件（刚上车尚未讲解）' : '')
-            + '（未做任何写操作）',
+          message: settleDryRunMessage({
+            upgradeCount: plan.upgrade.length, removeCount: plan.remove.length, exemptCount: plan.exempt.length,
+          }),
           live: liveView(id),
         });
       }
@@ -385,10 +378,10 @@ export function createCartService(deps) {
         skipped: false, upgraded, removed, removeFailed, removeUnknown,
         unknownSales: plan.unknown.length, plan,
         count: fresh.ids.length,
-        message: '结算完成：升级固定 ' + upgraded + ' 件，清下车 ' + removed + ' 件'
-          + (plan.exempt.length > 0 ? '、豁免 ' + plan.exempt.length + ' 件（刚上车尚未讲解）' : '')
-          + (plan.unknown.length ? '；' + plan.unknown.length + ' 件成交读不到已保留' : '')
-          + (removeUnknown ? '；' + removeUnknown + ' 件下车结果未知（未重发）' : ''),
+        message: settleMessage({
+          upgraded, removed, removeUnknown,
+          exemptCount: plan.exempt.length, unknownCount: plan.unknown.length,
+        }),
         cart: null, live: liveView(id),
       });
     });
@@ -406,11 +399,9 @@ export function createCartService(deps) {
   //   3) 读不到成交时既不升级也不降级 —— 判据只在 planSettlement 里，这里不另写一套。
 
 
-  /** 货架归属视图：备货/补上架正在跑时货架归它，界面据此禁用手动上下车。 */
+  /** 货架归属视图：备货/补上架正在跑时货架归它，界面据此禁用手动上下车（组装在 shared）。 */
   function svc_shelfOwnerView(accountId) {
-    const id = String(accountId ?? '');
-    const owner = id ? shelfOwner(id) : SHELF_OWNER.NONE;
-    return { accountId: id, owner, text: shelfOwnerText(owner) };
+    return buildShelfOwnerView(accountId, shelfOwner);
   }
 
   return { probeLive: svc_probeLive, clearLive: svc_clearLive, shelveItems: svc_shelveItems, readCart: svc_readCart, addToCart: svc_addToCart, removeFromCart: svc_removeFromCart, explainItem: svc_explainItem, readExplaining: svc_readExplaining, settleCart: svc_settleCart, shelfOwnerView: svc_shelfOwnerView };

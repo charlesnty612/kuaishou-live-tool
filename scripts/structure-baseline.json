@@ -11,7 +11,10 @@
     "shared/danmaku-shared.mjs": 111,
     "shared/cart-outcome.mjs": 133,
     "shared/stock-verdict.mjs": 39,
-    "shared/comment-verify.mjs": 29
+    "shared/comment-verify.mjs": 29,
+    "shared/shelf-view.mjs": 9,
+    "shared/cart-view.mjs": 36,
+    "shared/id-list.mjs": 18
   },
   "services": {
     "backlog-service.mjs": 132,
@@ -22,7 +25,7 @@
     "rebatch-service.mjs": 306,
     "rotation-service.mjs": 148,
     "services/backlog.mjs": 411,
-    "services/cart.mjs": 417,
+    "services/cart.mjs": 408,
     "services/catalog.mjs": 395,
     "services/collection.mjs": 563,
     "services/danmaku.mjs": 187,
