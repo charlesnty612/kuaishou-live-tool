@@ -11,6 +11,8 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fail, ok, AppError } from './result.mjs';
+// 复用同一份「关闭带超时」实现：本批不新增模块，以免动结构基线；它与 auth 同属浏览器上下文收尾。
+import { withCloseTimeout } from './auth.mjs';
 
 export const BACKEND_URLS = Object.freeze({
   cps: 'https://cps.kwaixiaodian.com/pc/promoter/selection-center/home',
@@ -55,6 +57,40 @@ export class BackendOpener {
     this.launcherFactory = launcherFactory;
     this.logger = logger;
     this.contexts = new Map(); // accountId -> context（保持打开，用户自己操作）
+    this.opening = new Map(); // accountId -> 在途 launch（并发 open 只起一次浏览器）
+  }
+
+  /**
+   * 取该账号的 context。并发的第二次调用共享同一个在途 Promise，不会重复 launch：
+   * 否则后写的 entry 覆盖先起的 context，先起的那个浏览器窗口再也不会被关闭。
+   */
+  #contextFor(accountId) {
+    const cur = this.contexts.get(accountId);
+    if (cur && !cur.closed) return Promise.resolve({ entry: cur, reused: true });
+    const inflight = this.opening.get(accountId);
+    if (inflight) return inflight.then((r) => ({ ...r, reused: true }));
+    const launcher = this.launcherFactory();
+    if (!launcher) return Promise.resolve({ error: new AppError('BROWSER_NOT_FOUND', '未找到可用的本机浏览器（Chrome/Edge）') });
+    const job = (async () => {
+      try {
+        // 先让出一拍再 launch：保证下面的 opening.set 先于 finally 里的清除执行。
+        const context = await Promise.resolve()
+          .then(() => launcher.launch({ userDataDir: profileDirFor(this.dataDir, accountId), headless: false }));
+        const entry = { context, closed: false };
+        context.on?.('close', () => {
+          const c = this.contexts.get(accountId);
+          if (c && c.context === context) c.closed = true;
+        });
+        this.contexts.set(accountId, entry);
+        return { entry, reused: false };
+      } catch (e) {
+        return { error: new AppError('BROWSER_LAUNCH_FAILED', '浏览器启动失败：' + (e?.message || String(e))) };
+      } finally {
+        this.opening.delete(accountId);
+      }
+    })();
+    this.opening.set(accountId, job);
+    return job;
   }
 
   /** 打开后台页。返回 { url, title, reused, cookieCount }，均为可回显的非敏感字段。 */
@@ -67,27 +103,9 @@ export class BackendOpener {
     const pwCookies = toPlaywrightCookies(cookies);
     if (!pwCookies.length) return fail(new AppError('NO_COOKIES', '登录态里没有可用 cookie'));
 
-    let entry = this.contexts.get(accountId);
-    let reused = false;
-    if (!entry || entry.closed) {
-      const launcher = this.launcherFactory();
-      if (!launcher) return fail(new AppError('BROWSER_NOT_FOUND', '未找到可用的本机浏览器（Chrome/Edge）'));
-      const userDataDir = profileDirFor(this.dataDir, accountId);
-      let context;
-      try {
-        context = await launcher.launch({ userDataDir, headless: false });
-      } catch (e) {
-        return fail(new AppError('BROWSER_LAUNCH_FAILED', '浏览器启动失败：' + (e?.message || String(e))));
-      }
-      context.on?.('close', () => {
-        const cur = this.contexts.get(accountId);
-        if (cur && cur.context === context) cur.closed = true;
-      });
-      entry = { context, closed: false };
-      this.contexts.set(accountId, entry);
-    } else {
-      reused = true;
-    }
+    const opened = await this.#contextFor(accountId);
+    if (opened.error) return fail(opened.error);
+    const { entry, reused } = opened;
 
     try {
       await entry.context.addCookies(pwCookies);
@@ -111,7 +129,7 @@ export class BackendOpener {
     const entries = [...this.contexts.values()];
     this.contexts.clear();
     await Promise.all(entries.map(async (entry) => {
-      try { await Promise.race([entry.context.close(), new Promise((r) => setTimeout(r, 1500))]); } catch {}
+      try { await withCloseTimeout(() => entry.context.close(), 1500); } catch {}
     }));
   }
 }

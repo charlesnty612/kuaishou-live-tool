@@ -54,6 +54,21 @@ export function loginCookieHits(cookies) {
 // 轮询间隔不能 unref：它是"下一次读取登录态"的唯一触发器。
 const sleepDefault = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
+/**
+ * 等 context 关闭，但最多等 ms。超时守卫必须 clear + unref：
+ * - 不 clear：close 立刻返回后仍留一个存活的 Timeout 句柄（进程被无谓拖住）；
+ * - 不 unref：收尾阶段它会成为唯一让事件循环存活的句柄，dispose 永远等不到退出。
+ * setTimer / clearTimer 可注入，用于断言"定时器确实被清掉"，不靠探测进程句柄。
+ */
+export async function withCloseTimeout(close, ms, { setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  let timer = null;
+  try {
+    return await Promise.race([close(), new Promise((r) => { timer = setTimer(r, ms); timer?.unref?.(); })]);
+  } finally {
+    if (timer !== null) clearTimer(timer);
+  }
+}
+
 export class Authorizer {
   constructor({
     dataDir, launcherFactory, sessionFactory = null, now = () => Date.now(), sleep = sleepDefault,
@@ -99,7 +114,7 @@ export class Authorizer {
 
   async #cleanup(attemptDir, context) {
     if (context) {
-      try { await Promise.race([context.close(), this.sleep(5000)]); } catch { /* 关闭失败不影响清理目录 */ }
+      try { await withCloseTimeout(() => context.close(), 5000); } catch { /* 关闭失败不影响清理目录 */ }
     }
     try { await fs.rm(attemptDir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* 目录可能仍被占用，下次启动会再清 */ }
   }

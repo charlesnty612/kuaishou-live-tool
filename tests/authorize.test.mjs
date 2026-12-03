@@ -1,8 +1,9 @@
 // A1 扫码授权：命中数判据、一账号一上下文、失败/超时/取消都清理干净。
 import { readdir, mkdir, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
-  Authorizer, loginCookieHits, LOGIN_COOKIE_KEYS, MIN_LOGIN_COOKIE_HITS, LOGIN_URL,
+  Authorizer, loginCookieHits, LOGIN_COOKIE_KEYS, MIN_LOGIN_COOKIE_HITS, LOGIN_URL, withCloseTimeout,
 } from '../miniapp/node/lib/auth.mjs';
 import { test, testAsync, assert, equal, tempDir, fakeClock, summary } from './_harness.mjs';
 
@@ -163,6 +164,43 @@ await testAsync('启动时清扫上次残留的授权目录（含登录态，不
   await a.start();
   const left = (await readdir(t.dir)).filter((n) => n.startsWith('attempt-'));
   equal(left, [], '残留目录没有被清除');
+});
+
+await testAsync('P2-1 关闭超时：close 立即返回时定时器被清掉且已 unref', async () => {
+  const timers = [];
+  const cleared = [];
+  const r = await withCloseTimeout(async () => 'closed', 5000, {
+    setTimer: (fn, ms) => {
+      const t2 = { fn, ms, unrefed: false, unref() { this.unrefed = true; } };
+      timers.push(t2);
+      return t2;
+    },
+    clearTimer: (t2) => cleared.push(t2),
+  });
+  equal(r, 'closed');
+  equal(timers.length, 1);
+  equal(cleared.length, 1, '定时器没有被清理（close 立刻返回后仍留存活的 Timeout 句柄）');
+  equal(timers[0].unrefed, true, '定时器没有 unref');
+});
+
+await testAsync('P2-1 关闭超时：close 挂住时按上限返回，不无限等待', async () => {
+  // 守卫定时器是 unref 的（不拖住进程），所以这里自己拿一个定时器把事件循环撑住，
+  // 否则独立测试进程会在 10ms 前就空转退出，测不到"按上限返回"。
+  const keep = setTimeout(() => {}, 200);
+  try {
+    const r = await withCloseTimeout(() => new Promise(() => {}), 10);
+    equal(r, undefined);
+  } finally {
+    clearTimeout(keep);
+  }
+});
+
+test('P2-1 auth 与 backend 的 context 关闭都走同一个带清理的 helper', () => {
+  const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+  for (const f of ['miniapp/node/lib/auth.mjs', 'miniapp/node/lib/backend.mjs']) {
+    const text = readFileSync(path.join(ROOT, f), 'utf8');
+    assert(text.includes('withCloseTimeout('), f + ' 的关闭没有走 withCloseTimeout');
+  }
 });
 
 summary();

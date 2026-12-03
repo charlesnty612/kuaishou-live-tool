@@ -136,6 +136,20 @@ testAsync('浏览器启动失败返回 BROWSER_LAUNCH_FAILED', async () => {
   equal(r.error.code, 'BROWSER_LAUNCH_FAILED');
 });
 
+await testAsync('P1-4 同账号并发 open：只 launch 一次，第二次复用同一 context', async () => {
+  const { factory, calls } = fakeLauncher();
+  const opener = new BackendOpener({ dataDir: '/data', launcherFactory: factory });
+  const [r1, r2] = await Promise.all([
+    opener.open({ accountId: '账号_并发', which: 'cps', cookies: COOKIES }),
+    opener.open({ accountId: '账号_并发', which: 'zs', cookies: COOKIES }),
+  ]);
+  equal(r1.ok, true, '第一个 open 失败：' + JSON.stringify(r1));
+  equal(r2.ok, true, '第二个 open 失败：' + JSON.stringify(r2));
+  equal(calls.launches.length, 1, '并发 open 起了两个浏览器（先起的 context 会永久泄漏）');
+  equal(opener.contexts.size, 1, '上下文被覆盖成多条');
+  equal([r1.value.reused, r2.value.reused].filter(Boolean).length, 1, '应恰好一个复用');
+});
+
 testAsync('dispose 关闭所有已打开的浏览器 context', async () => {
   const { factory, calls } = fakeLauncher();
   const opener = new BackendOpener({ dataDir: '/data', launcherFactory: factory });
