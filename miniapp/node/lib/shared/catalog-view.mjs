@@ -40,10 +40,3 @@ export function buildSearchView(s, localIds) {
     sortBy: s.sortBy || 'platform',
   };
 }
-
-/** 入库失败行的原因文案：月销为 0 与「不在本次结果里」两种。 */
-export function addLocalFailureReason({ id, kind }) {
-  return kind === 'zero_sales'
-    ? { id, reason: '月销量小于 ' + MIN_SOLD_DEFAULT + '，已跳过' }
-    : { id, reason: '不在本次搜索结果中（请重新搜索后再入库）' };
-}

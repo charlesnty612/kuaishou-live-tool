@@ -93,7 +93,7 @@ export async function runRebatchStep({
   }
   // 硬步数兜底：正常永远到不了，到了就是有异常的往复，必须停并留痕。
   if (base.step >= Math.max(1, Number(cursor.hardStepCap) || 1)) {
-    const text = '步数达到上限（' + cursor.hardStepCap + '），停止换车；' + progressTail(evicted.length, added.length);
+    const text = '步数达到上限（' + cursor.hardStepCap + '），停止换车；已下车 ' + evicted.length + ' / 已上车 ' + added.length;
     log('rebatch_hard_cap', text, { step: base.step });
     return finish(stoppedAt('hard_cap', text));
   }

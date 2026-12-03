@@ -7,7 +7,7 @@ import {
   channelIdFor, sortSpecFor, tagCodesFor, sameSearchQuery, parseFixedIdText, parseLinkOrIdText,
   filterItems, sortItems, MIN_SOLD_DEFAULT, MAX_PAGES, CATEGORIES, ITEM_TAGS, SORTS, LOCAL_SORTS,
 } from '../catalog.mjs';
-import { buildSearchView, addLocalFailureReason } from '../shared/catalog-view.mjs';
+import { buildSearchView } from '../shared/catalog-view.mjs';
 
 const SEARCH_NOTE_TEXT = Object.freeze({
   empty: '平台返回 0 条结果（这个关键词/筛选组合下确实没有可分销商品）',
