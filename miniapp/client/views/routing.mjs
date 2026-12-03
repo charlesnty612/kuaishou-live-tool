@@ -178,6 +178,23 @@ function handleEventMessage(ev) {
     // 关键词/文案变更：重拉状态（数据小，且要保证表格与库一致）。
     void loadState();
   }
+  if (msg.type === 'tasks' && Array.isArray(msg.payload)) {
+    // P2-10：任务台账变了就重画 #running，不再等下一次整页 render。
+    // tasks 记录只有 startedAt（没有 runningSec），这里按当前时刻补算，
+    // 否则界面会出现「（undefined 秒）」。
+    if (state.data) {
+      state.data.tasks = msg.payload;
+      const nowMs = Date.now();
+      state.data.running = msg.payload
+        .filter((t) => t && t.status === 'running')
+        .map((t) => ({
+          account: t.account || t.accountId || '',
+          label: t.label || '',
+          runningSec: Math.max(0, Math.round((nowMs - Number(t.startedAt || nowMs)) / 1000)),
+        }));
+    }
+    renderRunning(state.data || { running: [] });
+  }
   if (msg.type === 'jobs' && Array.isArray(msg.payload)) {
     // 长驻任务台账变了：只重画任务区，不整页重拉（会把输入框刷掉）。
     if (state.data) state.data.jobs = msg.payload;

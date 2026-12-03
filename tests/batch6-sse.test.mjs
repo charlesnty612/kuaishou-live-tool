@@ -219,4 +219,41 @@ await testAsync('P1-38 idle：等待态彻底复位（计时停、面板收、�
   equal(env.el('auth-elapsed').textContent, '');
 });
 
+// ---------- P2-10：tasks SSE 实时刷新「正在执行」 ----------
+
+await testAsync('P2-10 tasks 事件：只列运行中的任务，并补算已运行秒数', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.probe.state.data = {};
+  const startedAt = Date.now() - 3000;
+  dispatch(env, { type: 'tasks', payload: [
+    { id: 't1', account: '账号A', label: '弹幕监听', status: 'running', startedAt },
+    { id: 't2', account: '账号B', label: '讲解轮换', status: 'done', startedAt: Date.now() - 90000, endedAt: Date.now() },
+  ] });
+  await flush();
+  const html = env.el('running').innerHTML;
+  assert(html.includes('弹幕监听'), '#running 缺少运行中任务：' + html);
+  assert(!html.includes('讲解轮换'), '已结束的任务不该出现在「正在执行」：' + html);
+  assert(!html.includes('undefined'), '秒数没算出来：' + html);
+  assert(/（3 秒）|（4 秒）/.test(html), '已运行秒数应按 startedAt 补算：' + html);
+  equal(env.el('running').classList.contains('hidden'), false, '有运行中任务时不能隐藏');
+  equal(env.probe.state.data.running.length, 1, 'state.data.running 只应派生运行中的任务');
+});
+
+await testAsync('P2-10 tasks 事件：全部结束后收起「正在执行」', async () => {
+  const env = createClientEnv();
+  await flush();
+  env.probe.state.data = {};
+  dispatch(env, { type: 'tasks', payload: [
+    { id: 't1', account: '账号A', label: '弹幕监听', status: 'running', startedAt: Date.now() },
+  ] });
+  await flush();
+  equal(env.el('running').classList.contains('hidden'), false);
+  dispatch(env, { type: 'tasks', payload: [
+    { id: 't1', account: '账号A', label: '弹幕监听', status: 'done', startedAt: Date.now() - 5000, endedAt: Date.now() },
+  ] });
+  await flush();
+  equal(env.el('running').classList.contains('hidden'), true, '没有运行中任务时应收起');
+});
+
 summary();
