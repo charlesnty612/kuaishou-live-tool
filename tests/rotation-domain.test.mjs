@@ -137,6 +137,22 @@ await testAsync('开始轮换：队列按车上商品建好，第一拍讲第一
   await d.dispose();
 });
 
+await testAsync('轮换成功讲解一件商品后，本地库打上 lastExplainedAt', async () => {
+  const client = makeClient({ onsale: () => ok({ result: 1, data: { commodityCardList: cards([201, 202]) } }) });
+  const { d } = await makeDomain(t.dir + '-explain-mark', client);
+  const accountId = await seedAccount(d);
+  await seedItems(d, accountId, ['201', '202']);
+  await d.startRotation({ accountId });
+  const before = d.catalog.findLocal(accountId, '201');
+  assert(before && !(before.lastExplainedAt > 0), '讲解前不应有讲解时间');
+  const out = await d.rotationTick({ accountId });
+  equal(out.action, 'explained');
+  assert(out.ok === true);
+  const after = d.catalog.findLocal(accountId, '201');
+  assert(after && after.lastExplainedAt > 0, '成功讲解后要打上 lastExplainedAt');
+  await d.dispose();
+});
+
 await testAsync('一轮每品只讲一次；轮末升级出单商品并在下一轮保留', async () => {
   // 第一轮读车无成交；轮末读车时 201 已有 2 件成交
   const client = makeClient({

@@ -7,7 +7,7 @@ import {
   detectLiveStreamId,
 } from '../cart-service.mjs';
 import {
-  planSettlement, settlementGate, maskLiveStreamId, EXPLAIN_MIN_INTERVAL_MS, CART_TARGET, CART_BATCH,
+  planSettlement, defaultSettleExemptIds, settlementGate, maskLiveStreamId, EXPLAIN_MIN_INTERVAL_MS, CART_TARGET, CART_BATCH,
 } from '../cart.mjs';
 import { SHELF_OWNER, shelfOwnerText } from '../stock.mjs';
 
@@ -269,6 +269,7 @@ export function createCartService(deps) {
       await log(id, level, 'explain_' + out.kind, text, { item: rid, retried: Boolean(out.retried) });
       if (out.ok) {
         await recordExplained(id, rid);
+        await catalogStore.markExplained(id, rid);
       }
       return ok({
         ...out, text, live: liveView(id),
@@ -307,6 +308,7 @@ export function createCartService(deps) {
     const local = catalogStore.listLocal(id);
     // 默认豁免：本地库里刚上过车、但还没讲过一轮的（首次上车时间就是它的窗口起点）。
     const exempt = new Set((Array.isArray(exemptIds) ? exemptIds : []).map((x) => Number(x)).filter(Number.isSafeInteger));
+    for (const x of defaultSettleExemptIds(local)) exempt.add(x);
 
     return runExclusive(id, { label: '结算（成交升级 / 清无成交）' }, async () => {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });

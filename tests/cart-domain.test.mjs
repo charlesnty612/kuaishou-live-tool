@@ -587,6 +587,45 @@ await testAsync('C12 结算：豁免集合里的新货先留一轮（不立刻�
   await d.dispose();
 });
 
+await testAsync('C12 结算：刚上车未讲解的商品默认豁免，讲过一轮后才清', async () => {
+  const zeroCar = ok({ data: { commodityCardList: cards([101], { 101: 0 }) } });
+  const client = makeClient({
+    onsale: [ok({ data: { commodityCardList: [] } }), zeroCar, zeroCar],
+    waitOnSale: ok({ data: { liveStreamId: 9001 } }),
+    modify: ok({ result: 1 }),
+    start: ok({ result: 1 }),
+  });
+  const d = await makeDomain(path.join(t.dir, 'settle-default-exempt'), client);
+  const acc = await seedAccount(d);
+  await seedItems(d, acc, ['101']);
+  // 走真实上车路径，给本地库打上 cartAddedAt
+  const added = await d.addToCart({ accountId: acc, ids: ['101'] });
+  assert(added.ok, JSON.stringify(added.error));
+  equal(client.calls.modify.length, 1);
+  const row = d.catalog.findLocal(acc, '101');
+  assert(row.cartAddedAt > 0, '上车要打时间');
+
+  // 第一次结算：刚上车未讲 -> 默认豁免，不清
+  const r1 = await d.settleCart({ accountId: acc });
+  assert(r1.ok, JSON.stringify(r1.error));
+  equal(r1.value.removed, 0, '刚上车未讲解，默认豁免，不立刻清下车');
+  assert(r1.value.plan.exempt.includes(101), 'plan.exempt 应包含 101');
+  equal(client.calls.modify.length, 1, '豁免后结算不再发写');
+
+  // 讲解成功后：讲过一轮 -> 不再豁免
+  const ex = await d.explainItem({ accountId: acc, relItemId: '101' });
+  assert(ex.ok && ex.value.ok, JSON.stringify(ex));
+  const row2 = d.catalog.findLocal(acc, '101');
+  assert(row2.lastExplainedAt > 0, '讲解成功要打 lastExplainedAt');
+
+  // 第二次结算：讲过了 -> 清下车
+  const r2 = await d.settleCart({ accountId: acc });
+  assert(r2.ok);
+  equal(r2.value.removed, 1, '讲过一轮后不再豁免，该清下车');
+  assert(!r2.value.plan.exempt.includes(101));
+  await d.dispose();
+});
+
 await testAsync('C12 结算：写车失败不谎报成功（removed 只计真正的成功）', async () => {
   const client = makeClient({
     onsale: [ok({ data: { commodityCardList: cards([101, 102], { 101: 0, 102: 0 }) } }),

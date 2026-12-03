@@ -74,6 +74,7 @@ function toLocalRecord(item, { now, addedFrom, shelved }) {
     // 本阶段没有上货架流水线，新入库一律"待上货架"，界面据此显示货架状态。
     shelvedAt: shelved ? at : 0,
     cartAddedAt: 0,
+    lastExplainedAt: 0,
     shelfFails: 0,
     shelfState: '',
     shelfDetail: '',
@@ -414,6 +415,20 @@ export class CatalogStore {
       }
       if (updated) await this.#save();
       return { updated };
+    });
+  }
+
+  /** 讲解成功的回写：记录最后一次成功讲解时间（结算默认豁免的窗口终点）。旧记录缺字段按 0 处理。 */
+  markExplained(accountId, relItemId) {
+    return this.#enqueue(async () => {
+      const rid = cleanId(relItemId);
+      const b = this.#bucket(accountId);
+      if (!b || !rid) return { updated: false };
+      const row = b.local.find((x) => cleanId(x.relItemId) === rid);
+      if (!row) return { updated: false };
+      row.lastExplainedAt = this.now();
+      await this.#save();
+      return { updated: true };
     });
   }
 

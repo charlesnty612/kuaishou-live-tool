@@ -717,4 +717,33 @@ test('EXPLAIN_MIN_INTERVAL_MS 就是 2.5 秒（这条是平台事实，不许改
   equal(CODE_EXPLAIN_TOO_FREQUENT, 120103005);
 });
 
+// ---------------------------------------------------------------------------
+// P1-2 结算默认豁免：刚上车、尚未讲过一轮的商品默认保留一个讲解窗口。
+// ---------------------------------------------------------------------------
+test('defaultSettleExemptIds：刚上车未讲 / 上车后讲过 / 未上车 / 旧记录缺字段', () => {
+  const fn = cartLib.defaultSettleExemptIds;
+  assert(typeof fn === 'function', 'defaultSettleExemptIds 纯函数应存在');
+  const rows = [
+    { relItemId: '101', cartAddedAt: 1000, lastExplainedAt: 0 },     // 刚上车未讲 -> 豁免
+    { relItemId: '102', cartAddedAt: 1000, lastExplainedAt: 1500 },   // 讲过 -> 不豁免
+    { relItemId: '103', cartAddedAt: 0, lastExplainedAt: 0 },         // 没上过车 -> 不豁免
+    { relItemId: '104', cartAddedAt: 2000 },                          // 旧记录缺 lastExplainedAt -> 豁免
+    { relItemId: '105', cartAddedAt: -1, lastExplainedAt: 0 },        // 无效上车时间 -> 不豁免
+    { relItemId: 'x', cartAddedAt: 3000, lastExplainedAt: 0 },        // 非法 id -> 不豁免
+  ];
+  equal(fn(rows), [101, 104]);
+});
+
+test('planSettlement：豁免的 0 成交商品进 exempt，不进 remove', () => {
+  const plan = planSettlement({
+    onCarIds: [101, 102, 103],
+    sales: { 101: 0, 102: 0, 103: 2 },
+    fixedIds: [],
+    exemptIds: [101],
+  });
+  equal(plan.remove, [102]);
+  equal(plan.upgrade, [103]);
+  equal(plan.exempt, [101], 'plan 必须回传被豁免的 0 成交 ID');
+});
+
 summary();

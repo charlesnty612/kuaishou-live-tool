@@ -324,6 +324,8 @@ export function createRotationService(deps) {
         fixedIds: () => Array.from(catalog.fixedIds(id)),
         log: (kind, message, fields) => svc_rotationLog(id, kind, message, fields),
       });
+      // 讲解成功的商品打上讲解时间，供结算默认豁免判定「已讲过一轮」。
+      if (out.action === 'explained' && out.ok && out.itemId) await catalog.markExplained(id, String(out.itemId));
       if (out.stop) {
         jobsRuntime.clear(entry);
         if (!entry.released) {

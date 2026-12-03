@@ -315,6 +315,24 @@ export function settlementGate(readResult) {
 }
 
 /**
+ * 结算默认豁免：通过本工具上过车、且上车之后尚未成功讲过一轮的商品，默认保留一个讲解窗口。
+ * 纯函数：只读 localRows，不改入参。旧记录缺 lastExplainedAt 按 0 处理（向后兼容）。
+ */
+export function defaultSettleExemptIds(localRows = []) {
+  const out = [];
+  for (const row of Array.isArray(localRows) ? localRows : []) {
+    const id = Number(row && row.relItemId);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const added = Number(row.cartAddedAt) || 0;
+    if (!(added > 0)) continue;
+    const explained = Number(row.lastExplainedAt) || 0;
+    if (explained >= added) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+/**
  * 判定结算要做什么（纯计算，不写任何东西）。
  *
  *   upgrade  车上成交 > 0 且不在固定区 -> 应升级为固定
@@ -331,6 +349,7 @@ export function planSettlement({ onCarIds = [], sales = {}, fixedIds = [], exemp
   const remove = [];
   const keep = [];
   const unknown = [];
+  const exempted = [];
   for (const raw of onCarIds || []) {
     const id = Number(raw);
     if (!Number.isSafeInteger(id)) continue;
@@ -342,10 +361,11 @@ export function planSettlement({ onCarIds = [], sales = {}, fixedIds = [], exemp
       continue;
     }
     // sold === 0：确凿没成交
-    if (fixed.has(id) || exempt.has(id)) { keep.push(id); continue; }
+    if (fixed.has(id)) { keep.push(id); continue; }
+    if (exempt.has(id)) { keep.push(id); exempted.push(id); continue; }
     remove.push(id);
   }
-  return { upgrade, remove, keep, unknown };
+  return { upgrade, remove, keep, unknown, exempt: exempted };
 }
 
 /**
