@@ -94,6 +94,19 @@ test('normalizeItem：已加购判定兼容两个字段', () => {
   equal(normalizeItem(rawItem()).isAdded, false);
 });
 
+test('normalizeItem：isAdded 防御字符串 "0" / "false" / 空白，不当成已上架', () => {
+  equal(normalizeItem(rawItem({ isAdd: '0' })).isAdded, false, '字符串 "0" 必须是假');
+  equal(normalizeItem(rawItem({ isAdd: 'false' })).isAdded, false);
+  equal(normalizeItem(rawItem({ isAdd: 0 })).isAdded, false);
+  equal(normalizeItem(rawItem({ shelfItemStatus: '0' })).isAdded, false, 'shelfItemStatus 字符串 "0" 也必须是假');
+  equal(normalizeItem(rawItem({ shelfItemStatus: 'false' })).isAdded, false);
+  equal(normalizeItem(rawItem({ isAdd: '1' })).isAdded, true);
+  equal(normalizeItem(rawItem({ isAdd: 'true' })).isAdded, true);
+  equal(normalizeItem(rawItem({ shelfItemStatus: 1 })).isAdded, true);
+  equal(normalizeItem(rawItem({ isAdd: true })).isAdded, true);
+  equal(normalizeItem(rawItem({ isAdd: '  0  ' })).isAdded, false);
+});
+
 test('classifyResponse：空列表是 empty（真无结果），不是错误', () => {
   equal(classifyResponse({ result: 1, data: { itemList: [] } }), 'empty');
   equal(classifyResponse({ result: { data: { itemList: [] } } }), 'empty');

@@ -239,6 +239,20 @@ function findItemsDeep(value, depth = 0, seen = new Set()) {
   return null;
 }
 
+/** 布尔/数字/字符串的「真值」归一：字符串 "0"/"false" 必须是假，不能靠 Boolean("0")。 */
+export function isTruthyFlag(v) {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === '' || s === '0' || s === 'false') return false;
+    if (s === 'true') return true;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0;
+  }
+  return false;
+}
+
 /** 把平台原始商品归一成内部结构（字段名与平台一一对应，只改大小写风格）。 */
 export function normalizeItem(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -261,7 +275,7 @@ export function normalizeItem(raw) {
     profitAmount: String(pick('profitAmount') ?? ''),
     soldCount: String(pick('soldCountThirtyDays') ?? ''),
     imgUrl: String(pick('itemImgUrl') ?? ''),
-    isAdded: Boolean(raw.isAdd) || Boolean(raw.shelfItemStatus),
+    isAdded: isTruthyFlag(raw.isAdd) || isTruthyFlag(raw.shelfItemStatus),
     raw,
   };
 }
