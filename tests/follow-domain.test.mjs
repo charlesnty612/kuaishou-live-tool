@@ -371,4 +371,94 @@ await testAsync('P2-8 场控：重启后 PAUSED 态可直接 stop 收口为 stop
   await d2.dispose();
 });
 
+// ---------- P0-13：暂停/停止的旧 client 不许被复用 ----------
+
+/** 每次 clientFactory 调用都给一个新 client（记录各自的发布/拉取），用来分辨「用了哪一个」。 */
+const mkClientFactory = () => {
+  const made = [];
+  const factory = () => {
+    const c = {
+      tag: 'c' + (made.length + 1),
+      publishes: [],
+      fetches: 0,
+      async sysInfo() { return ok({ result: 1, data: { sellerName: '测试小店' } }); },
+      async waitOnSale() { return ok({ result: 1, data: { liveStreamId: 9001 } }); },
+      async fetchLatestComments() {
+        c.fetches += 1;
+        return ok([{ commentId: 'm1', fromUserId: '999', fromUserName: '李四', commentContent: '在吗' }]);
+      },
+      async commentPublish(args) { c.publishes.push(args); return ok({ result: 1 }); },
+    };
+    made.push(c);
+    return c;
+  };
+  return { made, factory };
+};
+
+const setupWith = async (dir, factory) => {
+  const timers = makeTimers();
+  const authorizer = new Authorizer({
+    dataDir: dirs(dir).authProfiles,
+    launcherFactory: () => ({ async launch() { return { async cookies() { return loginCookies(); }, async close() {} }; } }),
+    timeoutMs: 5000, pollMs: 10,
+  });
+  const d = new LiveAssistantDomain({
+    dataDir: dir, authorizer, clientFactory: factory,
+    checkTimeoutMs: 3000, rotationTimers: timers, followSleep: async () => {},
+  });
+  await d.init();
+  await d.authorize({});
+  return { d, timers };
+};
+
+await testAsync('P0-13 运行中的 entry 仍复用它的 client（不许把正常复用也一起改掉）', async () => {
+  const dir = path.join(t.dir, 'client-reuse-running');
+  const f = mkClientFactory();
+  const { d, timers } = await setupWith(dir, f.factory);
+  const started = await d.startDanmaku({ accountId: ACCOUNT });
+  assert(started.ok, JSON.stringify(started));
+  await timers.flush(1);
+  const entry = d.danmakuPollers.get(ACCOUNT);
+  const before = f.made.length;
+  const r = await d.sendManualReply({ accountId: ACCOUNT, commentId: 'm1', content: '在的' });
+  assert(r.ok, JSON.stringify(r));
+  equal(f.made.length, before, '运行中就该复用，不该另建 client');
+  equal(entry.client.publishes.length, 1, '发布走的是运行中那个 client');
+  await d.dispose();
+});
+
+await testAsync('P0-13 暂停态的旧 client 不复用：手动回复按当前登录态重建', async () => {
+  const dir = path.join(t.dir, 'client-reuse-paused');
+  const f = mkClientFactory();
+  const { d, timers } = await setupWith(dir, f.factory);
+  await d.startDanmaku({ accountId: ACCOUNT });
+  await timers.flush(1);
+  await d.pauseDanmaku({ accountId: ACCOUNT, reason: '测试暂停' });
+  const entry = d.danmakuPollers.get(ACCOUNT);
+  assert(entry && entry.client, '暂停后 entry 仍在 Map 里、且还留着旧 client');
+  const stale = entry.client;
+  const before = f.made.length;
+  const r = await d.sendManualReply({ accountId: ACCOUNT, commentId: 'm1', content: '在的' });
+  assert(r.ok, JSON.stringify(r));
+  assert(f.made.length > before, '暂停态必须按当前登录态重建 client');
+  equal(stale.publishes.length, 0, '旧 client 一条都不能发');
+  assert(f.made.some((c) => c !== stale && c.publishes.length === 1), '发布要走新建的 client');
+  await d.dispose();
+});
+
+await testAsync('P0-13 重新授权后清掉非活跃 entry 的旧 client', async () => {
+  const dir = path.join(t.dir, 'client-reauth');
+  const f = mkClientFactory();
+  const { d, timers } = await setupWith(dir, f.factory);
+  await d.startDanmaku({ accountId: ACCOUNT });
+  await timers.flush(1);
+  await d.pauseDanmaku({ accountId: ACCOUNT, reason: '测试暂停' });
+  const entry = d.danmakuPollers.get(ACCOUNT);
+  assert(entry && entry.client, '暂停后 entry 带旧 client');
+  const re = await d.authorize({});
+  assert(re.ok, JSON.stringify(re));
+  equal(entry.client, null, '重新授权后必须把非活跃 entry 的旧 client 清掉');
+  await d.dispose();
+});
+
 summary();

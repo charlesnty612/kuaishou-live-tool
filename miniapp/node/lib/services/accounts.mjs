@@ -17,6 +17,7 @@ import {
   buildFollowMeta, buildCartMeta, buildCatalogMeta, buildLimits,
 } from '../shared/snapshot-meta.mjs';
 import { createHaltAccountJobs } from '../shared/halt-jobs.mjs';
+import { forgetInactiveClients } from '../shared/comment-sender.mjs';
 
 export const defaultState = () => ({
   version: 1,
@@ -303,6 +304,7 @@ export function createAccountsService(deps) {
     // 锁内也不能再调公开的 checkAccount（二次 acquire 会自死锁），所以用 checkAccountUnlocked。
     return runExclusive(accountId, { label: '保存登录态' }, async () => {
       await secrets.save(accountId, cookies);
+      forgetInactiveClients({ pollers: danmakuPollers, controls: fieldControls }, accountId);
       const existing = find(accountId);
       const record = normalizeAccountRecord({
         ...(existing || { id: accountId }),
@@ -340,6 +342,7 @@ export function createAccountsService(deps) {
     // 锁内用 checkAccountUnlocked，避免非可重入锁自死锁。
     return runExclusive(accountId, { label: '保存登录态' }, async () => {
       await secrets.save(accountId, cookies);
+      forgetInactiveClients({ pollers: danmakuPollers, controls: fieldControls }, accountId);
       const existing = find(accountId);
       const record = normalizeAccountRecord({
         ...(existing || { id: accountId }),

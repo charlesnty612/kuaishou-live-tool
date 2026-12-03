@@ -6,13 +6,23 @@ import { buildSelfProfile } from '../reply.mjs';
 import { createCommentSender } from '../comment-service.mjs';
 import { verifySentInList } from './comment-verify.mjs';
 
-/** 该账号的任务客户端：优先复用监听器/场控的 client，否则按登录态重建。 */
+/** 该账号的任务客户端：只在任务「真的在跑」时复用，否则按登录态重建。
+ *  P0-13：暂停/停止后 entry 仍留在 Map 里供恢复复用，它揣的是那一刻的 CookieJar，
+ *  重新授权后再拿它发评论就是用旧登录态。 */
 export async function followClient({ pollers, controls, cookiesFor, clientFactory }, id) {
   const entry = pollers.get(id) || controls.get(id);
-  if (entry && entry.client) return entry.client;
+  if (entry && entry.running === true && entry.client) return entry.client;
   const cookies = await cookiesFor(id);
   if (!cookies) return null;
   return clientFactory({ accountId: id, cookies, signal: undefined });
+}
+
+/** 登录态被重新写入后，清掉非活跃任务上残留的旧 client（运行中的任务不动）。 */
+export function forgetInactiveClients({ pollers, controls }, id) {
+  for (const map of [pollers, controls]) {
+    const entry = map.get(String(id));
+    if (entry && entry.running !== true) entry.client = null;
+  }
 }
 
 /** 组装自己的账号资料；find / cookiesFor 由调用方注入。 */

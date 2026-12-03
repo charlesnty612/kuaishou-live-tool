@@ -4,7 +4,7 @@
   "clientMaxLines": 500,
   "shared": {
     "shared/account-access.mjs": 16,
-    "shared/comment-sender.mjs": 63,
+    "shared/comment-sender.mjs": 73,
     "shared/live-view.mjs": 43,
     "shared/offline-stop.mjs": 96,
     "shared/snapshot-meta.mjs": 75,
@@ -45,7 +45,7 @@
     "services/stock.mjs": 387,
     "shelf-service.mjs": 132,
     "stock-service.mjs": 345,
-    "services/accounts.mjs": 585,
+    "services/accounts.mjs": 588,
     "services/lifecycle.mjs": 179,
     "services/jobs.mjs": 39
   }
