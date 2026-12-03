@@ -207,4 +207,53 @@ await testAsync('P1-33 删除选中全失败：汇总失败且只刷新一次状
   assert(env.el('toast').textContent.includes('规则不存在'), '要带出失败原因');
 });
 
+await testAsync('P1-33 请求在途时触发按钮置灰，结束后恢复', async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const env = createClientEnv({
+    route: async (url) => {
+      if (url.startsWith('/api/follow/danmaku/start')) { await gate; return { ok: true, data: {} }; }
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.follow.account = '1';
+  equal(env.el('btn-dm-start').disabled, false, '前置：按钮初始可用');
+
+  env.fire('btn-dm-start', 'click');
+  await flush(4);
+  equal(env.el('btn-dm-start').disabled, true, '请求在途时触发按钮必须置灰');
+
+  release();
+  await flush(24);
+  equal(env.el('btn-dm-start').disabled, false, '请求结束后按钮必须恢复可用');
+});
+
+await testAsync('P1-33 批量入口：同一条 toggle 路径上的三个按钮一起置灰并恢复', async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const env = createClientEnv({
+    route: async (url) => {
+      if (url.startsWith('/api/follow/replies/toggle')) { await gate; return { ok: true, data: {} }; }
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.follow.account = '1';
+  env.probe.state.data = { replyKeywords: { 1: [
+    { id: 'k1', keyword: 'a', replyContent: 'A', enabled: 0 },
+    { id: 'k2', keyword: 'b', replyContent: 'B', enabled: 1 },
+  ] } };
+  const ids = ['btn-reply-toggle', 'btn-reply-enable-all', 'btn-reply-disable-all'];
+  for (const id of ids) equal(env.el(id).disabled, false, '前置：按钮初始可用 ' + id);
+
+  env.fire('btn-reply-enable-all', 'click');
+  await flush(4);
+  for (const id of ids) equal(env.el(id).disabled, true, '批量在途时该路径上的按钮都要置灰 ' + id);
+
+  release();
+  await flush(40);
+  for (const id of ids) equal(env.el(id).disabled, false, '批量结束后按钮都要恢复 ' + id);
+});
+
 summary();

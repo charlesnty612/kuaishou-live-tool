@@ -300,13 +300,18 @@ async function doRefine() {
       },
     });
     if (reqAccount !== catalog.account) return;
-    catalog.results = data.items || [];
+    // P2-12（裁决）：精调改变了筛选语义，旧游标必然失效。这里清空当前列表并把游标归零、
+    // hasMore 置真、按钮放开，让「加载更多」按新条件从第 1 页重新取；
+    // 否则会拿旧 pcursor 去请求并整体替换结果，内容与新条件对不上。
+    catalog.results = [];
     catalog.picked.clear();
-    // P2-12：本地筛选后旧的「全选」勾选态与选中统计已经不代表新结果，必须一起重置。
+    catalog.cursor = 0;
+    catalog.hasMore = true;
     $('cat-select-all').checked = false;
+    $('btn-cat-more').disabled = false;
     renderResults();
     $('cat-status').textContent = '本地筛选：' + (data.shown || 0) + '/' + (data.total || 0)
-      + ' 条符合条件（未重新请求平台）';
+      + ' 条符合条件（未重新请求平台）；列表已清空，点「加载更多」将按新条件重新取第 1 页';
   } catch (e) {
     toast(e.message, 'bad');
   } finally {

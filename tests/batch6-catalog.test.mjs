@@ -181,7 +181,46 @@ await testAsync('P2-12 本地筛选后：取消全选并刷新选中统计', asy
   env.fire('btn-cat-refine', 'click');
   await flush(24);
   equal(env.el('cat-select-all').checked, false, '筛选后全选框必须取消');
-  assert(env.el('cat-tip').textContent.includes('已勾选 0 条'), '选中统计要跟着清零：' + env.el('cat-tip').textContent);
+  // 裁决要求精调后清空列表，故 #cat-tip 会随空列表清空；这里断言「列表确实清了」。
+  equal(env.probe.catalog.results.length, 0, '筛选后旧结果必须清空：' + JSON.stringify(env.probe.catalog.results));
+});
+
+await testAsync('P2-12 精调后：清空列表、游标归零、hasMore 复位，加载更多按新条件从第 1 页取', async () => {
+  const searches = [];
+  const env = createClientEnv({
+    route: (url, init) => {
+      if (url.startsWith('/api/catalog/refine')) {
+        return { ok: true, data: { items: [{ relItemId: '1', title: '商品1' }], shown: 1, total: 3 } };
+      }
+      if (url.startsWith('/api/catalog/search')) {
+        searches.push(JSON.parse(init.body || '{}'));
+        return { ok: true, data: { items: [{ relItemId: '7', title: '商品7' }], hasMore: false, nextCursor: 9 } };
+      }
+      if (url.startsWith('/api/catalog?account=')) return { ok: true, data: { fixed: [], local: [] } };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.catalog.account = '1';
+  env.probe.catalog.searchedKeyword = '口红';
+  env.probe.catalog.results = [{ relItemId: '9', title: '旧结果' }];
+  env.probe.catalog.picked.add('9');
+  env.probe.catalog.cursor = 5;
+  env.probe.catalog.hasMore = false;
+  env.el('btn-cat-more').disabled = true;
+  env.el('cat-keyword').value = '口红';
+
+  env.fire('btn-cat-refine', 'click');
+  await flush(24);
+  equal(env.probe.catalog.results.length, 0, '精调后当前列表必须清空');
+  equal(env.probe.catalog.cursor, 0, '游标必须归零（旧游标已失效）');
+  equal(env.probe.catalog.hasMore, true, 'hasMore 必须置真，允许重新取第一页');
+  equal(env.el('btn-cat-more').disabled, false, '「加载更多」按钮必须恢复可用');
+
+  env.fire('btn-cat-more', 'click');
+  await flush(40);
+  equal(searches.length, 1, '应发起一次「加载更多」');
+  equal(searches[0].pcursor, 0, '「加载更多」不得携带旧 pcursor');
 });
 
 summary();
