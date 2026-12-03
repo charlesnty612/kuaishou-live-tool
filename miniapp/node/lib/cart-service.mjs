@@ -108,13 +108,6 @@ export async function writeCart({
             writeCalls, capacityFull: false, notOnShelf: [], snapshotStale: true, staleRefreshFailed: true,
           };
         }
-        if (!fresh.ids.length) {
-          events.push({ kind: 'snapshot_stale_empty', detail: err });
-          return {
-            outcome: CART_WRITE.FAILED, errText: err, curIds: before, events,
-            writeCalls, capacityFull: false, notOnShelf: [], snapshotStale: true, staleRefreshFailed: true,
-          };
-        }
         // P0-1：按新快照重算目标；noop=目标已达成不再写，abort=成员已变放弃重试。
         const plan = recomputeCartRetryTarget({ opType, origBefore, origAfter: after, freshIds: fresh.ids });
         if (plan.action === 'noop') {
@@ -188,6 +181,15 @@ export async function writeCart({
   // 没拿到平台确认（超时 / 断连 / 5xx / 限流）：只读回查，绝不重发写请求。
   const c = classifyWriteFailure(res.error);
   events.push({ kind: 'no_confirmation', detail: c.errText });
+  if (c.outcome === CART_WRITE.FAILED) {
+    return {
+      outcome: CART_WRITE.FAILED, errText: c.errText, curIds: before, events, writeCalls,
+      capacityFull: false, notOnShelf: [], sessionInvalid: c.sessionInvalid,
+    };
+  }
+  // P1-13：平台明确拒绝（401/403/429/4xx/SESSION_INVALID/BAD_REQUEST）时
+  // 不该再只读回查——白撞失效账号，且可能把明确失败误判成 UNKNOWN/OK。
+  // 与上面快照重试分支（:135）同口径；sessionInvalid 如实透传。
   const verdict = await recheckCart(client, { opType, beforeIds: before, afterIds: currentAfter });
   events.push({ kind: 'recheck', detail: verdict.verdict });
   if (verdict.verdict === RECHECK.ACHIEVED) {
@@ -360,6 +362,18 @@ export async function explainItem({
     await sleep(Math.max(Number(backoffMs) || 0, EXPLAIN_MIN_INTERVAL_MS));
     res = await send();
     if (!isOk(res)) {
+      // P1-17：retry 是第二次非幂等写，没拿到确认时可能已经生效。
+      // 与首发 INDETERMINATE 同口径：只读回查当前讲解项，命中即成功，
+      // 不把「可能已生效」一律判 failure（那会让轮换重复选同一件再 start）。
+      if (res.error?.code === 'INDETERMINATE_WRITE') {
+        const now = await currentExplaining(client);
+        if (now === item) {
+          events.push({ kind: 'recheck_achieved', detail: '回查后确认正在讲解' });
+          return { ok: true, kind: 'success', itemId: item, events, text: '', rechecked: true };
+        }
+        events.push({ kind: 'unknown', detail: String(res.error?.message || '') });
+        return { ok: false, kind: 'unknown', itemId: item, events, text: String(res.error?.message || '退避后仍未知') };
+      }
       return { ok: false, kind: 'failure', itemId: item, events, text: String(res.error?.message || '退避后仍失败') };
     }
     verdict = classifyExplain(res.value);

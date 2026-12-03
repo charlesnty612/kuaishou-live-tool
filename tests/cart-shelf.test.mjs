@@ -374,6 +374,31 @@ await testAsync('写车成功：只发一次请求', async () => {
   equal(cli.calls.modify.length, 1);
 });
 
+await testAsync('P1-14 快照过期 + 刷新为空车：REMOVE 已达成目标，按成功收口（不再误杀）', async () => {
+  const cli = makeCartClient({
+    // 快照过期后刷新读车返回空车（目标已达成）；writeCart 不预读车，第一次 onsale 就是这次刷新。
+    onsaleScript: ok({ data: { commodityCardList: [] } }),
+    modifyScript: ok({ result: 0, error_msg: '挂车商品已产生变更' }),
+  });
+  const out = await writeCart({ client: cli, liveStreamId: 1001, opType: 'REMOVE', beforeIds: [1, 2], afterIds: [1] });
+  equal(out.outcome, CART_WRITE.OK, '空车对 REMOVE 是目标已达成，不是失败');
+  equal(out.curIds, [], '结果车况就是空车');
+  equal(cli.calls.modify.length, 1, '目标已达成不该再发写');
+  assert(!String(out.events.map((e) => e.kind)).includes('snapshot_stale_empty'));
+});
+
+await testAsync('P1-13 写车明确失败（SESSION_INVALID/4xx）：直接失败，不回查、sessionInvalid 透传', async () => {
+  const cli = makeCartClient({
+    onsaleScript: ok({ data: { commodityCardList: cards([1]) } }),
+    modifyScript: fail(new AppError('SESSION_INVALID', '登录态已失效')),
+  });
+  const out = await writeCart({ client: cli, liveStreamId: 1001, opType: 'ADD', beforeIds: [1], afterIds: [1, 2] });
+  equal(out.outcome, CART_WRITE.FAILED);
+  equal(out.sessionInvalid, true, '明确失效没透传');
+  equal(cli.calls.onsale, 0, '明确失败不该再只读回查（白撞失效账号）');
+  equal(cli.calls.modify.length, 1);
+});
+
 await testAsync('写车 5xx：只读回查，**绝不重发 cart_modify**', async () => {
   const cli = makeCartClient({
     onsaleScript: [
@@ -683,6 +708,23 @@ await testAsync('讲解：120103005 -> 退避后重试一次，仍失败则跳�
   equal(out2.kind, 'tooFast');
 });
 
+await testAsync('P1-17 退避重试后超时：只读回查命中不误判失败', async () => {
+  const cli = makeCartClient({
+    startScript: [
+      ok({ result: 120103005, error_msg: '操作过于频繁' }),
+      fail(new AppError('INDETERMINATE_WRITE', '重试请求结果未知', { status: 503 })),
+    ],
+    waitScript: ok({ data: { shopCarItem: { recordingItemList: [{ itemId: 66, recordStatus: 1 }] } } }),
+  });
+  const out = await explainItem({
+    client: cli, liveStreamId: 1001, itemId: 66, backoffMs: 10000, sleep: async () => {},
+  });
+  equal(out.ok, true, '重试超时但回查显示已生效，不能判 failure');
+  equal(out.kind, 'success');
+  equal(out.rechecked, true);
+  equal(cli.calls.start.length, 2, '不许因回查再发第三次 start');
+  assert(cli.calls.waitOnSale >= 1, '超时后应做过只读回查');
+});
 await testAsync('讲解：非幂等写没拿到确认时不重发，只读回查「正在讲的是不是它」', async () => {
   const cli = makeCartClient({
     startScript: fail(new AppError('INDETERMINATE_WRITE', '写请求结果未知', { status: 503 })),
