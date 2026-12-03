@@ -7,6 +7,7 @@ import { createRotation, ROTATION_STATUS, STOP_REASON } from '../rotation.mjs';
 import { rotationStep } from '../rotation-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
 import { planRotationResume, RESUME_ACTION } from '../job-reconcile.mjs';
+import { rotationLogLevel, rotationStatusText as statusTextShared, buildRotationView } from '../shared/rotation-view.mjs';
 
 export function createRotationService(deps) {
   const { requireAccount, cookiesFor, ensureLiveId, explainThrottleFor, log, jobView, emit, clientFactory, now, rotationEntry, catalog, jobs, jobsRuntime, rotations, explainHoldMs, explainBackoffMaxMs, explainTooFastLimit } = deps;
@@ -20,20 +21,9 @@ export function createRotationService(deps) {
     });
   }
 
-  /** 轮换日志的级别由事件种类决定：停线与失败必须 warn，正常推进用 info。 */
+  /** 轮换日志：级别与中文说法都在 shared/rotation-view.mjs，这里只负责发出。 */
   function svc_rotationLog(accountId, kind, message, fields) {
-    const level = /(no_live|unreadable|too_fast|empty_cart|error|_failed)/.test(String(kind)) ? 'warn' : 'info';
-    void log(accountId, level, kind, message, fields);
-  }
-
-  /** 状态的中文说法：错误信息与日志都用它，不把英文枚举丢给用户。 */
-  function svc_rotationStatusText(status) {
-    return ({
-      [ROTATION_STATUS.IDLE]: '未开始',
-      [ROTATION_STATUS.RUNNING]: '运行中',
-      [ROTATION_STATUS.PAUSED]: '已暂停',
-      [ROTATION_STATUS.STOPPED]: '已停止',
-    })[status] || String(status);
+    void log(accountId, rotationLogLevel(kind), kind, message, fields);
   }
 
   /** 轮换状态视图（界面唯一来源）。没有轮换对象时返回 null，界面据此显示"未开始"。 */
@@ -41,16 +31,10 @@ export function createRotationService(deps) {
     const id = String(accountId ?? '');
     const entry = rotationEntry(id);
     if (!entry) return null;
-    const titles = {};
-    for (const row of catalog.listLocal(id)) titles[String(row.relItemId)] = row.title;
-    const view = entry.rotation.view(titles);
-    return {
-      ...view,
-      accountId: id,
-      liveStreamIdMasked: view.liveStreamId ? maskLiveStreamId(view.liveStreamId) : '—',
-      holdMs: explainHoldMs,
-      backoffMaxMs: explainBackoffMaxMs,
-    };
+    return buildRotationView({
+      id, rotation: entry.rotation, localRows: catalog.listLocal(id),
+      holdMs: explainHoldMs, backoffMaxMs: explainBackoffMaxMs,
+    });
   }
 
   /** E1/E3：开始轮换。队列与游标由状态机按「本地顺序 + 锚点续讲」算，不采信平台车序。 */
@@ -130,7 +114,7 @@ export function createRotationService(deps) {
     }
     if (!entry.rotation.pause(reason)) {
       return fail(new AppError('ROTATION_NOT_RUNNING',
-        '当前轮换状态是「' + svc_rotationStatusText(entry.rotation.status) + '」，不能暂停；只有运行中才能暂停'));
+        '当前轮换状态是「' + statusTextShared(entry.rotation.status) + '」，不能暂停；只有运行中才能暂停'));
     }
     jobsRuntime.clear(entry);
     if (!entry.released) {
