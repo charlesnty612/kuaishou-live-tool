@@ -20,7 +20,7 @@
     "services/cart.mjs": 413,
     "services/catalog.mjs": 392,
     "services/collection.mjs": 567,
-    "services/danmaku.mjs": 198,
+    "services/danmaku.mjs": 240,
     "services/follow.mjs": 317,
     "services/logs.mjs": 71,
     "services/rebatch.mjs": 443,

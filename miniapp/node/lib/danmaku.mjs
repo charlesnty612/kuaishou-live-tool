@@ -32,15 +32,24 @@ export function createDanmakuPoller({
   liveStoppedThreshold = DANMAKU_DEFAULTS.liveStoppedThreshold,
   seenMax = DANMAKU_DEFAULTS.seenMax,
   selfSkipLogWindowMs = DANMAKU_DEFAULTS.selfSkipLogWindowMs,
+  initialSeen = [], warmup = false,
 } = {}) {
   const seen = new Map();
   const selfSkipLogState = new Map();
   let streak = 0;
   let stopped = false;
   let liveStoppedEmitted = false;
+  let warmingUp = Boolean(warmup);
   const threshold = Math.max(1, Number(liveStoppedThreshold) || 5);
   const cap = Math.max(1, Number(seenMax) || 2000);
   const window = Math.max(0, Number(selfSkipLogWindowMs) || 60000);
+  // 恢复时把历史已处理 ID 灌回去重集合，按 cap 截断（保插入序，FIFO 裁旧）。
+  for (const id of Array.isArray(initialSeen) ? initialSeen : []) {
+    const s = String(id ?? '');
+    if (!s) continue;
+    seen.set(s, null);
+    while (seen.size > cap) seen.delete(seen.keys().next().value);
+  }
 
   const noteSelfSkip = (comment, reason) => {
     const key = reason || 'uid';
@@ -63,6 +72,9 @@ export function createDanmakuPoller({
     }
     let newCount = 0;
     let selfSkipped = 0;
+    let warmedUp = false;
+    const hasWindow = Array.isArray(comments) && comments.length > 0;
+    if (warmingUp && hasWindow) warmedUp = true;
     for (const c of Array.isArray(comments) ? comments : []) {
       if (stopped) break;
       if (!c || typeof c !== 'object') continue;
@@ -76,6 +88,8 @@ export function createDanmakuPoller({
         if (oldest === undefined) break;
         seen.delete(oldest);
       }
+      // 预热窗：首个非空窗只把整个窗口写进 seen，不显示、不计数、不回复、不刷屏。
+      if (warmingUp) continue;
       const self = isSelfMessageWithReason(c, profile);
       if (self.isSelf) {
         emitDanmaku(c);
@@ -107,7 +121,8 @@ export function createDanmakuPoller({
       streak = 0;
       liveStoppedEmitted = false;
     }
-    return { newCount, selfSkipped, shouldStop: liveStoppedEmitted, seenSize: seen.size };
+    if (warmedUp) warmingUp = false;
+    return { newCount, selfSkipped, warmedUp, shouldStop: liveStoppedEmitted, seenSize: seen.size };
   }
 
   async function run({ fetchComments } = {}) {
@@ -144,6 +159,10 @@ export function createDanmakuPoller({
   return {
     processComments, run,
     stop() { stopped = true; },
+    // 同进程恢复：解除停止并清掉失效计数，但完整保留内存 seen 与自身过滤留痕。
+    resume() { stopped = false; streak = 0; liveStoppedEmitted = false; },
+    // 最近 limit 个已处理 ID（保插入序），供台账持久化做重启预热种子。
+    recentSeenIds(limit = 200) { return Array.from(seen.keys()).slice(-Math.max(0, Number(limit) || 200)); },
     get stopped() { return stopped; },
     get seenSize() { return seen.size; },
     get streak() { return streak; },

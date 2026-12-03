@@ -130,7 +130,9 @@ await testAsync('自身弹幕命中关键词：domain 全链下不发任何回�
   await timers.flush(1);
   equal(client.calls.publish.length, 0, '自己发的弹幕一条回复都不能发（自循环防护）');
   const view = d.danmakuView(ACCOUNT);
-  equal(view.selfSkipped, 0, '计数器由引擎记录，domain 视图不虚报');
+  equal(view.selfSkipped, 1, 'P3-6 domain 视图如实反映本拍自身过滤数');
+  equal(view.newCount, 0, 'P3-6 自身弹幕不计入新增');
+  equal(view.seenCount, 1, 'P3-6 自身弹幕计入 seen');
   await d.dispose();
 });
 
@@ -270,6 +272,54 @@ await testAsync('单例：同账号弹幕监听占用期间，场控抢不到锁
   assert(!r.ok, '同账号第二个长驻任务必须被拒绝');
   assert(/弹幕监听|任务链|只允许一条/.test(r.error.message), '要给可读原因：' + r.error.message);
   await d.dispose();
+});
+
+// ---------- P1-5 弹幕恢复不重复回复（方案 Batch 3） ----------
+await testAsync('P1-5 暂停→继续：同进程复用 poller，旧弹幕不重复回复', async () => {
+  const dir = path.join(t.dir, 'pause-resume');
+  const client = makeClient({
+    comments: () => [{ commentId: 'v1', fromUserId: '999', fromUserName: '张三', commentContent: '有优惠券吗' }],
+  });
+  const { d, timers } = await setup(dir, client);
+  await d.addKeywordReply({ accountId: ACCOUNT, keyword: '优惠券', replyContent: '点小黄车' });
+  await d.startDanmaku({ accountId: ACCOUNT });
+  await timers.flush(1);
+  equal(client.calls.publish.length, 1, '首次回复一次');
+  await d.pauseDanmaku({ accountId: ACCOUNT, reason: '测试暂停' });
+  const r = await d.resumeDanmaku({ accountId: ACCOUNT });
+  assert(r.ok, JSON.stringify(r));
+  await timers.flush(2);
+  equal(client.calls.publish.length, 1, '同进程 resume 复用 seen，旧弹幕不重复回复');
+  await d.dispose();
+});
+
+await testAsync('P1-5 进程重启 resume：预热旧窗口不重复回复，随后新弹幕正常', async () => {
+  const dir = path.join(t.dir, 'restart-resume');
+  let phase = 'old';
+  const page = (id) => [{ commentId: id, fromUserId: '999', fromUserName: '张三', commentContent: '有优惠券吗' }];
+  const client = makeClient({ comments: () => (phase === 'old' ? page('v1') : page('v2')) });
+  const { d, timers } = await setup(dir, client);
+  await d.addKeywordReply({ accountId: ACCOUNT, keyword: '优惠券', replyContent: '点小黄车' });
+  await d.startDanmaku({ accountId: ACCOUNT });
+  await timers.flush(1);
+  equal(client.calls.publish.length, 1, '首拍回复旧弹幕一次');
+  await d.pauseDanmaku({ accountId: ACCOUNT, reason: '进程重启前暂停' });
+  await d.dispose();
+
+  // 模拟进程重启：全新 domain 实例、空内存 Map，仅靠台账的 recentIds + warmup 恢复。
+  const timers2 = makeTimers();
+  const d2 = new LiveAssistantDomain({
+    dataDir: dir, clientFactory: () => client, rotationTimers: timers2, followSleep: async () => {},
+  });
+  await d2.init();
+  const r = await d2.resumeDanmaku({ accountId: ACCOUNT });
+  assert(r.ok, JSON.stringify(r));
+  await timers2.flush(1); // 预热拍：旧窗口只写入 seen
+  equal(client.calls.publish.length, 1, '重启后预热拍对旧弹幕不二次回复');
+  phase = 'new';
+  await timers2.flush(1); // 新弹幕正常回复
+  equal(client.calls.publish.length, 2, '预热完成后新弹幕正常回复');
+  await d2.dispose();
 });
 
 summary();

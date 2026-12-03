@@ -135,4 +135,49 @@ await testAsync('自身消息过滤日志 60s 窗口内只留一条（防场控�
   equal(events.log.filter((m) => /忽略自己账号消息/.test(m)).length, 2, '过窗口后再留一条');
 });
 
+await testAsync('P1-5 warmup：首拍非空窗口只记 seen 不回复，次拍新弹幕才回复', async () => {
+  const { poller, replies } = mk({ warmup: true });
+  const old = { commentId: 'old', fromUserId: '999', fromUserName: 'A', commentContent: '优惠券' };
+  const out1 = await poller.processComments([old], KWS);
+  equal(out1.newCount, 0, '预热拍不计新增');
+  equal(replies.length, 0, '预热拍不回复旧弹幕');
+  equal(out1.warmedUp, true, '首个非空窗完成预热');
+  equal(out1.seenSize, 1, '旧弹幕写入 seen');
+  const fresh = { commentId: 'fresh', fromUserId: '999', fromUserName: 'B', commentContent: '优惠券' };
+  const out2 = await poller.processComments([fresh], KWS);
+  equal(out2.newCount, 1, '次拍新弹幕计数');
+  equal(replies.length, 1, '次拍新弹幕正常回复');
+  await poller.processComments([old], KWS);
+  equal(replies.length, 1, '预热过的旧弹幕不重复回复');
+});
+
+await testAsync('P1-5 warmup：首拍空数组保持预热，首个非空窗才预热完成', async () => {
+  const { poller, replies } = mk({ warmup: true });
+  const out1 = await poller.processComments([], KWS);
+  equal(out1.warmedUp, false, '空数组不算完成预热');
+  const c = { commentId: 'x', fromUserId: '999', commentContent: '优惠券' };
+  const out2 = await poller.processComments([c], KWS);
+  equal(replies.length, 0, '空窗后的首个非空窗仍预热，不回复');
+  equal(out2.warmedUp, true);
+});
+
+await testAsync('P1-5 initialSeen：初始已处理集合里的 ID 不再处理', async () => {
+  const { poller, replies } = mk({ initialSeen: ['old'] });
+  const old = { commentId: 'old', fromUserId: '999', commentContent: '优惠券' };
+  const fresh = { commentId: 'fresh', fromUserId: '999', commentContent: '优惠券' };
+  const out = await poller.processComments([old, fresh], KWS);
+  equal(out.newCount, 1, '旧 ID 被跳过，只算新弹幕');
+  equal(replies.length, 1, '只回复新弹幕');
+});
+
+await testAsync('P1-5 stop→resume：保留 seen 不重复回复', async () => {
+  const { poller, replies } = mk();
+  const c = { commentId: 'c1', fromUserId: '999', commentContent: '优惠券' };
+  await poller.processComments([c], KWS);
+  equal(replies.length, 1);
+  poller.stop();
+  poller.resume();
+  await poller.processComments([c], KWS);
+  equal(replies.length, 1, 'resume 后同一条不重复回复');
+});
 summary();
