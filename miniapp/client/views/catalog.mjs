@@ -248,7 +248,12 @@ async function doSearch({ more = false } = {}) {
       method: 'POST',
       body: { ...params, pcursor: more ? catalog.cursor : 0 },
     });
-    if (data.stopped) { toast(data.message || '已停止搜索'); return; }
+    if (data.stopped) {
+      // P2-12：中止不是「完成」，状态行必须换掉「正在搜索…」，否则会一直挂着。
+      $('cat-status').textContent = data.message || '已停止搜索';
+      toast(data.message || '已停止搜索');
+      return;
+    }
     if (reqAccount !== catalog.account) return;
     catalog.params = params;
     catalog.searchedKeyword = params.keyword;
@@ -297,6 +302,8 @@ async function doRefine() {
     if (reqAccount !== catalog.account) return;
     catalog.results = data.items || [];
     catalog.picked.clear();
+    // P2-12：本地筛选后旧的「全选」勾选态与选中统计已经不代表新结果，必须一起重置。
+    $('cat-select-all').checked = false;
     renderResults();
     $('cat-status').textContent = '本地筛选：' + (data.shown || 0) + '/' + (data.total || 0)
       + ' 条符合条件（未重新请求平台）';

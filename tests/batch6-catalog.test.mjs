@@ -142,4 +142,46 @@ await testAsync('P1-37 切号后旧账号的本地筛选结果不写进新账号
   assert(!ids.includes('a9'), '旧账号的筛选结果被写进了新账号：' + JSON.stringify(ids));
 });
 
+// ---------- P2-12：搜索中止文案 / 本地筛选后重置全选 ----------
+
+await testAsync('P2-12 搜索被中止：状态行换成中止文案，不再停在「正在搜索…」', async () => {
+  const env = createClientEnv({
+    route: (url) => {
+      if (url.startsWith('/api/catalog/search')) return { ok: true, data: { stopped: true, message: '已停止搜索' } };
+      if (url.startsWith('/api/catalog?account=')) return { ok: true, data: { fixed: [], local: [] } };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.catalog.account = '1';
+  env.el('cat-keyword').value = '口红';
+  env.fire('btn-cat-search', 'click');
+  await flush(24);
+  const status = env.el('cat-status').textContent;
+  equal(status, '已停止搜索', '中止后状态行要写中止原因');
+  assert(!status.includes('正在搜索'), '不能继续停在「正在搜索」：' + status);
+});
+
+await testAsync('P2-12 本地筛选后：取消全选并刷新选中统计', async () => {
+  const env = createClientEnv({
+    route: (url) => {
+      if (url.startsWith('/api/catalog/refine')) {
+        return { ok: true, data: { items: [{ relItemId: '1', title: '商品1' }], shown: 1, total: 1 } };
+      }
+      if (url.startsWith('/api/catalog?account=')) return { ok: true, data: { fixed: [], local: [] } };
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.catalog.account = '1';
+  env.probe.catalog.searchedKeyword = '口红';
+  env.probe.catalog.results = [{ relItemId: '9', title: '旧结果' }];
+  env.probe.catalog.picked.add('9');
+  env.el('cat-select-all').checked = true;
+  env.fire('btn-cat-refine', 'click');
+  await flush(24);
+  equal(env.el('cat-select-all').checked, false, '筛选后全选框必须取消');
+  assert(env.el('cat-tip').textContent.includes('已勾选 0 条'), '选中统计要跟着清零：' + env.el('cat-tip').textContent);
+});
+
 summary();
