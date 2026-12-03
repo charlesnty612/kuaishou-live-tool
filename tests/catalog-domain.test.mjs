@@ -348,5 +348,37 @@ await testAsync('本地库重启后仍在（落盘而非内存）', async () => 
   await d2.dispose();
 });
 
+await testAsync('P3-4 换关键词带旧 pcursor：游标归零、不拼接上次关键词结果', async () => {
+  const dir = path.join(t.dir, 'search-pcursor-query');
+  // 按关键词返回不同 ID 前缀：旧词「杯」=a*，新词「碗」=c*，拼接与否一眼可辨。
+  const calls = [];
+  const client = {
+    async sysInfo() { return ok({ result: 1, data: { sellerName: '测试小店' } }); },
+    async searchItems(payload) {
+      calls.push(payload);
+      const prefix = String(payload.keyWord || '').includes('杯') ? 'a' : 'c';
+      const items = Array.from({ length: 5 }, (_, i) => rawItem(prefix + i));
+      return ok({ result: 1, data: { itemList: items } });
+    },
+  };
+  const authorizer = new Authorizer({
+    dataDir: dirs(dir).authProfiles, launcherFactory: fakeLauncher(), timeoutMs: 5000, pollMs: 10,
+  });
+  const d = new LiveAssistantDomain({
+    dataDir: dir, authorizer, clientFactory: () => client, checkTimeoutMs: 3000, importSleep: async () => {},
+  });
+  await d.init();
+  await d.authorize({});
+  const r1 = await d.searchCatalog({ accountId: ACC, keyword: '杯' });
+  assert(r1.ok, JSON.stringify(r1));
+  assert(r1.value.items.every((it) => it.relItemId.startsWith('a')), '第一搜全是 a*');
+  const callsBefore = calls.length;
+  const r2 = await d.searchCatalog({ accountId: ACC, keyword: '碗', pcursor: 5 });
+  assert(r2.ok, JSON.stringify(r2));
+  equal(Number(calls[callsBefore].pcursor), 0, '换关键词后发给平台的 pcursor 必须归零');
+  assert(r2.value.items.every((it) => it.relItemId.startsWith('c')), '换词后不能混入上次关键词的 a* 结果：' + JSON.stringify(r2.value.items.map((it) => it.relItemId)));
+  await d.dispose();
+});
+
 summary();
 t.cleanup();

@@ -505,3 +505,12 @@ export function parseLinkOrIdText(text) {
   }
   return out;
 }
+
+/** P3-4：两次搜索查询条件是否一致（换词/换筛选视为新查询，不得沿用旧游标与旧结果）。 */
+export function sameSearchQuery(prev, cur) {
+  if (!prev || !cur) return false;
+  const norm = (v) => (v && typeof v === "object" ? JSON.stringify(v) : String(v ?? ""));
+  const keys = ['keyword', 'channelId', 'orderType', 'orderVal', 'tagCodes', 'ranges'];
+  return keys.every((k) => norm(prev[k]) === norm(cur[k]));
+}
+

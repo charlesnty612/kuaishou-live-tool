@@ -11,7 +11,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { LiveAssistantDomain } from './lib/domain.mjs';
-import { isOk, httpStatusForCode } from './lib/result.mjs';
+import { isOk, httpStatusForCode, AppError } from './lib/result.mjs';
 import { createPlaywrightLauncher } from './lib/browser-launcher.mjs';
 import { resolveDataDir } from './lib/paths.mjs';
 
@@ -667,9 +667,11 @@ export async function start(context) {
         return sendJson(res, 200, { ok: true, data: { service: 'kuaishou-live-tool', at: Date.now() } });
       }
     } catch (e) {
+      // P2-13：已知异常按契约返回；未预期异常统一 500+INTERNAL，内部日志留原文、前端不泄露。
       if (e instanceof HttpError) return rejectRequest(req, res, e);
-      log.error('route_failed', { error: e?.message || String(e) });
-      return sendJson(res, 400, { ok: false, error: e?.message || '请求处理失败' });
+      if (e instanceof AppError) return sendFail(res, { ok: false, error: e });
+      log.error('route_unexpected_error', { path: p, error: e?.message || String(e), stack: e?.stack || '' });
+      return sendJson(res, 500, { ok: false, code: 'INTERNAL', error: '服务内部异常，请查看日志后重试' });
     }
     return sendJson(res, 404, { error: 'not_found' });
   }

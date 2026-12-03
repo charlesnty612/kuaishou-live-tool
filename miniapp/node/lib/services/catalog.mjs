@@ -4,7 +4,7 @@ import { ok, fail, isOk, AppError } from '../result.mjs';
 import { CatalogStore, FIXED_MAX, ADD_REASONS } from '../catalog-store.mjs';
 import { paginateSearch, importByVerification, verifyOneById, normalizeRanges } from '../catalog-service.mjs';
 import {
-  channelIdFor, sortSpecFor, tagCodesFor, parseFixedIdText, parseLinkOrIdText,
+  channelIdFor, sortSpecFor, tagCodesFor, sameSearchQuery, parseFixedIdText, parseLinkOrIdText,
   filterItems, sortItems, MIN_SOLD_DEFAULT, MAX_PAGES, CATEGORIES, ITEM_TAGS, SORTS, LOCAL_SORTS,
 } from '../catalog.mjs';
 
@@ -72,6 +72,10 @@ export function createCatalogService(deps) {
     const tagCodes = tagCodesFor(params.tags);
     const startCursor = Math.max(0, Math.trunc(Number(params.pcursor) || 0));
     const maxPages = Math.max(1, Math.min(MAX_PAGES, Math.trunc(Number(params.maxPages) || MAX_PAGES)));
+    // P3-4：换关键词/换筛选后旧 pcursor 属于另一查询，必须归零，避免跨查询混拼结果。
+    const curQuery = { keyword, channelId, orderType: sortSpec.orderType, orderVal: sortSpec.orderVal, tagCodes, ranges };
+    const prev = searchStates.get(id);
+    const effectiveCursor = startCursor > 0 && (!prev || !sameSearchQuery(prev, curQuery)) ? 0 : startCursor;
 
     return runExclusive(id, { label: '选品搜索' }, async () => {
       let stopped = false;
@@ -84,7 +88,7 @@ export function createCatalogService(deps) {
           priceMin: ranges.priceMin, priceMax: ranges.priceMax,
           commissionMin: ranges.commissionMin, commissionMax: ranges.commissionMax,
           soldMin: ranges.soldMin, soldMax: ranges.soldMax,
-          startCursor, maxPages,
+          startCursor: effectiveCursor, maxPages,
         });
         if (!res) return ok({ stopped: true, message: '已停止搜索' });
         if (!isOk(res)) {
@@ -92,8 +96,7 @@ export function createCatalogService(deps) {
           return res;
         }
         const v = res.value;
-        const prev = searchStates.get(id);
-        const items = startCursor > 0 && prev ? prev.items.concat(v.items) : v.items.slice();
+        const items = effectiveCursor > 0 && prev ? prev.items.concat(v.items) : v.items.slice();
         const state = {
           keyword, channelId, tagCodes, ranges,
           sort: params.sort || '', orderType: sortSpec.orderType, orderVal: sortSpec.orderVal,

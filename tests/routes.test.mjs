@@ -251,6 +251,18 @@ await testAsync('GET /api/health：服务可用', async () => {
   equal(r.json.data.service, 'kuaishou-live-tool');
 });
 
+await testAsync('P2-13 未预期异常：500 + INTERNAL 稳定结构，不泄露堆栈或异常原文', async () => {
+  const orig = domain.services.accounts.checkAccount;
+  domain.services.accounts.checkAccount = async () => { throw new Error('SECRET_STACK_MARKER_9f3a'); };
+  let r;
+  try { r = await postJson(port, '/api/check', { accountId: '账号_10010001' }); }
+  finally { domain.services.accounts.checkAccount = orig; }
+  equal(r.status, 500, '未预期异常应是 500，不是 400');
+  equal(r.json.ok, false);
+  equal(r.json.code, 'INTERNAL');
+  assert(r.json.error.includes('服务内部异常'), r.json.error);
+  assert(!r.raw.includes('SECRET_STACK_MARKER_9f3a'), '不能把异常原文/堆栈泄给前端');
+});
 await testAsync('dispose 后端口关闭（不把进程留在后台）', async () => {
   await dispose();
   let failed = false;

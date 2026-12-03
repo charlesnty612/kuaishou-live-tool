@@ -18,7 +18,7 @@
     "rotation-service.mjs": 148,
     "services/backlog.mjs": 407,
     "services/cart.mjs": 413,
-    "services/catalog.mjs": 392,
+    "services/catalog.mjs": 395,
     "services/collection.mjs": 567,
     "services/danmaku.mjs": 244,
     "services/follow.mjs": 321,
