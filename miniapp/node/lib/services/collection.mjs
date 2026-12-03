@@ -169,6 +169,7 @@ export function createCollectionService(deps) {
       return ok(svc_collectionView(id));
     } catch (e) {
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      collections.delete(id); // P1-23：持久化失败不留幽灵条目
       return fail(new AppError('COLLECTION_ERROR', '开始采集失败：' + String(e?.message || e)));
     }
   }
@@ -307,6 +308,7 @@ export function createCollectionService(deps) {
       return ok(svc_collectionView(id));
     } catch (e) {
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      if (entry) collections.set(id, entry); else collections.delete(id); // P1-23：还原暂停条目
       return fail(new AppError('COLLECTION_ERROR', '恢复采集失败：' + String(e?.message || e)));
     }
   }

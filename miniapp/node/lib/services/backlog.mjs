@@ -89,6 +89,7 @@ export function createBacklogService(deps) {
       return ok(svc_backlogView(id));
     } catch (e) {
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      backlogs.delete(id); // P1-23：持久化失败不留幽灵条目
       return fail(new AppError('BACKLOG_ERROR', '开始自动补上架失败：' + String(e?.message || e)));
     }
   }
@@ -202,6 +203,7 @@ export function createBacklogService(deps) {
       return ok(svc_backlogView(id));
     } catch (e) {
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      if (entry) backlogs.set(id, entry); else backlogs.delete(id); // P1-23：还原暂停条目
       return fail(new AppError('BACKLOG_ERROR', '恢复补上架失败：' + String(e?.message || e)));
     }
   }

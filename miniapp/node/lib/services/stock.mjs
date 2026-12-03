@@ -142,6 +142,7 @@ export function createStockService(deps) {
       return ok(svc_stockView(id));
     } catch (e) {
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      stocks.delete(id); // P1-23：持久化失败不留幽灵条目
       return fail(new AppError('STOCK_ERROR', '开始备货失败：' + String(e?.message || e)));
     }
   }
@@ -263,6 +264,7 @@ export function createStockService(deps) {
       return ok(svc_stockView(id));
     } catch (e) {
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
+      if (entry) stocks.set(id, entry); else stocks.delete(id); // P1-23：还原暂停条目
       return fail(new AppError('STOCK_ERROR', '恢复备货失败：' + String(e?.message || e)));
     }
   }

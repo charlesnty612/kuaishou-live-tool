@@ -901,5 +901,96 @@ await testAsync('P1-22 旧 tick 收尾前句柄已被替换：不写台账、不
   await d.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// P1-23 启动/恢复的持久化失败必须原子回滚内存 Map，不留幽灵 RUNNING。
+// ---------------------------------------------------------------------------
+const failSync = (d) => {
+  const orig = d.jobsRuntime.sync;
+  d.jobsRuntime.sync = async () => { throw new Error('持久化失败（测试注入）'); };
+  return () => { d.jobsRuntime.sync = orig; };
+};
+
+await testAsync('P1-23 采集 start 持久化失败：内存不留幽灵 RUNNING', async () => {
+  const dir = t.dir + '-p123c1';
+  const { d } = await makeDomain(dir, makeClient());
+  const accountId = await seedAccount(d);
+  await d.addKeywords({ accountId, text: '保温杯' });
+  const restore = failSync(d);
+  const r = await d.startCollection({ accountId, hours: 1, preset: 'off' });
+  restore();
+  assert(!r.ok);
+  equal(d.collections.get(accountId), undefined, '启动失败必须回滚 Map 条目');
+  await d.dispose();
+});
+
+await testAsync('P1-23 补上架 start 持久化失败：内存不留幽灵 RUNNING', async () => {
+  const dir = t.dir + '-p123b1';
+  const { d } = await makeDomain(dir, makeClient());
+  const accountId = await seedAccount(d);
+  await seedBacklog(d, accountId, [1]);
+  const restore = failSync(d);
+  const r = await d.startBacklog({ accountId });
+  restore();
+  assert(!r.ok);
+  equal(d.backlogs.get(accountId), undefined, '启动失败必须回滚 Map 条目');
+  await d.dispose();
+});
+
+await testAsync('P1-23 备货 start 持久化失败：内存不留幽灵 RUNNING', async () => {
+  const dir = t.dir + '-p123s1';
+  const { d } = await makeDomain(dir, makeClient());
+  const accountId = await seedAccount(d);
+  const restore = failSync(d);
+  const r = await d.services.stock.startStock({ accountId, keyword: '保温杯', need: 1 });
+  restore();
+  assert(!r.ok);
+  equal(d.stocks.get(accountId), undefined, '启动失败必须回滚 Map 条目');
+  await d.dispose();
+});
+
+await testAsync('P1-23 采集 resume 持久化失败：还原暂停条目', async () => {
+  const dir = t.dir + '-p123c2';
+  const { d } = await makeDomain(dir, makeClient({ search: () => searchPage([item(1)]) }));
+  const accountId = await seedAccount(d);
+  await d.addKeywords({ accountId, text: '保温杯' });
+  await d.startCollection({ accountId, hours: 1, preset: 'off' });
+  await d.pauseCollection({ accountId });
+  const restore = failSync(d);
+  const r = await d.resumeCollection({ accountId });
+  restore();
+  assert(!r.ok);
+  equal(d.collections.get(accountId).run.status, 'paused', '恢复失败必须还原暂停条目');
+  await d.dispose();
+});
+
+await testAsync('P1-23 补上架 resume 持久化失败：还原暂停条目', async () => {
+  const dir = t.dir + '-p123b2';
+  const { d } = await makeDomain(dir, makeClient({ shelf: () => ok({ pickSuccess: true }) }));
+  const accountId = await seedAccount(d);
+  await seedBacklog(d, accountId, [1, 2]);
+  await d.startBacklog({ accountId });
+  await d.pauseBacklog({ accountId });
+  const restore = failSync(d);
+  const r = await d.resumeBacklog({ accountId });
+  restore();
+  assert(!r.ok);
+  equal(d.backlogs.get(accountId).status, 'paused', '恢复失败必须还原暂停条目');
+  await d.dispose();
+});
+
+await testAsync('P1-23 备货 resume 持久化失败：还原暂停条目', async () => {
+  const dir = t.dir + '-p123s2';
+  const { d } = await makeDomain(dir, makeClient({ search: () => searchPage([item(1)]), shelf: () => ok({ pickSuccess: true }) }));
+  const accountId = await seedAccount(d);
+  await d.services.stock.startStock({ accountId, keyword: '保温杯', need: 5 });
+  await d.services.stock.pauseStock({ accountId, reason: '用户暂停备货' });
+  const restore = failSync(d);
+  const r = await d.services.stock.resumeStock({ accountId });
+  restore();
+  assert(!r.ok);
+  equal(d.stocks.get(accountId).status, 'paused', '恢复失败必须还原暂停条目');
+  await d.dispose();
+});
+
 summary();
 t.cleanup();
