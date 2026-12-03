@@ -12,19 +12,20 @@ import { accountIdFromCookies } from './accounts.mjs';
 import { loginCookieHits, MIN_LOGIN_COOKIE_HITS } from './auth.mjs';
 import { normalizeCookies } from './ks-session.mjs';
 
-/** 过期字段兼容三种常见导出形态：秒级/毫秒级 epoch 与日期字符串。 */
+/**
+ * 过期字段兼容三种常见导出形态：秒级/毫秒级 epoch 与日期字符串。
+ * -1 与 0 是浏览器导出里的「会话 cookie」标记，不是过期时刻；按 epoch 换算会得到
+ * 过去时间，把仍有效的登录态整份丢掉。字符串分支必须认浮点秒（"1735689600.5"），
+ * 否则落到 Date.parse 得 NaN，方向相反地把过期值当成了无过期字段。
+ */
 function expiryMs(value) {
   if (value === undefined || value === null || value === '') return null;
-  if (typeof value === 'number') return value > 1e12 ? value : value * 1000;
-  if (typeof value === 'string') {
-    if (/^\d+$/.test(value)) {
-      const n = Number(value);
-      return n > 1e12 ? n : n * 1000;
-    }
-    const t = Date.parse(value);
-    return Number.isFinite(t) ? t : null;
-  }
-  return null;
+  const raw = typeof value === 'string' ? value.trim() : value;
+  if (raw === '') return null;
+  const n = typeof raw === 'number' ? raw : (/^\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN);
+  if (Number.isFinite(n)) return n <= 0 ? null : (n > 1e12 ? n : n * 1000);
+  const t = typeof raw === 'string' ? Date.parse(raw) : NaN;
+  return Number.isFinite(t) ? t : null;
 }
 
 /**
@@ -32,7 +33,7 @@ function expiryMs(value) {
  *   ok 时 value = { cookies, accountId, hits, keys, missing, dropped, expiredCount }
  *   fail 时 error.message 是可直接照做的提示，不是一行错误码。
  */
-export function parseCookieJson(text, { now = Date.now() } = {}) {
+export function parseCookieJson(text, { now = () => Date.now() } = {}) {
   const raw = String(text ?? '').trim();
   if (!raw) {
     return fail(new AppError('COOKIE_EMPTY',
@@ -50,7 +51,8 @@ export function parseCookieJson(text, { now = Date.now() } = {}) {
       '格式不对：需要 cookie 数组 [{name,value,domain}]，当前不是数组。请从浏览器导出完整 JSON 文件后再粘贴。'));
   }
 
-  const nowMs = Number(now()) || Date.now();
+  // now 两种形态都收：生产与测试传函数（可注入时钟），旧调用传毫秒数。
+  const nowMs = Number(typeof now === 'function' ? now() : now) || Date.now();
   const live = [];
   let expiredCount = 0;
   for (const item of parsed) {
