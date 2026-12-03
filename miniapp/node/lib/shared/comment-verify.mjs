@@ -10,14 +10,14 @@ import { isSelfMessage } from '../reply.mjs';
 
 const norm = (s) => String(s ?? '').trim();
 
-/** 一条评论是不是「本次发送的那条」。 */
+/** 是不是「本次发送的那条」：原样或完全不带 @ 前缀才算，绝不剥掉别人自带的 @ 前缀。 */
 export function isSentComment(c, { want, body, since, profile }) {
   if (!isSelfMessage(c, profile)) return false;
   const t = Number(c && (c.commentTime ?? c.createTime ?? c.timestamp ?? c.time));
   const ms = t > 1e12 ? t : (t > 1e9 ? t * 1000 : NaN);
   if (since !== null && Number.isFinite(ms) && ms < since) return false;
   const got = norm(c && c.commentContent);
-  return got === want || got.replace(/^@\S+\s+/, '') === body;
+  return got === want || (want.startsWith('@') && !got.startsWith('@') && got === body);
 }
 
 /** 从一份评论列表里判定「本次发送是否已被回查确认」。 */

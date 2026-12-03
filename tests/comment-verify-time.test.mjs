@@ -137,4 +137,29 @@ await testAsync('P3-5 @ 前缀：回显带前缀与不带前缀两种形态都�
   equal(withoutAt.verified, true, '回显不带 @前缀 也应命中');
 });
 
+// ---------- P1-31：回显自带别人的 @ 前缀，不能剥掉后当作自己的 ----------
+await testAsync('P1-31 别人发的 @李四 欢迎光临 不算命中 @张三 欢迎光临', async () => {
+  const clock = fakeClock(SENT_AT);
+  const mk = (got) => {
+    const client = {
+      async commentPublish() { return appError(ERROR_CODES.INDETERMINATE_WRITE, '未知'); },
+      async fetchLatestComments() { return ok([{ fromUserId: 'u-1', commentContent: got, commentTime: IN_WINDOW }]); },
+    };
+    return commentSenderFor({
+      commentSenders: new Map(),
+      clientFor: async () => client,
+      profileFor: async () => SELF,
+      now: clock.now,
+      sleep: async () => {},
+    }, 'acc-1').send({ liveId: '9001', content: '@张三 欢迎光临' });
+  };
+  const wrong = await mk('@李四 欢迎光临');
+  equal(wrong.verified, false, '剥掉 @李四 后同文也不算，必须是原样或完全不带 @');
+  equal(wrong.state, 'needs_confirm');
+  const right = await mk('@张三 欢迎光临');
+  equal(right.verified, true, '原样带自己的 @ 前缀仍要命中');
+  const bare = await mk('欢迎光临');
+  equal(bare.verified, true, '不带 @ 前缀仍要命中');
+});
+
 summary();
