@@ -32,12 +32,13 @@ export function createDanmakuService(deps) {
     const profile = await selfProfile(id);
     const claim = jobsRuntime.claim(id, '弹幕监听', 'f');
     if (claim.error) return fail(claim.error);
+    let entry = null;
     try {
       const job = createJob({ kind: JOB_KINDS.danmaku.kind, accountId: id, now: now });
       job.start();
       const startCursor = danmakuCursor(live.id, { recentIds: initialSeen });
       job.setCursor(startCursor);
-      const entry = {
+      entry = {
         job, client, taskId: claim.taskId, record: claim.record, released: false,
         running: true, poller: null, newCount: 0, selfSkipped: 0, liveId: live.id,
         // P1-26：代次。暂停/恢复/停止各推一次，在途的一拍据它判断自己是否已过期。
@@ -51,11 +52,12 @@ export function createDanmakuService(deps) {
         sender, warmup, initialSeen, now: now, sleep: followSleep || undefined,
       });
       entry.poller = poller;
-      danmakuPollers.set(id, entry);
       await jobs.upsert({
         kind: JOB_KINDS.danmaku.kind, accountId: id, status: JOB_STATUS.RUNNING,
         windowBound: true, cursor: startCursor,
       });
+      // P1-30：先落台账再写 Map。台账失败时不能留下 running=true 的幽灵条目。
+      danmakuPollers.set(id, entry);
       // 每轮拉取作为一拍：挂到 entry.fetchOnce 供同进程 resume 复用。
       const svc_fetchOnce = async () => {
         const gen = entry.generation;
@@ -77,6 +79,7 @@ export function createDanmakuService(deps) {
       emit('danmaku', { accountId: id, view: svc_danmakuView(id) });
       return ok(svc_danmakuView(id));
     } catch (e) {
+      if (entry && danmakuPollers.get(id) === entry) danmakuPollers.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('DANMAKU_ERROR', '启动弹幕监听失败：' + String(e?.message || e)));
     }
@@ -139,16 +142,22 @@ export function createDanmakuService(deps) {
       }
       const claim = jobsRuntime.claim(id, '弹幕监听', 'f');
       if (claim.error) return fail(claim.error);
+      // P1-30：台账先写成功，才把运行态装回 entry；失败就停在原来的暂停态。
+      try {
+        await jobs.upsert({
+          kind: JOB_KINDS.danmaku.kind, accountId: id, status: JOB_STATUS.RUNNING,
+          windowBound: true, cursor: entry.job.cursor,
+        });
+      } catch (err) {
+        jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(err?.message || err) });
+        return fail(new AppError('DANMAKU_ERROR', '恢复弹幕监听失败：' + String(err?.message || err)));
+      }
       entry.client = client;
       entry.taskId = claim.taskId; entry.record = claim.record; entry.released = false;
       entry.running = true;
       entry.generation += 1;
       entry.poller.resume();
       entry.job.resume();
-      await jobs.upsert({
-        kind: JOB_KINDS.danmaku.kind, accountId: id, status: JOB_STATUS.RUNNING,
-        windowBound: true, cursor: entry.job.cursor,
-      });
       followSchedule(entry, entry.fetchOnce, 0);
       await log(id, 'info', 'danmaku_resume', '弹幕监听已继续（直播间 ' + maskLiveStreamId(live.id) + '）');
       emit('danmaku', { accountId: id, view: svc_danmakuView(id) });

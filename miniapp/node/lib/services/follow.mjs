@@ -171,6 +171,7 @@ export function createFollowService(deps) {
     const resumeCursor = prior && prior.status === JOB_STATUS.PAUSED ? prior.cursor : null;
     const claim = jobsRuntime.claim(id, '定时场控', 'f');
     if (claim.error) return fail(claim.error);
+    let entry = null;
     try {
       const job = createJob({ kind: JOB_KINDS.field_control.kind, accountId: id, now: now });
       job.start();
@@ -193,15 +194,16 @@ export function createFollowService(deps) {
       });
       // 把台账恢复的 cursor 灌回 controller（它有自己独立的 cursor 副本）。
       if (resumeCursor) ctrl.restoreCursor(resumeCursor);
-      const entry = {
+      entry = {
         job, ctrl, client, taskId: claim.taskId, record: claim.record, released: false,
         running: true, timer: null, hasTimer: false, intervalMs: effectiveMs,
       };
-      fieldControls.set(id, entry);
       await jobs.upsert({
         kind: JOB_KINDS.field_control.kind, accountId: id, status: JOB_STATUS.RUNNING,
         windowBound: true, cursor: job.cursor,
       });
+      // P1-30：台账落定后才写 Map；只删自己刚写的那条，不误伤恢复路径里的旧 entry。
+      fieldControls.set(id, entry);
       const svc_loop = async () => {
         if (!entry.running) return;
         await ctrl.tick();
@@ -215,6 +217,7 @@ export function createFollowService(deps) {
       emit('fieldControl', { accountId: id, view: svc_fieldControlView(id) });
       return ok(svc_fieldControlView(id));
     } catch (e) {
+      if (entry && fieldControls.get(id) === entry) fieldControls.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('FIELD_CONTROL_ERROR', '启动定时场控失败：' + String(e?.message || e)));
     }
@@ -252,7 +255,8 @@ export function createFollowService(deps) {
     const entry = fieldControls.get(id);
     // P1-29：间隔是用户配置，必须跟着暂停记录一起恢复，不能回落到默认 15 秒。
     const intervalMs = Number((entry && entry.intervalMs) || (view.cursor && view.cursor.intervalMs)) || undefined;
-    if (entry) { entry.running = false; jobsRuntime.clear(entry); fieldControls.delete(id); }
+    // P1-30：旧 entry 留在 Map 里；只有新启动成功后才会被 set 覆盖，失败仍是暂停态。
+    if (entry) { entry.running = false; jobsRuntime.clear(entry); }
     return svc_startFieldControl({ accountId: id, intervalMs });
   }
 
