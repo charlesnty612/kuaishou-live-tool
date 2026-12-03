@@ -290,7 +290,8 @@ function manualReply() {
   if (!commentId) { toast('先选中一条弹幕', 'bad'); return Promise.resolve(null); }
   if (!content) { toast('回复内容不能为空', 'bad'); return Promise.resolve(null); }
   // P0-16：手动回复是非幂等写，必须按四态如实展示；只有确认发出才清空输入，失败保留原文便于改词重试。
-  return (async () => {
+  // P1-33：这条入口不走 followAction，按钮置灰要在这里自己套（同一个助手，结束后恢复原值）。
+  return withButtonsDisabled(['btn-manual-reply'], async () => {
     const note = $('manual-note');
     try {
       const r = await api('/api/follow/reply/manual', { method: 'POST', body: { accountId: followAccount(), commentId, content } });
@@ -315,7 +316,7 @@ function manualReply() {
       note.textContent = '回复失败：' + e.message;
       return null;
     }
-  })();
+  });
 }
 
 function bindFollow() {

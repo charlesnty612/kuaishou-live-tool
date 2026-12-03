@@ -256,4 +256,28 @@ await testAsync('P1-33 批量入口：同一条 toggle 路径上的三个按钮�
   for (const id of ids) equal(env.el(id).disabled, false, '批量结束后按钮都要恢复 ' + id);
 });
 
+await testAsync('P1-33 手动回复入口：在途置灰，结束后恢复', async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const env = createClientEnv({
+    route: async (url) => {
+      if (url.startsWith('/api/follow/reply/manual')) { await gate; return { ok: true, data: { state: 'sent', message: 'ok' } }; }
+      return { ok: true, data: {} };
+    },
+  });
+  await flush();
+  env.probe.follow.account = '1';
+  env.probe.follow.selectedCommentId = 'c1';
+  env.el('manual-reply-text').value = '你好，这款还有货吗';
+  equal(env.el('btn-manual-reply').disabled, false, '前置：按钮初始可用');
+
+  env.fire('btn-manual-reply', 'click');
+  await flush(4);
+  equal(env.el('btn-manual-reply').disabled, true, '手动回复在途时按钮必须置灰');
+
+  release();
+  await flush(24);
+  equal(env.el('btn-manual-reply').disabled, false, '结束后按钮必须恢复可用');
+});
+
 summary();
