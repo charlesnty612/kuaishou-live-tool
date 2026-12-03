@@ -55,6 +55,15 @@ test('D2 对账：原来的关键词被删了 -> 从第一个词开始（不拿�
   assert(/原关键词已不在库中/.test(plan.note), plan.note);
 });
 
+test('P1-19 对账结论不再落 undefined：无游标=NO_CURSOR、库变=PLAN_CHANGED', () => {
+  const noSaved = planCollectionResume({ cursor: {}, platform: { ok: true }, plan: [planOf('保温杯')] });
+  equal(noSaved.verdict, RESUME_VERDICT.NO_CURSOR);
+  equal(noSaved.action, RESUME_ACTION.REBUILD);
+  const changed = planCollectionResume({ cursor: cursorOf(), platform: { ok: true }, plan: [planOf('水杯')] });
+  equal(changed.verdict, RESUME_VERDICT.PLAN_CHANGED);
+  equal(RESUME_VERDICT.PLAN_CHANGED, 'plan_changed');
+});
+
 test('D2 对账：既没有游标也没有关键词 -> 明确拒绝（不能假装能继续）', () => {
   const plan = planCollectionResume({ cursor: {}, platform: { ok: true }, plan: [] });
   equal(plan.verdict, RESUME_VERDICT.NO_CURSOR);

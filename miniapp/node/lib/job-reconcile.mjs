@@ -24,6 +24,7 @@ export const RESUME_VERDICT = Object.freeze({
   LIVE_CHANGED: 'live_changed', // 直播间变了
   NO_LIVE: 'no_live',           // 没有直播间
   NO_CURSOR: 'no_cursor',       // 本地没有可恢复的进度
+  PLAN_CHANGED: 'plan_changed', // 计划/关键词库变了，已按当前库重建
 });
 
 /** 打算怎么做。block 表示「什么都不写，保持暂停」。 */
@@ -221,7 +222,7 @@ export function planCollectionResume({ cursor = {}, platform = {}, plan = null }
 
   if (!saved.length) {
     return {
-      verdict: RESUME_VERDICT.REBUILD,
+      verdict: RESUME_VERDICT.NO_CURSOR,
       action: RESUME_ACTION.REBUILD,
       note: '恢复前对账：本机没有可用的采集游标，已按当前关键词库安排采集（从第一个词开始）',
       message: '',
@@ -231,13 +232,14 @@ export function planCollectionResume({ cursor = {}, platform = {}, plan = null }
     };
   }
   if (next.length && planSignature(next) !== planSignature(saved)) {
+    // P1-19：库变了是 PLAN_CHANGED（原来引用了不存在的 RESUME_VERDICT.REBUILD ⇒ undefined）。
     // 关键词库变了：按新库重建，尽量停在同一个关键词上（没有它就从头开始）。
     const at = usable.findIndex((p) => String(p.keyword) === savedKeyword);
     const idx = at >= 0 ? at : 0;
     const glen = usable[idx].groups.length;
     const gi = at >= 0 ? Math.min(Math.max(Number(cursor.groupIdx) || 0, 0), Math.max(0, glen - 1)) : 0;
     return {
-      verdict: RESUME_VERDICT.REBUILD,
+      verdict: RESUME_VERDICT.PLAN_CHANGED,
       action: RESUME_ACTION.REBUILD,
       note: '恢复前对账：关键词库已变，已按当前关键词库重建采集计划'
         + (at >= 0 ? '（仍在「' + savedKeyword + '」）' : '（原关键词已不在库中，从第一个词开始）'),
