@@ -57,17 +57,18 @@ export function createFollowService(deps) {
     return ok({ ...out, dups, badLines: parsed.badLines, keywords: replyStore.listKeywordReplies(id) });
   }
 
-  async function svc_updateKeywordReply({ accountId, id: kwId = '', replyContent, enabled } = {}) {
+  async function svc_updateKeywordReply({ accountId, id: kwId = '', keyword, replyContent, enabled } = {}) {
     const { id, error } = requireAccount(accountId);
     if (error) return fail(error);
     const patch = {};
+    if (keyword !== undefined) patch.keyword = keyword;
     if (replyContent !== undefined) patch.replyContent = replyContent;
     if (enabled !== undefined) patch.enabled = enabled;
     const out = await replyStore.updateKeywordReply(id, kwId, patch);
     if (!out.ok) {
       if (out.reason === 'not_found') return fail(new AppError('KEYWORD_NOT_FOUND', '关键词规则不存在（可能已被删除）'));
       if (out.reason === 'empty') return fail(new AppError('BAD_REQUEST', '关键词和回复内容都不能为空'));
-      return fail(new AppError('KEYWORD_EXISTS', '关键词「' + String(patch.keyword) + '」已存在，不能重复'));
+      return fail(new AppError('KEYWORD_EXISTS', '关键词「' + String(patch.keyword ?? '') + '」已存在，不能重复'));
     }
     emit('reply', { accountId: id, kind: 'keywords' });
     return ok({ keywords: replyStore.listKeywordReplies(id) });
@@ -198,8 +199,8 @@ export function createFollowService(deps) {
         onSent: (e) => { emit('fieldControl', { accountId: id, kind: 'sent', ...e, view: svc_fieldControlView(id) }); },
         now: now, sleep: followSleep || undefined, intervalMs: effectiveMs,
       });
-      // 把台账恢复的 cursor 灌回 controller（它有自己独立的 cursor 副本）。
-      if (resumeCursor) ctrl.restoreCursor(resumeCursor);
+      // 把台账恢复的 cursor 灌回 controller，同时保留本次显式生效的 intervalMs。
+      if (resumeCursor) ctrl.restoreCursor({ ...resumeCursor, intervalMs: effectiveMs });
       entry = {
         job, ctrl, client, taskId: claim.taskId, record: claim.record, released: false,
         running: true, timer: null, hasTimer: false, intervalMs: effectiveMs,
@@ -211,12 +212,12 @@ export function createFollowService(deps) {
       // P1-30：台账落定后才写 Map；只删自己刚写的那条，不误伤恢复路径里的旧 entry。
       fieldControls.set(id, entry);
       const svc_loop = async () => {
-        if (!entry.running) return;
+        if (!entry.running || fieldControls.get(id) !== entry) return;
         await ctrl.tick();
+        if (!entry.running || fieldControls.get(id) !== entry) return;
         try { await jobsRuntime.syncCursor(JOB_KINDS.field_control.kind, id, ctrl.cursor); } catch {}
-        // P0-15：整拍结束发一次带 view 的快照，界面不必靠增量事件猜进度。
         emit('fieldControl', { accountId: id, view: svc_fieldControlView(id) });
-        if (entry.running) followSchedule(entry, svc_loop, entry.intervalMs);
+        if (entry.running && fieldControls.get(id) === entry) followSchedule(entry, svc_loop, entry.intervalMs);
       };
       followSchedule(entry, svc_loop, 0);
       await log(id, 'info', 'field_control_start', '定时场控已启动（直播间 ' + maskLiveStreamId(live.id)
