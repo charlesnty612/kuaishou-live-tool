@@ -52,6 +52,31 @@ export class KsClient {
     try { return this.notifier.notify(this.accountId); } catch { return false; }
   }
 
+  #sleepWithSignal(ms, signal) {
+    if (signal?.aborted) return Promise.resolve();
+    if (!signal) return this.sleep(ms);
+    if (this.sleep === sleepDefault) {
+      return new Promise((resolve) => {
+        const done = () => { signal.removeEventListener('abort', onAbort); resolve(); };
+        const onAbort = () => { clearTimeout(t); done(); };
+        const t = setTimeout(done, ms);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => finish();
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(this.sleep(ms)).then(finish, finish);
+    });
+  }
+
   async #once({ method, url, headers, payload, signal }) {
     const controller = new AbortController();
     let timedOut = false;
@@ -140,7 +165,7 @@ export class KsClient {
         }
         lastFailure = e;
         if (attempt < maxAttempts) {
-          await this.sleep(this.backoffMs * Math.pow(2, attempt - 1));
+          await this.#sleepWithSignal(this.backoffMs * Math.pow(2, attempt - 1), signal);
           continue;
         }
         const code = e.kind === 'timeout' ? ERROR_CODES.TIMEOUT : ERROR_CODES.NETWORK_ERROR;
@@ -153,7 +178,7 @@ export class KsClient {
         const retryAfter = parseRetryAfter(resHeaders);
         const waitMs = (retryAfter !== null ? retryAfter : Math.min(RETRY_AFTER_CAP_S, this.backoffMs / 1000 * Math.pow(2, attempt)));
         if (isIdempotent && attempt < maxAttempts) {
-          await this.sleep(Math.max(0, waitMs * 1000));
+          await this.#sleepWithSignal(Math.max(0, waitMs * 1000), signal);
           continue;
         }
         return appError(ERROR_CODES.RATE_LIMITED,
@@ -169,7 +194,7 @@ export class KsClient {
         }
         lastFailure = new Error('平台返回 ' + status);
         if (attempt < maxAttempts) {
-          await this.sleep(this.backoffMs * Math.pow(2, attempt - 1));
+          await this.#sleepWithSignal(this.backoffMs * Math.pow(2, attempt - 1), signal);
           continue;
         }
         return appError(ERROR_CODES.HTTP_ERROR, '平台服务异常（HTTP ' + status + '）', { status, path: pathName });

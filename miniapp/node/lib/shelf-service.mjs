@@ -34,8 +34,8 @@ export function classifyCallError(error) {
   }
   // 429 是「平台拒绝受理（限流）」，请求没有落地，可以判失败并稍后再试；
   // 它和超时/5xx 不是一类：后者无法说明平台到底执行没有。
-  if (code === ERROR_CODES.RATE_LIMITED) {
-    return { state: SHELF_STATE.FAILURE, sessionInvalid: false, detail: String(error?.message || '平台限流，请稍后再试') };
+  if (code === ERROR_CODES.RATE_LIMITED || code === 'BAD_REQUEST') {
+    return { state: SHELF_STATE.FAILURE, sessionInvalid: false, detail: String(error?.message || '请求参数无效或被限流') };
   }
   if (code === ERROR_CODES.HTTP_ERROR && Number.isFinite(status) && status >= 400 && status < 500 && status !== 429) {
     return { state: SHELF_STATE.FAILURE, sessionInvalid: false, detail: String(error?.message || '平台拒绝请求') };
@@ -63,9 +63,10 @@ export async function applyShelfOne({
 } = {}) {
   const events = [];
   const rel = String(relItemId ?? '').trim();
-  if (!rel) {
+  const dist = String(distributeItemId ?? '').trim();
+  if (!rel || !dist) {
     return {
-      state: SHELF_STATE.FAILURE, detail: '商品 ID 为空，未发请求', remind: '',
+      state: SHELF_STATE.FAILURE, detail: !rel ? '商品 ID 为空，未发请求' : '分销商品 ID 为空，未发请求', remind: '',
       authRequired: false, writeCalls: 0, events,
     };
   }

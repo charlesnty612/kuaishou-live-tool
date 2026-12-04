@@ -15,7 +15,7 @@ import {
 const SHOWN_FIELDS = ['status', 'pauseReason', 'message'];
 
 const shownChanged = (prev, next) => {
-  if (!prev) return true;
+  if (!prev || !next) return prev !== next;
   return SHOWN_FIELDS.some((k) => String(prev[k] ?? '') !== String(next[k] ?? ''));
 };
 
@@ -104,16 +104,25 @@ export class JobLedger {
     return rec ? jobViewOf(rec) : null;
   }
 
-  #save(record) {
+  async #save(record) {
     const key = recordKey(record.kind, record.accountId);
     const prev = this.records.get(key) || null;
     this.records.set(key, record);
-    // 广播放在落盘之前：界面能先看到「要发生什么」，而落盘失败也不该吞掉这次变化。
-    // 广播本身失败绝不能影响台账（它只是「顺手通知一声」）。
     if (this.onChange && shownChanged(prev, record)) {
       try { this.onChange(); } catch { /* 通知失败不影响台账 */ }
     }
-    return this.store.put(record);
+    try {
+      return await this.store.put(record);
+    } catch (e) {
+      if (this.records.get(key) === record) {
+        if (prev) this.records.set(key, prev);
+        else this.records.delete(key);
+        if (this.onChange && shownChanged(record, prev)) {
+          try { this.onChange(); } catch { /* ignore */ }
+        }
+      }
+      throw e;
+    }
   }
 
   /**

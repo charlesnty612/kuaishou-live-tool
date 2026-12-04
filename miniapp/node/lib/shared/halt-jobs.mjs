@@ -7,9 +7,10 @@
 //
 // 本模块不持有状态、不 import 任何服务：entry / jobs / jobsRuntime / emit / view
 // 全部由调用方注入。七类长驻任务的「运行」判据各不相同，停线动作按同一顺序走。
-import { STOP_REASON } from '../rotation.mjs';
+import { STOP_REASON, ROTATION_STATUS } from '../rotation.mjs';
 import { COLLECTION_STOP } from '../collection.mjs';
 import { JOB_KINDS } from '../jobs.mjs';
+import { pauseRelease } from './job-release.mjs';
 
 /** 台账/界面文案：<原因>，<任务种类>已停止。 */
 const LABELS = Object.freeze({
@@ -40,11 +41,9 @@ export function createHaltAccountJobs(deps) {
     danmakuPollers, fieldControls, danmakuView, fieldControlView, rotationView, emit,
   } = deps;
 
-  // 释放占位：只放一次。entry.released 是唯一判据，与各服务里的收尾口径一致。
+  // 释放占位：只放一次；在途 tick 未收尾则延后至 finally 放锁。
   function releaseOnce(entry, id, error) {
-    if (!entry || entry.released) return;
-    jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'failed', error });
-    entry.released = true;
+    pauseRelease(entry, { jobsRuntime, id, status: 'failed', error });
   }
 
   const stopLedger = (kind, id, text, cursor) => haltStopLedger(jobs, logger, kind, id, text, cursor);
@@ -91,7 +90,7 @@ export function createHaltAccountJobs(deps) {
     const code = markExpired ? COLLECTION_STOP.SESSION_INVALID : COLLECTION_STOP.MANUAL;
     const stopReason = markExpired ? 'session' : 'user';
     const rot = rotationEntry(id);
-    if (rot) {
+    if (rot && rot.rotation.status !== ROTATION_STATUS.STOPPED) {
       const text = haltText(stopJobReason, JOB_KINDS.rotation.kind);
       // 轮换分支也必须走 safely：它抛错同样不能中断后面六类的停线，
       // 否则「永不 reject」这条契约只在部分分支上成立。

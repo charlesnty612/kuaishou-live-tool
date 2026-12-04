@@ -74,7 +74,9 @@ function handleEventMessage(ev) {
       };
       $('auth-panel').classList.remove('hidden');
       $('auth-progress').textContent = (p.hits || 0) + '/' + (p.required || 3) + ' 个关键 cookie';
-      $('auth-elapsed').textContent = '已等待 ' + Math.max(0, Math.round((Date.now() - state.pulledAt) / 1000)) + ' 秒';
+      const baseElapsed = Number(state.data.auth.elapsedSec) || 0;
+      $('auth-elapsed').textContent = '已等待 ' + Math.max(0, baseElapsed + Math.round((Date.now() - state.pulledAt) / 1000)) + ' 秒';
+      if ($('btn-scan')) $('btn-scan').disabled = true;
     }
     if (p.phase === 'authorized') $('auth-progress').textContent = '已读取登录态，正在保存…';
     if (p.phase === 'idle') {

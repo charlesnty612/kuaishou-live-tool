@@ -68,7 +68,7 @@ export function classifyWriteFailure(error) {
   const status = Number(error?.extra?.status);
   const msg = String(error?.message || '写车失败');
   if (code === 'SESSION_INVALID') return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: true };
-  if (code === 'RATE_LIMITED') return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: false };
+  if (code === 'RATE_LIMITED' || code === 'BAD_REQUEST') return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: false };
   if (code === 'HTTP_ERROR' && Number.isFinite(status) && status >= 400 && status < 500 && status !== 429) {
     return { outcome: CART_WRITE.FAILED, errText: msg, sessionInvalid: false };
   }

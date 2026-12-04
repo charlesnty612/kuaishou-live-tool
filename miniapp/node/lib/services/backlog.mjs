@@ -89,8 +89,9 @@ export function createBacklogService(deps) {
       emit('backlog', { accountId: id, view: svc_backlogView(id) });
       return ok(svc_backlogView(id));
     } catch (e) {
+      jobsRuntime.clear(backlogEntry(id));
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      backlogs.delete(id); // P1-23：持久化失败不留幽灵条目
+      backlogs.delete(id);
       return fail(new AppError('BACKLOG_ERROR', '开始自动补上架失败：' + String(e?.message || e)));
     }
   }
@@ -103,10 +104,12 @@ export function createBacklogService(deps) {
     const verdict = pauseVerdict(entry && entry.status, view && view.status);
     if (verdict === 'reject') return fail(new AppError('BACKLOG_NOT_RUNNING', '当前没有在跑的自动补上架'));
     if (verdict === 'idempotent') return ok(svc_backlogView(id));
-    entry.status = COLLECTION_STATUS.PAUSED;
-    entry.message = String(reason);
-    jobsRuntime.clear(entry);
-    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' }); // 在途则延后到 tick finally
+    if (entry) {
+      entry.status = COLLECTION_STATUS.PAUSED;
+      entry.message = String(reason);
+      jobsRuntime.clear(entry);
+      pauseRelease(entry, { jobsRuntime, id, error: '已暂停' });
+    }
     await jobsRuntime.pause(JOB_KINDS.backlog.kind, id, { reason: reasonCode, message: String(reason) });
     await log(id, 'info', 'backlog_pause', '自动补上架已暂停：' + String(reason), { reason: reasonCode });
     emit('backlog', { accountId: id, view: svc_backlogView(id) });
@@ -143,6 +146,12 @@ export function createBacklogService(deps) {
     }
     const buckets = backlogBuckets(catalog.listLocal(id), { maxRetries: backlogMaxRetries });
 
+    const stateChanged = () => {
+      const curAfter = backlogEntry(id);
+      const curJobAfter = jobView(JOB_KINDS.backlog.kind, id);
+      return curAfter !== entry || curAfter?.status === COLLECTION_STATUS.STOPPED || curAfter?.status === COLLECTION_STATUS.RUNNING || curJobAfter?.status === JOB_STATUS.STOPPED;
+    };
+
     let decision;
     try {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });
@@ -156,6 +165,7 @@ export function createBacklogService(deps) {
         },
       });
     } catch (e) {
+      if (stateChanged()) return fail(new AppError('JOB_STATE_CHANGED', '补上架状态已变化，本次恢复已取消'));
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
       await jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor,
@@ -164,6 +174,9 @@ export function createBacklogService(deps) {
       return fail(new AppError('RECONCILE_BLOCKED', message));
     }
 
+    if (stateChanged()) {
+      return fail(new AppError('JOB_STATE_CHANGED', '补上架状态已变化，本次恢复已取消'));
+    }
     if (decision.action === RESUME_ACTION.BLOCK) {
       await jobsRuntime.pause(JOB_KINDS.backlog.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor,
@@ -250,7 +263,9 @@ export function createBacklogService(deps) {
       if (entry.status !== COLLECTION_STATUS.RUNNING) return { action: 'idle', stop: false, waitMs: 0 };
       // 收尾：await 之后用户可能已暂停/停止（两者都会把 entry.status 置成非 RUNNING）。
       // 此时只沿用台账原状态（不传 status），绝不写回 RUNNING、也不再排下一拍。
+      const isCurrent = () => backlogEntry(id) === entry;
       const settleTail = async (waitMs) => {
+        if (!isCurrent()) return;
         const live = entry.status === COLLECTION_STATUS.RUNNING;
         await jobsRuntime.sync(JOB_KINDS.backlog.kind, id, live ? { status: JOB_STATUS.RUNNING } : {});
         if (live) jobsRuntime.schedule(entry, waitMs, () => svc_backlogTick({ accountId: id }));
@@ -283,7 +298,12 @@ export function createBacklogService(deps) {
       }
       entry.idleLogged = false;
 
+      if (!isCurrent()) return { action: 'stale', stop: false, waitMs: 0 };
       if (out.status === BACKLOG_STEP.ERROR) {
+        if (entry.status !== COLLECTION_STATUS.RUNNING) {
+          await settleTail(0);
+          return { action: 'stale', stop: false, waitMs: 0 };
+        }
         entry.errorStreak += 1;
         if (entry.errorStreak >= collectionMaxErrors) {
           const message = '连续 ' + entry.errorStreak + ' 次加货架异常（最近：' + String(out.detail || '') + '），'
@@ -330,6 +350,10 @@ export function createBacklogService(deps) {
       }
 
       if (entry.errorStreak >= collectionMaxErrors) {
+        if (entry.status !== COLLECTION_STATUS.RUNNING) {
+          await settleTail(0);
+          return { action: 'stale', stop: false, waitMs: 0 };
+        }
         const message = '连续 ' + entry.errorStreak + ' 条商品都被平台拒绝，已暂停自动补上架：'
           + '请确认货架状态或稍后再继续（同一条不会被无限重试）';
         entry.status = COLLECTION_STATUS.PAUSED;
@@ -360,6 +384,9 @@ export function createBacklogService(deps) {
       };
     } catch (e) {
       const message = '自动补上架执行出错，已暂停：' + String(e?.message || e);
+      if (backlogEntry(id) !== entry || entry.status !== COLLECTION_STATUS.RUNNING) {
+        return { action: 'stale', stop: true, message, waitMs: 0 };
+      }
       entry.status = COLLECTION_STATUS.PAUSED;
       entry.message = message;
       jobsRuntime.clear(entry);

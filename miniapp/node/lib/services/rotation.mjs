@@ -8,7 +8,7 @@ import { rotationStep } from '../rotation-service.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
 import { planRotationResume, RESUME_ACTION } from '../job-reconcile.mjs';
 import { rotationLogLevel, rotationStatusText as statusTextShared, buildRotationView, withRotationRemaining } from '../shared/rotation-view.mjs';
-import { shouldDefer, releaseInFinally } from '../shared/defer-release.mjs';
+import { pauseRelease, releaseInFinally } from '../shared/job-release.mjs';
 import { haltStopLedger } from '../shared/halt-jobs.mjs';
 
 export function createRotationService(deps) {
@@ -98,6 +98,8 @@ export function createRotationService(deps) {
       emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return ok(svc_rotationView(id));
     } catch (e) {
+      jobsRuntime.clear(rotationEntry(id));
+      rotations.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('ROTATION_ERROR', '开始轮换失败：' + String(e?.message || e)));
     }
@@ -119,14 +121,7 @@ export function createRotationService(deps) {
         '当前轮换状态是「' + statusTextShared(entry.rotation.status) + '」，不能暂停；只有运行中才能暂停'));
     }
     jobsRuntime.clear(entry);
-    if (shouldDefer(entry)) {
-      // P0-6：在途写未结束时不能放锁，否则后续任务与在途写并发。
-      // 只标记延后终态，锁交给 tick 的 finally 收口；pause 仍同步返回。
-      entry.deferRelease = { status: 'done', error: '已暂停' };
-    } else if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' });
     // 台账先落盘再回话：界面看到「已暂停」时，磁盘上也必须已经是暂停，
     // 否则进程恰好在这一瞬间退出，重开就会变成「运行中」（幽灵）。
     await jobsRuntime.sync(JOB_KINDS.rotation.kind, id, {
@@ -180,6 +175,12 @@ export function createRotationService(deps) {
       return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
     }
 
+    const stateChanged = () => {
+      const c = rotationEntry(id);
+      const j = jobView(JOB_KINDS.rotation.kind, id);
+      return c !== entry || c?.rotation?.status === ROTATION_STATUS.STOPPED || c?.rotation?.status === ROTATION_STATUS.RUNNING || j?.status === JOB_STATUS.STOPPED;
+    };
+
     let plan;
     let client;
     try {
@@ -195,12 +196,17 @@ export function createRotationService(deps) {
         },
       });
     } catch (e) {
+      if (stateChanged()) return fail(new AppError('JOB_STATE_CHANGED', '轮换状态已变化，本次恢复已取消'));
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
       await jobsRuntime.pause(JOB_KINDS.rotation.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await log(id, 'warn', 'rotation_resume_reconcile_error', message);
       return fail(new AppError('RECONCILE_BLOCKED', message));
+    }
+
+    if (stateChanged()) {
+      return fail(new AppError('JOB_STATE_CHANGED', '轮换状态已变化，本次恢复已取消'));
     }
 
     if (plan.action === RESUME_ACTION.BLOCK) {
@@ -216,10 +222,7 @@ export function createRotationService(deps) {
       if (entry) {
         entry.rotation.stop(STOP_REASON.EMPTY_CART, plan.message);
         jobsRuntime.clear(entry);
-        if (!entry.released) {
-          jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: plan.message });
-          entry.released = true;
-        }
+        pauseRelease(entry, { jobsRuntime, id, status: 'failed', error: plan.message });
       }
       await jobs.stop(JOB_KINDS.rotation.kind, id, { message: plan.message });
       await log(id, 'warn', 'rotation_resume_stopped', plan.message, { verdict: plan.verdict });
@@ -262,6 +265,8 @@ export function createRotationService(deps) {
       emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return ok(svc_rotationView(id));
     } catch (e) {
+      jobsRuntime.clear(rotationEntry(id));
+      if (entry) rotations.set(id, entry); else rotations.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('ROTATION_ERROR', '恢复轮换失败：' + String(e?.message || e)));
     }
@@ -287,12 +292,7 @@ export function createRotationService(deps) {
     }
     entry.rotation.stop(STOP_REASON.MANUAL, reason);
     jobsRuntime.clear(entry);
-    if (shouldDefer(entry)) {
-      entry.deferRelease = { status: 'done', error: String(reason) };
-    } else if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'done', error: String(reason) });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: String(reason) });
     await jobs.stop(JOB_KINDS.rotation.kind, id, { message: String(reason) });
     await log(id, 'warn', 'rotation_stop', '讲解轮换已停止：' + String(reason));
     emit('rotation', { accountId: id, view: svc_rotationView(id) });
@@ -365,8 +365,10 @@ export function createRotationService(deps) {
       }
       // P1-9：异常分支必须写台账终态，否则磁盘一直残留 running，
       // 重启后界面显示「还在跑」却没有任何定时器。与 haltAccountJobs 共用收口助手。
-      await haltStopLedger(jobs, null, JOB_KINDS.rotation.kind, id, message, entry.rotation.cursor());
-      if (isCurrent()) emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      if (isCurrent()) {
+        await haltStopLedger(jobs, null, JOB_KINDS.rotation.kind, id, message, entry.rotation.cursor());
+        emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      }
       return { action: 'stopped', stop: true, waitMs: 0, stopKind: STOP_REASON.ERROR, message };
     } finally {
       entry.busy = false;

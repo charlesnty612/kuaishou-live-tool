@@ -141,8 +141,9 @@ export function createStockService(deps) {
       emit('stock', { accountId: id, view: svc_stockView(id) });
       return ok(svc_stockView(id));
     } catch (e) {
+      jobsRuntime.clear(stockEntry(id));
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      stocks.delete(id); // P1-23：持久化失败不留幽灵条目
+      stocks.delete(id);
       return fail(new AppError('STOCK_ERROR', '开始备货失败：' + String(e?.message || e)));
     }
   }
@@ -155,11 +156,13 @@ export function createStockService(deps) {
     const verdict = pauseVerdict(entry && entry.status, view && view.status);
     if (verdict === 'reject') return fail(new AppError('STOCK_NOT_RUNNING', '当前没有在跑的备货'));
     if (verdict === 'idempotent') return ok(svc_stockView(id));
-    entry.status = COLLECTION_STATUS.PAUSED;
-    entry.message = String(reason);
-    jobsRuntime.clear(entry);
-    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' }); // 在途则延后到 tick finally
-    await jobsRuntime.pause(JOB_KINDS.stock.kind, id, { reason: reasonCode, message: String(reason), cursor: entry.cursor });
+    if (entry) {
+      entry.status = COLLECTION_STATUS.PAUSED;
+      entry.message = String(reason);
+      jobsRuntime.clear(entry);
+      pauseRelease(entry, { jobsRuntime, id, error: '已暂停' });
+    }
+    await jobsRuntime.pause(JOB_KINDS.stock.kind, id, { reason: reasonCode, message: String(reason), cursor: entry ? entry.cursor : (view && view.cursor) });
     await log(id, 'info', 'stock_pause', '备货已暂停：' + String(reason), { reason: reasonCode });
     emit('stock', { accountId: id, view: svc_stockView(id) });
     return ok(svc_stockView(id));
@@ -198,6 +201,12 @@ export function createStockService(deps) {
     const pending = backlogBuckets(rows, { maxRetries: backlogMaxRetries }).pending;
     const kw = svc_stockKeywordOf(id, keyword === undefined ? (cursor && cursor.keyword) : keyword);
 
+    const stateChanged = () => {
+      const curAfter = stockEntry(id);
+      const curJobAfter = jobView(JOB_KINDS.stock.kind, id);
+      return curAfter !== entry || curAfter?.status === COLLECTION_STATUS.STOPPED || curAfter?.status === COLLECTION_STATUS.RUNNING || curJobAfter?.status === JOB_STATUS.STOPPED;
+    };
+
     let decision;
     try {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });
@@ -212,12 +221,16 @@ export function createStockService(deps) {
         },
       });
     } catch (e) {
+      if (stateChanged()) return fail(new AppError('JOB_STATE_CHANGED', '备货状态已变化，本次恢复已取消'));
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
       await jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await log(id, 'warn', 'stock_resume_reconcile_error', message);
       return fail(new AppError('RECONCILE_BLOCKED', message));
+    }
+    if (stateChanged()) {
+      return fail(new AppError('JOB_STATE_CHANGED', '备货状态已变化，本次恢复已取消'));
     }
     if (decision.action === RESUME_ACTION.BLOCK) {
       await jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
@@ -228,7 +241,6 @@ export function createStockService(deps) {
       return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
     }
     if (decision.action === RESUME_ACTION.STOP) {
-      // P0-10：内存条目一并落终态，别让视图停在「已暂停」把重开挡死。
       await applyResumeStop(entry, id, decision, { jobs, jobsRuntime, log, emit, kind: JOB_KINDS.stock.kind, channel: 'stock', view: svc_stockView, logKind: 'stock_resume_stopped', stoppedStatus: COLLECTION_STATUS.STOPPED });
       return fail(new AppError('STOCK_DONE', decision.message));
     }
@@ -237,8 +249,10 @@ export function createStockService(deps) {
     if (claim.error) return fail(claim.error);
     try {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });
+      const rebuiltKw = decision.action === RESUME_ACTION.REBUILD || String(cursor?.keyword || '').trim() !== String(decision.keyword || '').trim();
       const nextCursor = {
         ...(cursor || {}),
+        ...(rebuiltKw ? { pageItems: [], pageNo: 0, pcursor: 0, pageExhausted: false, pageNoNew: 0, idleRounds: 0, seen: [], consecutiveFailures: 0 } : {}),
         keyword: decision.keyword,
         pending,
         phase: 'search',
@@ -263,8 +277,9 @@ export function createStockService(deps) {
       emit('stock', { accountId: id, view: svc_stockView(id) });
       return ok(svc_stockView(id));
     } catch (e) {
+      jobsRuntime.clear(stockEntry(id));
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      if (entry) stocks.set(id, entry); else stocks.delete(id); // P1-23：还原暂停条目
+      if (entry) stocks.set(id, entry); else stocks.delete(id);
       return fail(new AppError('STOCK_ERROR', '恢复备货失败：' + String(e?.message || e)));
     }
   }
@@ -312,6 +327,7 @@ export function createStockService(deps) {
         rows,
         minSold: MIN_SOLD_DEFAULT,
         pageSize: entry.pageSize || stockPageSize,
+        maxRetries: backlogMaxRetries,
         sleep: collectionSleep || undefined,
         isStopped: () => entry.status !== COLLECTION_STATUS.RUNNING,
         deps: {
@@ -359,6 +375,9 @@ export function createStockService(deps) {
       return out;
     } catch (e) {
       const message = '备货执行出错，已暂停：' + String(e?.message || e);
+      if (stockEntry(id) !== entry || entry.status !== COLLECTION_STATUS.RUNNING) {
+        return { action: 'stale', stop: true, message, waitMs: 0 };
+      }
       entry.status = COLLECTION_STATUS.PAUSED;
       entry.message = message;
       jobsRuntime.clear(entry);

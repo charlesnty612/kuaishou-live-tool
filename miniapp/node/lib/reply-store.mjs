@@ -62,6 +62,8 @@ export class ReplyStore {
 
   async init() {
     const loaded = await this.store.load();
+    this.corrupt = Boolean(loaded.corrupt);
+    this.corruptReason = loaded.reason || '';
     this.data = loaded.value && typeof loaded.value === 'object' ? loaded.value : defaults();
     if (!this.data.accounts || typeof this.data.accounts !== 'object') this.data.accounts = {};
     // 续接历史最大序号：兼容 k<seq>-<base36> 与旧纯数字/前缀数字格式。

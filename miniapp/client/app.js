@@ -149,6 +149,7 @@ function bind() {
   bindFollow();
 
   window.addEventListener('pagehide', suspendJobsOnLeave);
+  window.addEventListener('pageshow', () => { suspendSent = false; });
 
   startEventStream();
 }

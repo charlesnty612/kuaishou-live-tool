@@ -44,6 +44,7 @@ export async function rotationStep({
 
   // ---- 1) 直播流还在吗 ----
   const probe = await detectLiveStreamId(client);
+  if (rotation.status !== ROTATION_STATUS.RUNNING) return { action: STEP.IDLE, stop: false, waitMs: 0 };
   if (probe.id === null) {
     const reason = '没有读到当前直播间，轮换已停止：' + textOf(probe.reason || '可能已经下播或换了直播间');
     rotation.stop(STOP_REASON.NO_LIVE, reason);
@@ -63,6 +64,7 @@ export async function rotationStep({
   // ---- 2) 队列走完 -> 轮末结算 + 重算队列 ----
   if (rotation.current() === null) {
     const fresh = await readCart(client);
+    if (rotation.status !== ROTATION_STATUS.RUNNING) return { action: STEP.IDLE, stop: false, waitMs: 0 };
     if (!fresh.ok) {
       const reason = '轮末读小黄车失败，已停止轮换（读不到车就不动账）：' + textOf(fresh.reason);
       rotation.stop(STOP_REASON.CART_UNREADABLE, reason);

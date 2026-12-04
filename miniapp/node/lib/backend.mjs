@@ -59,6 +59,7 @@ export class BackendOpener {
     this.logger = logger;
     this.contexts = new Map(); // accountId -> context（保持打开，用户自己操作）
     this.opening = new Map(); // accountId -> 在途 launch（并发 open 只起一次浏览器）
+    this.disposed = false;
   }
 
   /**
@@ -66,6 +67,7 @@ export class BackendOpener {
    * 否则后写的 entry 覆盖先起的 context，先起的那个浏览器窗口再也不会被关闭。
    */
   #contextFor(accountId) {
+    if (this.disposed) return Promise.resolve({ error: new AppError('BACKEND_DISPOSED', '服务正在关闭，已取消打开后台') });
     const cur = this.contexts.get(accountId);
     if (cur && !cur.closed) return Promise.resolve({ entry: cur, reused: true });
     const inflight = this.opening.get(accountId);
@@ -77,6 +79,10 @@ export class BackendOpener {
         // 先让出一拍再 launch：保证下面的 opening.set 先于 finally 里的清除执行。
         const context = await Promise.resolve()
           .then(() => launcher.launch({ userDataDir: profileDirFor(this.dataDir, accountId), headless: false }));
+        if (this.disposed) {
+          try { await withCloseTimeout(() => context.close(), 1500); } catch {}
+          return { error: new AppError('BACKEND_DISPOSED', '服务已关闭，后台窗口已自动回收') };
+        }
         const entry = { context, closed: false };
         context.on?.('close', () => {
           const c = this.contexts.get(accountId);
@@ -143,6 +149,18 @@ export class BackendOpener {
 
   /** 关闭所有由本模块打开的浏览器窗口。dispose 要求 2 秒内完成，故并发关闭。 */
   async dispose() {
+    this.disposed = true;
+    if (this.opening.size) {
+      let timer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled([...this.opening.values()]),
+          new Promise((r) => { timer = setTimeout(r, 1500); timer?.unref?.(); }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    }
     const entries = [...this.contexts.values()];
     this.contexts.clear();
     await Promise.all(entries.map(async (entry) => {

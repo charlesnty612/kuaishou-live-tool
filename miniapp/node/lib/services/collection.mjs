@@ -168,8 +168,9 @@ export function createCollectionService(deps) {
       emit('collection', { accountId: id, view: svc_collectionView(id) });
       return ok(svc_collectionView(id));
     } catch (e) {
+      jobsRuntime.clear(collectionEntry(id));
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      collections.delete(id); // P1-23：持久化失败不留幽灵条目
+      collections.delete(id);
       return fail(new AppError('COLLECTION_ERROR', '开始采集失败：' + String(e?.message || e)));
     }
   }
@@ -183,12 +184,14 @@ export function createCollectionService(deps) {
     const verdict = pauseVerdict(entry && entry.run.status, view && view.status);
     if (verdict === 'reject') return fail(new AppError('COLLECTION_NOT_RUNNING', '当前没有在跑的自动采集'));
     if (verdict === 'idempotent') return ok(svc_collectionView(id));
-    if (!entry.run.pause(reason)) {
-      return fail(new AppError('COLLECTION_NOT_RUNNING',
-        '当前采集状态是「' + entry.run.view().status + '」，不能暂停；只有运行中才能暂停'));
+    if (entry) {
+      if (!entry.run.pause(reason)) {
+        return fail(new AppError('COLLECTION_NOT_RUNNING',
+          '当前采集状态是「' + entry.run.view().status + '」，不能暂停；只有运行中才能暂停'));
+      }
+      jobsRuntime.clear(entry);
+      pauseRelease(entry, { jobsRuntime, id, error: '已暂停' });
     }
-    jobsRuntime.clear(entry);
-    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' }); // 在途则延后到 tick finally
     await jobsRuntime.pause(JOB_KINDS.collection.kind, id, { reason: reasonCode, message: String(reason) });
     await log(id, 'info', 'collection_pause', '自动采集已暂停：' + String(reason), { reason: reasonCode });
     emit('collection', { accountId: id, view: svc_collectionView(id) });
@@ -233,6 +236,12 @@ export function createCollectionService(deps) {
       : { preset: cursor?.preset || PRESET.OFF, hours: cursor?.hours === undefined ? collectionHours : cursor.hours };
     const plan = svc_collectionPlan(id, collectionStore.listKeywords(id), meta.preset, meta.hours);
 
+    const stateChanged = () => {
+      const curAfter = collectionEntry(id);
+      const curJobAfter = jobView(JOB_KINDS.collection.kind, id);
+      return curAfter !== entry || curAfter?.run?.status === COLLECTION_STATUS.STOPPED || curAfter?.run?.status === COLLECTION_STATUS.RUNNING || curJobAfter?.status === JOB_STATUS.STOPPED;
+    };
+
     let decision;
     try {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });
@@ -244,6 +253,7 @@ export function createCollectionService(deps) {
       };
       decision = planCollectionResume({ cursor: cursor || {}, platform: probe, plan });
     } catch (e) {
+      if (stateChanged()) return fail(new AppError('JOB_STATE_CHANGED', '采集状态已变化，本次恢复已取消'));
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
       await jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
@@ -252,6 +262,9 @@ export function createCollectionService(deps) {
       return fail(new AppError('RECONCILE_BLOCKED', message));
     }
 
+    if (stateChanged()) {
+      return fail(new AppError('JOB_STATE_CHANGED', '采集状态已变化，本次恢复已取消'));
+    }
     if (decision.action === RESUME_ACTION.BLOCK) {
       await jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor: cursor || {},
@@ -261,6 +274,11 @@ export function createCollectionService(deps) {
       return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
     }
     if (decision.action === RESUME_ACTION.STOP) {
+      if (entry) {
+        entry.run.stop(COLLECTION_STOP.NO_KEYWORDS, decision.message);
+        jobsRuntime.clear(entry);
+        pauseRelease(entry, { jobsRuntime, id, error: decision.message });
+      }
       await jobs.stop(JOB_KINDS.collection.kind, id, { message: decision.message });
       await log(id, 'warn', 'collection_resume_stopped', decision.message, { verdict: decision.verdict });
       emit('collection', { accountId: id, view: svc_collectionView(id) });
@@ -307,8 +325,9 @@ export function createCollectionService(deps) {
       emit('collection', { accountId: id, view: svc_collectionView(id) });
       return ok(svc_collectionView(id));
     } catch (e) {
+      jobsRuntime.clear(collectionEntry(id));
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
-      if (entry) collections.set(id, entry); else collections.delete(id); // P1-23：还原暂停条目
+      if (entry) collections.set(id, entry); else collections.delete(id);
       return fail(new AppError('COLLECTION_ERROR', '恢复采集失败：' + String(e?.message || e)));
     }
   }
@@ -437,6 +456,9 @@ export function createCollectionService(deps) {
           return { action: 'stopped', stop: true, message, waitMs: 0 };
         }
         if (run.errorsExhausted()) {
+          if (collectionEntry(id) !== entry || run.status !== COLLECTION_STATUS.RUNNING) {
+            return { action: 'stale', stop: true, waitMs: 0 };
+          }
           const message = '连续 ' + streak + ' 次请求失败（最近：' + String(err.detail || '') + '），已暂停自动采集：'
             + '请检查网络或账号状态后再点「继续」';
           run.pause(message);
@@ -532,6 +554,9 @@ export function createCollectionService(deps) {
       return { action, stop: false, waitMs: wait, ...counts, status: groupOut.status };
     } catch (e) {
       const message = '采集执行出错，已停止：' + String(e?.message || e);
+      if (collectionEntry(id) !== entry || entry.run.status !== COLLECTION_STATUS.RUNNING) {
+        return { action: 'stale', stop: true, waitMs: 0, message };
+      }
       entry.run.stop(COLLECTION_STOP.ERROR, message);
       jobsRuntime.clear(entry);
       if (!entry.released) {

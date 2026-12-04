@@ -155,21 +155,24 @@ async function rebatchAction(path, okText, confirmText) {
   if (confirmText && !window.confirm(confirmText)) return;
   state.busy = true;
   renderRebatch();
+  const reqAccount = liveAccount();
   try {
     const data = await livePost(path);
     if (state.data) {
       state.data.rebatch = state.data.rebatch || {};
-      state.data.rebatch[liveAccount()] = data;
+      state.data.rebatch[reqAccount] = data;
     }
-    renderRebatch();
+    if (reqAccount === liveAccount()) renderRebatch();
     toast(okText, 'ok');
     await loadLogs();
     void loadState(); // SSE 不可用时的兜底：任务卡片也能追平
   } catch (e) {
     toast(e.message, 'bad');
-    const note = $('rb-note');
-    note.textContent = e.message;
-    note.classList.remove('hidden');
+    if (reqAccount === liveAccount()) {
+      const note = $('rb-note');
+      note.textContent = e.message;
+      note.classList.remove('hidden');
+    }
   } finally {
     state.busy = false;
     renderRebatch();
@@ -198,23 +201,26 @@ async function stockAction(path, okText, confirmText) {
     const need = Number($('st-need').value);
     if (Number.isFinite(need) && need > 0) body.need = need;
   }
+  const reqAccount = liveAccount();
   try {
     const data = await livePost(path, body);
     if (state.data) {
       state.data.stock = state.data.stock || {};
-      state.data.stock[liveAccount()] = data;
+      state.data.stock[reqAccount] = data;
       state.data.shelfOwner = state.data.shelfOwner || {};
-      state.data.shelfOwner[liveAccount()] = { accountId: liveAccount(), owner: data.owner, text: data.ownerText };
+      state.data.shelfOwner[reqAccount] = { accountId: reqAccount, owner: data.owner, text: data.ownerText };
     }
-    renderStock();
+    if (reqAccount === liveAccount()) renderStock();
     toast(okText, 'ok');
     await loadLogs();
     void loadState(); // SSE 不可用时的兜底：任务卡片也能追平
   } catch (e) {
     toast(e.message, 'bad');
-    const note = $('st-note');
-    note.textContent = e.message;
-    note.classList.remove('hidden');
+    if (reqAccount === liveAccount()) {
+      const note = $('st-note');
+      note.textContent = e.message;
+      note.classList.remove('hidden');
+    }
   } finally {
     state.busy = false;
     renderStock();
@@ -229,4 +235,3 @@ function startStock() {
 function pauseStock() { return stockAction('/api/stock/pause', '备货已暂停'); }
 function resumeStock() { return stockAction('/api/stock/resume', '备货已继续'); }
 function stopStock() { return stockAction('/api/stock/stop', '备货已停止'); }
-

@@ -60,24 +60,32 @@ const escapeRe = (s) => s.replace(/[.*+?^{}()|[\]\\$]/g, '\\$&');
 const KEY_ALT = '(?:' + SENSITIVE_KEYS.map(escapeRe).join('|') + '|'
   + SENSITIVE_PREFIXES.map((p) => escapeRe(p) + '[A-Za-z0-9_.-]*').join('|') + ')';
 
-// 形态一：JSON 双引号值，如 "userId":"98765"
-const QUOTED_RE = new RegExp('(?<![\\w-])("?)(' + KEY_ALT + ')\\1(\\s*[:=]\\s*)"([^"]*)"', 'gi');
+// 形态一：JSON 双引号值（支持转义引号），如 "userId":"98765"
+const QUOTED_RE = new RegExp('(?<![\\w-])("?)(' + KEY_ALT + ')\\1(\\s*[:=]\\s*)"((?:\\\\.|[^"\\\\])*)"', 'gi');
 // 形态二：cookie / query 串，如 sid=abc; kuaishou.shop.b_st=qqq
 const BARE_RE = new RegExp('(?<![\\w-])(' + KEY_ALT + ')=([^;\\s,)}]+)', 'gi');
-// 形态三：敏感键的无引号原始值，如 "userId":987654321 / "cookie":true / "sid":null。
-// 只锚定在键名之后、且值后必须是分隔符；替换成带引号的标记，输出仍是合法 JSON，
-// 且第二次调用不会再次命中（幂等）。
+// 形态三：Authorization: Bearer/Basic/Token <secret>
+const AUTH_SCHEME_RE = /(?<![\w-])(authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s,;)}\]"]+)/gi;
+// 形态四：敏感键的无引号原始值，如 "userId":987654321 / "cookie":true / "sid":null。
 const PRIMITIVE_RE = new RegExp('(?<![\\w-])("?)(' + KEY_ALT + ')\\1(\\s*[:=]\\s*)'
   + '(-?\\d+(?:\\.\\d+)?|true|false|null)(?=[\\s,}\\]&]|$)', 'gi');
+// 形态五：非引号冒号凭据，如 passToken: abc123
+const COLON_BARE_RE = new RegExp('(?<![\\w-])(' + KEY_ALT + ')(\\s*:\\s*)(?!["\'\\[{])(?![^\\s,;)}\\]]*=)([^\\s,;)}\\]]+)', 'gi');
 
-/** 把 key=value / "key":"value" 里的值替换掉，保留键名与引号形态。 */
+/** 把 key=value / "key":"value" / key: value 里的值替换掉，保留键名与引号形态。 */
 export function redactSensitiveValues(text) {
   const s = String(text ?? '');
   if (!s) return s;
   return s
     .replace(QUOTED_RE, (m, quote, key, sep, value) => quote + key + quote + sep + '"' + (value === REDACTED_VALUE ? value : REDACTED_VALUE) + '"')
+    .replace(AUTH_SCHEME_RE, (m, prefix) => prefix + REDACTED_VALUE)
     .replace(BARE_RE, (m, key) => key + '=' + REDACTED_VALUE)
-    .replace(PRIMITIVE_RE, (m, quote, key, sep) => quote + key + quote + sep + '"' + REDACTED_VALUE + '"');
+    .replace(PRIMITIVE_RE, (m, quote, key, sep) => quote + key + quote + sep + '"' + REDACTED_VALUE + '"')
+    .replace(COLON_BARE_RE, (m, key, sep, value) => (
+      key.toLowerCase() === 'authorization' && /^(?:Bearer|Basic|Token)$/i.test(value)
+        ? m
+        : key + sep + (value === REDACTED_VALUE ? value : REDACTED_VALUE)
+    ));
 }
 
 /** 日志/导出文本的统一入口：先脱账号名，再脱凭据值。 */
@@ -94,7 +102,8 @@ export function redactForLog(text) {
 export function maskAccountLabel(name) {
   const s = String(name ?? '');
   if (!s) return s;
-  if (s === SYSTEM_ACCOUNT_ID) return '系统';
+  if (s === SYSTEM_ACCOUNT_ID || s === '系统') return '系统';
+  if (s === REDACTED_ACCOUNT || s === '***' || /^.{3}\*{4}.{2}$/.test(s)) return s;
   if (ACCOUNT_NAME_FULL_RE.test(s)) return REDACTED_ACCOUNT;
   if (s.length < 6) return '***';
   return s.slice(0, 3) + '****' + s.slice(-2);

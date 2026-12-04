@@ -116,10 +116,10 @@ export function createAccountsService(deps) {
       id: taskId, accountId: String(accountId), account: maskAccountLabel(accountId),
       label: String(label), status: 'running', startedAt: now(), endedAt: 0, error: '',
     };
-    getState().tasks.push(record);
-    if (getState().tasks.length > maxTasks) getState().tasks = getState().tasks.slice(-maxTasks);
-    await persist();
     try {
+      getState().tasks.push(record);
+      if (getState().tasks.length > maxTasks) getState().tasks = getState().tasks.slice(-maxTasks);
+      await persist();
       const out = await fn({ taskId });
       record.status = isOk(out) ? 'done' : 'failed';
       record.error = isOk(out) ? '' : String(out.error?.message || '').slice(0, 200);
@@ -131,7 +131,7 @@ export function createAccountsService(deps) {
     } finally {
       record.endedAt = now();
       locks.release(accountId, taskId);
-      await persist();
+      try { await persist(); } catch (e) { logger?.warn?.('task_persist_failed', { error: String(e?.message || e) }); }
       emit('tasks', snapshot().tasks);
     }
   }
@@ -258,6 +258,7 @@ export function createAccountsService(deps) {
         hasCookies: true,
         updatedAt: now(),
       }, now());
+      const target = existing || record;
       if (existing) Object.assign(existing, record);
       else getState().accounts.push(record);
       delete getState().sessionInvalid[accountId];
@@ -267,7 +268,7 @@ export function createAccountsService(deps) {
         '扫码授权成功，已保存登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
         { hits, keys: keys.length, cookieCount: cookies.length });
       // 授权后立刻校验一次：状态必须来自平台，而不是"刚读到 cookie 就算在线"。
-      const checked = await checkAccountUnlocked(accountId, record, cookies);
+      const checked = await checkAccountUnlocked(accountId, target, cookies);
       return ok({ accountId, check: isOk(checked) ? checked.value : { status: 'unknown', message: checked.error.message } });
     });
   }
@@ -296,6 +297,7 @@ export function createAccountsService(deps) {
         hasCookies: true,
         updatedAt: now(),
       }, now());
+      const target = existing || record;
       if (existing) Object.assign(existing, record);
       else getState().accounts.push(record);
       delete getState().sessionInvalid[accountId];
@@ -304,7 +306,7 @@ export function createAccountsService(deps) {
       await log(accountId, 'info', 'cookie_import_ok',
         '已导入 cookie 登录态（关键 cookie 命中 ' + hits + '/' + MIN_LOGIN_COOKIE_HITS + '）',
         { hits, keys: keys.length, cookieCount: cookies.length, dropped, expiredCount, missing: missing.length });
-      const checked = await checkAccountUnlocked(accountId, record, cookies);
+      const checked = await checkAccountUnlocked(accountId, target, cookies);
       const check = isOk(checked)
         ? checked.value
         : { status: 'unknown', message: checked.error.message };
@@ -506,6 +508,10 @@ export function createAccountsService(deps) {
 
     // 跟播配置库：关键词回复与场控文案，损坏也要如实提示（否则规则会「凭空消失」）。
     await replyStore.init();
+    if (replyStore.corrupt) {
+      await log(SYSTEM_ACCOUNT_ID, 'warn', 'reply_corrupt',
+        '跟播配置库文件损坏，已备份原文件并重置为空库：' + String(replyStore.corruptReason || 'JSON 解析失败'));
+    }
 
     const statsLoaded = await stats.load();
     if (loaded.corrupt) {

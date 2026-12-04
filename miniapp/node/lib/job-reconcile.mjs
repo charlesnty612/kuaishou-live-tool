@@ -216,6 +216,17 @@ export function planCollectionResume({ cursor = {}, platform = {}, plan = null }
       groupIdx: null,
     };
   }
+  if (Array.isArray(plan) && !next.length) {
+    return {
+      verdict: RESUME_VERDICT.EMPTY,
+      action: RESUME_ACTION.STOP,
+      note: '',
+      message: '恢复前对账：当前关键词库已清空，自动采集已停止（不再沿用旧游标搜索已删关键词）',
+      plan: [],
+      planIdx: 0,
+      groupIdx: 0,
+    };
+  }
   const usable = next.length ? next : saved;
   const savedIdx = Number.isSafeInteger(Number(cursor.planIdx)) ? Math.max(0, Number(cursor.planIdx)) : 0;
   const savedKeyword = saved.length ? String(saved[Math.min(savedIdx, saved.length - 1)].keyword || '') : '';
@@ -388,18 +399,21 @@ export function planRebatchResume({ cursor = {}, platform = {} } = {}) {
   // 1) 未尝试的上车项里剔掉「已经在车上」的（可能是未确认的写真的生效了）。
   const remainingAdd = remainingAddSaved.filter((id) => !onCar.has(id));
   const dropped = remainingAddSaved.length - remainingAdd.length;
-  // 2) 下车项按平台当前车序重建；固定区不参与（固定永不下车）。
+  // 2) 下车项按平台当前车序重建；固定区与本轮已上车新品不参与下车，且下车量不超剩余配额。
   const fixed = new Set(Array.isArray(cursor.fixedIds) ? cursor.fixedIds.map(Number) : []);
-  const evictable = ids.filter((id) => !fixed.has(id));
-  const pairs = Math.min(remainingAdd.length, evictable.length);
-  const plan = {
-    evict: evictable.slice(0, pairs),
-    add: remainingAdd.slice(0, pairs),
-  };
+  const alreadyAdded = new Set([
+    ...(Array.isArray(cursor.added) ? cursor.added : []),
+    ...savedAdd,
+  ].map(Number));
+  const evictable = ids.filter((id) => !fixed.has(id) && !alreadyAdded.has(id));
+  const evictQuota = Math.min(remainingEvictSaved.length, remainingAdd.length, evictable.length);
   const addOnly = !evictable.length && remainingAdd.length > 0
     ? { evict: [], add: remainingAdd }
     : null;
-  const finalPlan = addOnly || plan;
+  const finalPlan = addOnly || {
+    evict: evictable.slice(0, evictQuota),
+    add: remainingAdd.slice(0, remainingEvictSaved.length < remainingAdd.length ? remainingAdd.length : evictQuota),
+  };
   if (!finalPlan.add.length && !finalPlan.evict.length) {
     if (remainingEvictSaved.length && !ids.length) {
       return {
@@ -428,7 +442,9 @@ export function planRebatchResume({ cursor = {}, platform = {} } = {}) {
   // addOnly 分支 finalPlan.evict 为空、与 remainingEvictSaved 不等即判 changed。
   const evictChanged = finalPlan.evict.length !== remainingEvictSaved.length
     || finalPlan.evict.some((id, i) => id !== remainingEvictSaved[i]);
-  const changed = dropped > 0 || evictChanged;
+  const addChanged = finalPlan.add.length !== remainingAddSaved.length
+    || finalPlan.add.some((id, i) => id !== remainingAddSaved[i]);
+  const changed = dropped > 0 || evictChanged || addChanged;
   const note = changed
     ? '恢复前对账：车上集合已变，已按平台现状重建本批计划（剩余 ' + finalPlan.add.length + ' 对'
       + (dropped ? '，其中 ' + dropped + ' 件已在车上不再重复上车' : '') + '）'

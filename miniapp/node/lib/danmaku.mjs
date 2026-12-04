@@ -153,7 +153,8 @@ export function createDanmakuPoller({
       if (stopped) break;
       if (comments === null) {
         emitError('弹幕拉取失败：' + (lastErr || '未知错误'));
-        await processComments([], null);
+        const out = await processComments([], null);
+        if (out && out.shouldStop) break;
       } else {
         const out = await processComments(comments, null);
         if (out && out.newCount) emitLog('新增 ' + out.newCount + ' 条弹幕');

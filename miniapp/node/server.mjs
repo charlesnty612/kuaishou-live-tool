@@ -583,6 +583,7 @@ export async function start(context) {
       if (req.method === 'POST' && p === '/api/follow/replies/update') {
         const body = await readBody(req);
         const patch = {};
+        if (body.keyword !== undefined) patch.keyword = body.keyword;
         if (body.replyContent !== undefined) patch.replyContent = body.replyContent;
         if (body.enabled !== undefined) patch.enabled = body.enabled;
         const r = await services.follow.updateKeywordReply({ accountId: readAccountId(body), id: body.id, ...patch });
@@ -732,10 +733,8 @@ export async function start(context) {
 
   const delay = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
 
-  let disposed = false;
-  const dispose = async () => {
-    if (disposed) return;
-    disposed = true;
+  let disposePromise = null;
+  const dispose = () => (disposePromise ||= (async () => {
     try { services.accounts.cancelAuthorize(); } catch {}
     signal?.removeEventListener?.('abort', onAbort);
     const closed = new Promise((resolve) => server.close(() => resolve()));
@@ -747,7 +746,7 @@ export async function start(context) {
     await Promise.race([closed, delay(500)]);
     await services.lifecycle.dispose();
     log.info('miniapp.kuaishou.disposed');
-  };
+  })());
   const onAbort = () => { void dispose(); };
   signal?.addEventListener?.('abort', onAbort, { once: true });
   if (signal?.aborted) await dispose();
@@ -762,7 +761,7 @@ export function areaOverridesFromEnv(env = process.env) {
   if (!raw) return {};
   let u;
   try { u = new URL(raw); } catch { return {}; }
-  const local = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
+  const local = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]' || u.hostname === '::1';
   if (u.protocol !== 'http:' || !local) return {};
   return { zs: raw.replace(/\/+$/, '') };
 }
