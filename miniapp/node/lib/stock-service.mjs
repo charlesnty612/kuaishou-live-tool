@@ -54,7 +54,7 @@ const userStopPatch = (cursor) => ({
  */
 export async function runStockStep({
   client, cursor = {}, rows = [], deps = {}, sleep = defaultSleep, isStopped = () => false,
-  minSold = 0, pageSize = 20,
+  minSold = 0, pageSize = 20, maxRetries = 3,
 } = {}) {
   const applyShelf = typeof deps.applyShelf === 'function' ? deps.applyShelf : null;
   const markResult = typeof deps.markResult === 'function' ? deps.markResult : null;
@@ -104,14 +104,14 @@ export async function runStockStep({
   }
 
   // ---- 1) 积压优先：本地库「已入库未上架」的商品先消化一条 ----
-  const row = pickStockBacklogRow(rows, { exclude: next.tried, maxRetries: 3 });
+  const row = pickStockBacklogRow(rows, { exclude: next.tried, maxRetries });
   if (row) {
     const rel = String(row.relItemId || '').trim();
     const dist = String(row.distributeItemId || '').trim();
     next.tried.push(rel);
     if (!dist) {
       // 缺分销商品 ID：拿空串去请求等于把货架关系写错，直接记失败并移出队列。
-      const verdict = classifyBacklogOutcome({ state: 'failure', hasDistributeId: false, shelfFails: row.shelfFails });
+      const verdict = classifyBacklogOutcome({ state: 'failure', hasDistributeId: false, shelfFails: row.shelfFails, maxRetries });
       next.failed += 1;
       next.consecutiveFailures += 1;
       if (markResult) await markResult(rel, { state: 'failure', authRequired: false, detail: verdict.reason, fatal: true });
@@ -139,7 +139,7 @@ export async function runStockStep({
         commissionId: row.bestCommissionId || null, sellerName: row.seller || '',
       });
     } catch (e) {
-      // 异常不等于平台拒绝：这一次什么都没确认，不计失败次数，下一拍再试。
+      next.tried = next.tried.filter((x) => x !== rel);
       return finish({
         action: 'error', phase: next.phase, stop: false, waitMs: idleBackoffMs({ idleRounds: next.idleRounds, baseMs: cfg.intervalMs }),
         lastStep: STOCK_STEP.ERROR, lastDetail: String(e?.message || e),
@@ -155,6 +155,7 @@ export async function runStockStep({
       authRequired: Boolean(out && out.authRequired),
       hasDistributeId: true,
       shelfFails: row.shelfFails,
+      maxRetries,
     });
     if (markResult) {
       await markResult(rel, {
@@ -200,9 +201,9 @@ export async function runStockStep({
       });
     }
     if (next.pageNo >= cfg.maxPages) {
+      const reachedPage = next.pageNo;
       next.pageNoNew += 1;
       next.idleRounds += 1;
-      // 上限退避后必须能从第 1 页重搜，否则 pageNo 永远卡在上限 -> 每拍直接 idle。
       next.pageNo = 0;
       next.pcursor = 0;
       next.pageExhausted = false;
@@ -210,7 +211,7 @@ export async function runStockStep({
       return finish({
         action: 'idle', phase: next.phase, stop: false, waitMs: wait,
         lastStep: STOCK_STEP.EMPTY,
-        lastDetail: '关键词「' + next.keyword + '」翻到第 ' + next.pageNo + ' 页（上限 ' + cfg.maxPages + '）仍没有可上架的新品',
+        lastDetail: '关键词「' + next.keyword + '」翻到第 ' + reachedPage + ' 页（上限 ' + cfg.maxPages + '）仍没有可上架的新品',
         message: '关键词「' + next.keyword + '」已翻到页数上限仍没有可上架的新品，' + Math.round(wait / 1000) + ' 秒后重搜（连续空转 ' + next.idleRounds + ' 次）',
       });
     }
@@ -292,6 +293,9 @@ export async function runStockStep({
       commissionId: picked.bestCommissionId || null, sellerName: picked.seller || '',
     });
   } catch (e) {
+    next.tried = next.tried.filter((x) => x !== rel);
+    next.seen = next.seen.filter((x) => x !== rel);
+    next.pageItems = [picked, ...next.pageItems];
     return finish({
       action: 'error', phase: next.phase, stop: false, waitMs: cfg.intervalMs,
       lastStep: STOCK_STEP.ERROR, lastDetail: String(e?.message || e),
