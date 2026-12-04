@@ -81,7 +81,11 @@ export function redactSensitiveValues(text) {
     .replace(AUTH_SCHEME_RE, (m, prefix) => prefix + REDACTED_VALUE)
     .replace(BARE_RE, (m, key) => key + '=' + REDACTED_VALUE)
     .replace(PRIMITIVE_RE, (m, quote, key, sep) => quote + key + quote + sep + '"' + REDACTED_VALUE + '"')
-    .replace(COLON_BARE_RE, (m, key, sep, value) => key + sep + (value === REDACTED_VALUE ? value : REDACTED_VALUE));
+    .replace(COLON_BARE_RE, (m, key, sep, value) => (
+      key.toLowerCase() === 'authorization' && /^(?:Bearer|Basic|Token)$/i.test(value)
+        ? m
+        : key + sep + (value === REDACTED_VALUE ? value : REDACTED_VALUE)
+    ));
 }
 
 /** 日志/导出文本的统一入口：先脱账号名，再脱凭据值。 */

@@ -10,6 +10,8 @@ import { classifyCallError, applyShelfOne } from '../miniapp/node/lib/shelf-serv
 import { SHELF_STATE } from '../miniapp/node/lib/shelf.mjs';
 import { areaOverridesFromEnv } from '../miniapp/node/server.mjs';
 import { ERROR_CODES } from '../miniapp/node/lib/ks-errors.mjs';
+import { JobLedger } from '../miniapp/node/lib/job-ledger.mjs';
+import { JOB_KINDS, JOB_STATUS } from '../miniapp/node/lib/jobs.mjs';
 
 test('R2-P1-2 cookie-import 接受字符串负号 "-1" 会话 cookie，不误判过期', () => {
   const json = JSON.stringify([
@@ -24,8 +26,9 @@ test('R2-P1-2 cookie-import 接受字符串负号 "-1" 会话 cookie，不误判
 });
 
 test('R2-P1-3 & P1-4 privacy 脱敏覆盖冒号非引号/转义引号，且 maskAccountLabel 幂等', () => {
-  const s1 = redactForLog('authorization: Bearer secret_token_123');
+  const s1 = redactForLog('Authorization: Bearer secret_token_123');
   assert(!s1.includes('secret_token_123'), 'Bearer 凭据必须脱敏：' + s1);
+  equal(s1, 'Authorization: Bearer <redacted>', '应保留 Bearer 认证类型，不二次脱敏');
   const s2 = redactForLog('passToken: raw_secret_456');
   assert(!s2.includes('raw_secret_456'), '冒号分隔非引号凭据必须脱敏：' + s2);
   const s3 = redactForLog('{"cookie":"a=\\"1\\"; other=secret_789"}');
@@ -109,6 +112,30 @@ await testAsync('R2-P2-6 BAD_REQUEST 归类为明确失败且缺 distributeItemI
 test('R2-P2-1 areaOverridesFromEnv 支持 IPv6 [::1] 本地地址', () => {
   const out = areaOverridesFromEnv({ KUAISHOU_LIVE_TOOL_API_BASE_ZS: 'http://[::1]:18080/' });
   equal(out.zs, 'http://[::1]:18080', '应允许 IPv6 回环地址');
+});
+
+await testAsync('R2-PR-1 JobLedger.#save 并发保存：A 慢失败不得回滚覆盖 B 的成功写入', async () => {
+  let rejectA;
+  let calls = 0;
+  const store = {
+    async load() { return { records: [], torn: 0, lines: 0, missing: true }; },
+    async put(rec) {
+      calls += 1;
+      if (calls === 1) return new Promise((_, rej) => { rejectA = rej; });
+      return rec;
+    },
+    async compact() {},
+  };
+  const ledger = new JobLedger({ store });
+  const pA = ledger.upsert({ kind: JOB_KINDS.rotation.kind, accountId: 'acc1', status: JOB_STATUS.RUNNING, message: 'A' });
+  const pB = ledger.upsert({ kind: JOB_KINDS.rotation.kind, accountId: 'acc1', status: JOB_STATUS.PAUSED, message: 'B' });
+  await pB;
+  rejectA(new Error('disk full'));
+  let failed = false;
+  try { await pA; } catch { failed = true; }
+  equal(failed, true, 'A 应正常抛出写失败');
+  const cur = ledger.get(JOB_KINDS.rotation.kind, 'acc1');
+  assert(cur && cur.message === 'B' && cur.status === JOB_STATUS.PAUSED, 'B 的成功写入不得被 A 的回滚冲掉');
 });
 
 summary();

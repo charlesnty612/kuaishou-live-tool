@@ -114,10 +114,12 @@ export class JobLedger {
     try {
       return await this.store.put(record);
     } catch (e) {
-      if (prev) this.records.set(key, prev);
-      else this.records.delete(key);
-      if (this.onChange && shownChanged(record, prev)) {
-        try { this.onChange(); } catch { /* ignore */ }
+      if (this.records.get(key) === record) {
+        if (prev) this.records.set(key, prev);
+        else this.records.delete(key);
+        if (this.onChange && shownChanged(record, prev)) {
+          try { this.onChange(); } catch { /* ignore */ }
+        }
       }
       throw e;
     }
