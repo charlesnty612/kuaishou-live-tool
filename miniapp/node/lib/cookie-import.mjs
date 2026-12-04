@@ -22,7 +22,7 @@ function expiryMs(value) {
   if (value === undefined || value === null || value === '') return null;
   const raw = typeof value === 'string' ? value.trim() : value;
   if (raw === '') return null;
-  const n = typeof raw === 'number' ? raw : (/^\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN);
+  const n = typeof raw === 'number' ? raw : (/^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN);
   if (Number.isFinite(n)) return n <= 0 ? null : (n > 1e12 ? n : n * 1000);
   const t = typeof raw === 'string' ? Date.parse(raw) : NaN;
   return Number.isFinite(t) ? t : null;

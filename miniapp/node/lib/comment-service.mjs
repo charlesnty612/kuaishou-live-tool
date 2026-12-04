@@ -113,7 +113,7 @@ export function createCommentSender({
   return {
     send(args) { return enqueue((isCancelled) => perform(args, isCancelled), args && args.abortSignal); },
     /** 供测试/重置：清空节流时钟（例如账号换场）。 */
-    reset() { lastTs = 0; },
+    reset() { lastTs = 0; rateLimitUntil = 0; },
     get lastTs() { return lastTs; },
   };
 }

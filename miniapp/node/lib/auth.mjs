@@ -104,6 +104,7 @@ export class Authorizer {
   cancel() {
     if (!this.running) return false;
     this.running.cancelled = true;
+    if (typeof this.running.wake === 'function') { try { this.running.wake(); } catch {} }
     return true;
   }
 
@@ -145,6 +146,7 @@ export class Authorizer {
     let context = null;
     try {
       await this.#sweepStaleDirs();
+      if (sessionToken.cancelled) return fail(new AppError('AUTH_CANCELLED', '扫码授权已取消'));
       const attemptDir = this.#newAttemptDir();
       sessionToken.attemptDir = attemptDir;
       const launcher = typeof this.launcherFactory === 'function' ? this.launcherFactory() : null;
@@ -159,6 +161,7 @@ export class Authorizer {
         return fail(new AppError('BROWSER_LAUNCH_FAILED',
           '浏览器启动失败：' + (e?.message || String(e)) + '。请关闭占用中的浏览器窗口后重试。'));
       }
+      if (sessionToken.cancelled) return fail(new AppError('AUTH_CANCELLED', '扫码授权已取消'));
       this.emit('auth', { phase: 'waiting_scan', required: MIN_LOGIN_COOKIE_HITS, hits: 0 });
 
       const deadline = sessionToken.startedAt + this.timeoutMs;
@@ -188,7 +191,12 @@ export class Authorizer {
             + '（当前命中 ' + last.hits + '/' + MIN_LOGIN_COOKIE_HITS + ' 个关键 cookie）。'
             + '请在弹出的浏览器窗口完成扫码登录后重试。'));
         }
-        await this.sleep(this.pollMs);
+        await new Promise((resolve) => {
+          let settled = false;
+          const done = () => { if (!settled) { settled = true; sessionToken.wake = null; resolve(); } };
+          sessionToken.wake = done;
+          Promise.resolve(this.sleep(this.pollMs)).finally(done);
+        });
       }
     } finally {
       if (sessionToken.attemptDir) await this.#cleanup(sessionToken.attemptDir, context);
