@@ -15,7 +15,7 @@ import {
 const SHOWN_FIELDS = ['status', 'pauseReason', 'message'];
 
 const shownChanged = (prev, next) => {
-  if (!prev) return true;
+  if (!prev || !next) return prev !== next;
   return SHOWN_FIELDS.some((k) => String(prev[k] ?? '') !== String(next[k] ?? ''));
 };
 

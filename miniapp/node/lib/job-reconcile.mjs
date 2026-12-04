@@ -401,7 +401,10 @@ export function planRebatchResume({ cursor = {}, platform = {} } = {}) {
   const dropped = remainingAddSaved.length - remainingAdd.length;
   // 2) 下车项按平台当前车序重建；固定区与本轮已上车新品不参与下车，且下车量不超剩余配额。
   const fixed = new Set(Array.isArray(cursor.fixedIds) ? cursor.fixedIds.map(Number) : []);
-  const alreadyAdded = new Set(Array.isArray(cursor.added) ? cursor.added.map(Number) : []);
+  const alreadyAdded = new Set([
+    ...(Array.isArray(cursor.added) ? cursor.added : []),
+    ...savedAdd,
+  ].map(Number));
   const evictable = ids.filter((id) => !fixed.has(id) && !alreadyAdded.has(id));
   const evictQuota = Math.min(remainingEvictSaved.length, remainingAdd.length, evictable.length);
   const addOnly = !evictable.length && remainingAdd.length > 0

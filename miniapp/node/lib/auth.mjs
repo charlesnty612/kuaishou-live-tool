@@ -176,6 +176,7 @@ export class Authorizer {
         } catch (e) {
           return fail(new AppError('BROWSER_LAUNCH_FAILED', '读取浏览器登录态失败：' + (e?.message || String(e))));
         }
+        if (sessionToken.cancelled) return fail(new AppError('AUTH_CANCELLED', '扫码授权已取消'));
         last = loginCookieHits(cookies);
         sessionToken.hits = last.hits;
         sessionToken.phase = 'waiting_scan';
@@ -193,9 +194,20 @@ export class Authorizer {
         }
         await new Promise((resolve) => {
           let settled = false;
-          const done = () => { if (!settled) { settled = true; sessionToken.wake = null; resolve(); } };
+          let timer = null;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            sessionToken.wake = null;
+            resolve();
+          };
           sessionToken.wake = done;
-          Promise.resolve(this.sleep(this.pollMs)).finally(done);
+          if (this.sleep === sleepDefault) {
+            timer = setTimeout(done, this.pollMs);
+          } else {
+            Promise.resolve(this.sleep(this.pollMs)).then(done, done);
+          }
         });
       }
     } finally {

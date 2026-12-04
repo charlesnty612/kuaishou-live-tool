@@ -6,12 +6,13 @@ async function addSelectedToLocal() {
   state.busy = true;
   $('btn-cat-add').disabled = true;
   try {
-    const data = await api('/api/catalog/add-local', { method: 'POST', body: { accountId: catalog.account, ids } });
+    const data = await api('/api/catalog/add-local', { method: 'POST', body: { accountId: reqAccount, ids } });
     const parts = ['已加入本地库 ' + data.added + ' 件'];
     if (data.skipped.length) parts.push('已在库跳过 ' + data.skipped.length + ' 件');
     if (data.zeroSales.length) parts.push('月销量为 0 跳过 ' + data.zeroSales.length + ' 件');
     if (data.missing.length) parts.push('不在本次结果中 ' + data.missing.length + ' 件');
     toast(parts.join('；'), data.added ? 'ok' : '');
+    if (reqAccount !== catalog.account) return;
     catalog.picked.clear();
     $('cat-select-all').checked = false;
     catalog.view = data.catalog;
@@ -56,17 +57,19 @@ async function importText(target) {
   $('import-status').textContent = '正在逐条验证（每条都要问一次平台，请稍候）…';
   try {
     const data = await api('/api/catalog/import', {
-      method: 'POST', body: { accountId: catalog.account, text, target },
+      method: 'POST', body: { accountId: reqAccount, text, target },
     });
+    if (reqAccount !== catalog.account) return;
     if (data.stopped) { $('import-status').textContent = data.message || '已停止'; return; }
     $('import-status').textContent = data.summary;
     renderImportResult(data);
-    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
+    catalog.view = data.catalog;
+    renderCatalog();
     if (target === 'fixed' && data.full && data.full.length) {
       toast('固定区已满：' + data.full.length + ' 个未能写入，请先删除一些再导入', 'bad');
     }
   } catch (e) {
-    $('import-status').textContent = '';
+    if (reqAccount === catalog.account) $('import-status').textContent = '';
     toast(e.message, 'bad');
   } finally {
     state.busy = false;
@@ -84,14 +87,16 @@ async function addFixedOne() {
   $('btn-fixed-add').disabled = true;
   $('btn-fixed-add').textContent = '验证中…';
   try {
-    const data = await api('/api/catalog/fixed/add', { method: 'POST', body: { accountId: catalog.account, relItemId: rid } });
+    const data = await api('/api/catalog/fixed/add', { method: 'POST', body: { accountId: reqAccount, relItemId: rid } });
     // P1-36：服务端「已停止」分支只回 { stopped, message }，没有 catalog。先判中止并提前返回：
     // 既不把整块商品库清空，也不清掉用户刚输入的 ID（下次重试还要用）。
     if (data.stopped) { toast(data.message || '已中止'); return; }
-    $('fixed-id').value = '';
     toast(data.message, data.added ? 'ok' : '');
+    if (reqAccount !== catalog.account) return;
+    $('fixed-id').value = '';
     // 任何 ok 但缺 catalog 的形态都不许把现有视图抹成 undefined。
-    if (reqAccount === catalog.account) { if (data.catalog) catalog.view = data.catalog; renderCatalog(); }
+    if (data.catalog) catalog.view = data.catalog;
+    renderCatalog();
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -109,10 +114,12 @@ async function deleteFixedSelected() {
   if (!window.confirm('从固定区删除 ' + ids.length + ' 个商品？\n\n只影响本机固定清单，不会改动线上小黄车。')) return;
   state.busy = true;
   try {
-    const data = await api('/api/catalog/fixed/delete', { method: 'POST', body: { accountId: catalog.account, ids } });
+    const data = await api('/api/catalog/fixed/delete', { method: 'POST', body: { accountId: reqAccount, ids } });
     toast('已从固定区删除 ' + data.removed + ' 个');
+    if (reqAccount !== catalog.account) return;
     catalog.fixedPicked.clear();
-    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
+    catalog.view = data.catalog;
+    renderCatalog();
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -131,11 +138,13 @@ async function deleteLocalSelected() {
   state.busy = true;
   try {
     const data = await api('/api/catalog/local/delete', {
-      method: 'POST', body: { accountId: catalog.account, ids: rows.map((r) => r.relItemId) },
+      method: 'POST', body: { accountId: reqAccount, ids: rows.map((r) => r.relItemId) },
     });
     toast('已删除 ' + data.removed + ' 件');
+    if (reqAccount !== catalog.account) return;
     catalog.localPicked.clear();
-    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
+    catalog.view = data.catalog;
+    renderCatalog();
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -154,11 +163,13 @@ async function clearLocal() {
   state.busy = true;
   try {
     const data = await api('/api/catalog/local/clear', {
-      method: 'POST', body: { accountId: catalog.account, confirm: true },
+      method: 'POST', body: { accountId: reqAccount, confirm: true },
     });
     toast('已清空本地库 ' + data.removed + ' 件', 'ok');
+    if (reqAccount !== catalog.account) return;
     catalog.localPicked.clear();
-    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
+    catalog.view = data.catalog;
+    renderCatalog();
     await loadCatalog();
   } catch (e) {
     toast(e.message, 'bad');
@@ -175,8 +186,9 @@ async function retryAuth() {
   state.busy = true;
   try {
     const data = await api('/api/catalog/retry-auth', {
-      method: 'POST', body: { accountId: catalog.account, ids: picked.map((r) => r.relItemId) },
+      method: 'POST', body: { accountId: reqAccount, ids: picked.map((r) => r.relItemId) },
     });
+    if (reqAccount !== catalog.account) return;
     catalog.view = data.catalog;
     catalog.localPicked.clear();
     renderCatalog();
@@ -198,9 +210,10 @@ async function markAuth() {
   state.busy = true;
   try {
     const data = await api('/api/catalog/mark-auth', {
-      method: 'POST', body: { accountId: catalog.account, ids: picked.map((r) => r.relItemId) },
+      method: 'POST', body: { accountId: reqAccount, ids: picked.map((r) => r.relItemId) },
     });
     toast(data.message, 'ok');
+    if (reqAccount !== catalog.account) return;
     catalog.view = data.catalog;
     catalog.localPicked.clear();
     renderCatalog();

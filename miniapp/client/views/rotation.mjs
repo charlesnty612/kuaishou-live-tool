@@ -199,9 +199,11 @@ async function rotationAction(path, okText, confirmText) {
     void loadState(); // SSE 不可用时的兜底：任务卡片也能追平
   } catch (e) {
     toast(e.message, 'bad');
-    const note = $('rot-note');
-    note.textContent = e.message;
-    note.classList.remove('hidden');
+    if (reqAccount === liveAccount()) {
+      const note = $('rot-note');
+      note.textContent = e.message;
+      note.classList.remove('hidden');
+    }
   } finally {
     state.busy = false;
     renderRotation();

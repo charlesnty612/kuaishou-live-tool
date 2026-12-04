@@ -201,6 +201,12 @@ export function createStockService(deps) {
     const pending = backlogBuckets(rows, { maxRetries: backlogMaxRetries }).pending;
     const kw = svc_stockKeywordOf(id, keyword === undefined ? (cursor && cursor.keyword) : keyword);
 
+    const stateChanged = () => {
+      const curAfter = stockEntry(id);
+      const curJobAfter = jobView(JOB_KINDS.stock.kind, id);
+      return curAfter !== entry || curAfter?.status === COLLECTION_STATUS.STOPPED || curAfter?.status === COLLECTION_STATUS.RUNNING || curJobAfter?.status === JOB_STATUS.STOPPED;
+    };
+
     let decision;
     try {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });
@@ -215,12 +221,16 @@ export function createStockService(deps) {
         },
       });
     } catch (e) {
+      if (stateChanged()) return fail(new AppError('JOB_STATE_CHANGED', '备货状态已变化，本次恢复已取消'));
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
       await jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await log(id, 'warn', 'stock_resume_reconcile_error', message);
       return fail(new AppError('RECONCILE_BLOCKED', message));
+    }
+    if (stateChanged()) {
+      return fail(new AppError('JOB_STATE_CHANGED', '备货状态已变化，本次恢复已取消'));
     }
     if (decision.action === RESUME_ACTION.BLOCK) {
       await jobsRuntime.pause(JOB_KINDS.stock.kind, id, {
@@ -229,11 +239,6 @@ export function createStockService(deps) {
       await log(id, 'warn', 'stock_resume_blocked', decision.message, { verdict: decision.verdict });
       emit('stock', { accountId: id, view: svc_stockView(id) });
       return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
-    }
-    const curAfter = stockEntry(id);
-    const curJobAfter = jobView(JOB_KINDS.stock.kind, id);
-    if (curAfter !== entry || curAfter?.status === COLLECTION_STATUS.STOPPED || curAfter?.status === COLLECTION_STATUS.RUNNING || curJobAfter?.status === JOB_STATUS.STOPPED) {
-      return fail(new AppError('JOB_STATE_CHANGED', '备货状态已变化，本次恢复已取消'));
     }
     if (decision.action === RESUME_ACTION.STOP) {
       await applyResumeStop(entry, id, decision, { jobs, jobsRuntime, log, emit, kind: JOB_KINDS.stock.kind, channel: 'stock', view: svc_stockView, logKind: 'stock_resume_stopped', stoppedStatus: COLLECTION_STATUS.STOPPED });

@@ -150,7 +150,17 @@ export class BackendOpener {
   /** 关闭所有由本模块打开的浏览器窗口。dispose 要求 2 秒内完成，故并发关闭。 */
   async dispose() {
     this.disposed = true;
-    await Promise.allSettled([...this.opening.values()]);
+    if (this.opening.size) {
+      let timer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled([...this.opening.values()]),
+          new Promise((r) => { timer = setTimeout(r, 1500); timer?.unref?.(); }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    }
     const entries = [...this.contexts.values()];
     this.contexts.clear();
     await Promise.all(entries.map(async (entry) => {

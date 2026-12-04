@@ -19,7 +19,8 @@ export function buildAccountsSnapshot({
     running: locks.snapshot().map((r) => ({ ...r, account: maskAccountLabel(r.accountId) })),
     tasks: (() => {
       const active = state.tasks.filter((t) => t && t.status === 'running');
-      const rest = state.tasks.filter((t) => !t || t.status !== 'running').slice(-Math.max(0, 12 - active.length));
+      const keep = Math.max(0, 12 - active.length);
+      const rest = keep > 0 ? state.tasks.filter((t) => !t || t.status !== 'running').slice(-keep) : [];
       return [...rest, ...active].reverse();
     })(),
     auth: authorizer.status(),

@@ -236,6 +236,12 @@ export function createCollectionService(deps) {
       : { preset: cursor?.preset || PRESET.OFF, hours: cursor?.hours === undefined ? collectionHours : cursor.hours };
     const plan = svc_collectionPlan(id, collectionStore.listKeywords(id), meta.preset, meta.hours);
 
+    const stateChanged = () => {
+      const curAfter = collectionEntry(id);
+      const curJobAfter = jobView(JOB_KINDS.collection.kind, id);
+      return curAfter !== entry || curAfter?.run?.status === COLLECTION_STATUS.STOPPED || curAfter?.run?.status === COLLECTION_STATUS.RUNNING || curJobAfter?.status === JOB_STATUS.STOPPED;
+    };
+
     let decision;
     try {
       const client = clientFactory({ accountId: id, cookies, signal: undefined });
@@ -247,6 +253,7 @@ export function createCollectionService(deps) {
       };
       decision = planCollectionResume({ cursor: cursor || {}, platform: probe, plan });
     } catch (e) {
+      if (stateChanged()) return fail(new AppError('JOB_STATE_CHANGED', '采集状态已变化，本次恢复已取消'));
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
       await jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
@@ -255,6 +262,9 @@ export function createCollectionService(deps) {
       return fail(new AppError('RECONCILE_BLOCKED', message));
     }
 
+    if (stateChanged()) {
+      return fail(new AppError('JOB_STATE_CHANGED', '采集状态已变化，本次恢复已取消'));
+    }
     if (decision.action === RESUME_ACTION.BLOCK) {
       await jobsRuntime.pause(JOB_KINDS.collection.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message: decision.message, cursor: cursor || {},
@@ -262,11 +272,6 @@ export function createCollectionService(deps) {
       await log(id, 'warn', 'collection_resume_blocked', decision.message, { verdict: decision.verdict });
       emit('collection', { accountId: id, view: svc_collectionView(id) });
       return fail(new AppError('RECONCILE_BLOCKED', decision.message, { verdict: decision.verdict }));
-    }
-    const curAfter = collectionEntry(id);
-    const curJobAfter = jobView(JOB_KINDS.collection.kind, id);
-    if (curAfter !== entry || curAfter?.run?.status === COLLECTION_STATUS.STOPPED || curAfter?.run?.status === COLLECTION_STATUS.RUNNING || curJobAfter?.status === JOB_STATUS.STOPPED) {
-      return fail(new AppError('JOB_STATE_CHANGED', '采集状态已变化，本次恢复已取消'));
     }
     if (decision.action === RESUME_ACTION.STOP) {
       if (entry) {

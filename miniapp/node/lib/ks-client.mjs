@@ -64,12 +64,16 @@ export class KsClient {
       });
     }
     return new Promise((resolve) => {
-      const onAbort = () => resolve();
-      signal.addEventListener('abort', onAbort, { once: true });
-      Promise.resolve(this.sleep(ms)).finally(() => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
         signal.removeEventListener('abort', onAbort);
         resolve();
-      });
+      };
+      const onAbort = () => finish();
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(this.sleep(ms)).then(finish, finish);
     });
   }
 

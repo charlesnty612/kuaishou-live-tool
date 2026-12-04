@@ -230,6 +230,12 @@ export function createRebatchService(deps) {
       return fail(new AppError('NO_COOKIES', '该账号本机没有登录态，请先扫码授权'));
     }
 
+    const stateChanged = () => {
+      const c = rebatchEntry(id);
+      const j = jobView(JOB_KINDS.rebatch.kind, id);
+      return c !== entry || Boolean(c?.done) || Boolean(c && !c.paused) || j?.status === JOB_STATUS.STOPPED;
+    };
+
     let decision;
     let client;
     let currentFixed = []; // P1-11：实时固定区，对账与落盘共用
@@ -250,12 +256,17 @@ export function createRebatchService(deps) {
         },
       });
     } catch (e) {
+      if (stateChanged()) return fail(new AppError('JOB_STATE_CHANGED', '换车状态已变化，本次恢复已取消'));
       const message = '恢复前对账失败，未做任何写入：' + String(e?.message || e);
       await jobsRuntime.pause(JOB_KINDS.rebatch.kind, id, {
         reason: JOB_PAUSE_REASON.RECONCILE, message, cursor: cursor || {},
       });
       await log(id, 'warn', 'rebatch_resume_reconcile_error', message);
       return fail(new AppError('RECONCILE_BLOCKED', message));
+    }
+
+    if (stateChanged()) {
+      return fail(new AppError('JOB_STATE_CHANGED', '换车状态已变化，本次恢复已取消'));
     }
 
     if (decision.action === RESUME_ACTION.BLOCK) {
@@ -269,12 +280,11 @@ export function createRebatchService(deps) {
     if (decision.action === RESUME_ACTION.STOP) {
       if (entry) {
         entry.done = true;
+        entry.paused = false;
+        entry.stopRequested = true;
         entry.message = decision.message;
         jobsRuntime.clear(entry);
-        if (!entry.released) {
-          jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: decision.message });
-          entry.released = true;
-        }
+        pauseRelease(entry, { jobsRuntime, id, status: 'done', error: decision.message });
       }
       await jobs.stop(JOB_KINDS.rebatch.kind, id, { message: decision.message });
       await log(id, 'warn', 'rebatch_resume_stopped', decision.message, { verdict: decision.verdict });
