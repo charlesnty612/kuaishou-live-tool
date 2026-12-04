@@ -181,20 +181,15 @@ await testAsync('P2-12 本地筛选后：取消全选并刷新选中统计', asy
   env.fire('btn-cat-refine', 'click');
   await flush(24);
   equal(env.el('cat-select-all').checked, false, '筛选后全选框必须取消');
-  // 裁决要求精调后清空列表，故 #cat-tip 会随空列表清空；这里断言「列表确实清了」。
-  equal(env.probe.catalog.results.length, 0, '筛选后旧结果必须清空：' + JSON.stringify(env.probe.catalog.results));
+  equal(env.probe.catalog.results.length, 1, '筛选后应展示服务端返回的筛选结果');
+  equal(env.probe.catalog.results[0].relItemId, '1', '应保留筛选后的商品');
 });
 
-await testAsync('P2-12 精调后：清空列表、游标归零、hasMore 复位，加载更多按新条件从第 1 页取', async () => {
-  const searches = [];
+await testAsync('P2-12/R2-P0-9 精调后：展示筛选结果、游标归零、禁用加载更多并清空旧搜索条件', async () => {
   const env = createClientEnv({
-    route: (url, init) => {
+    route: (url) => {
       if (url.startsWith('/api/catalog/refine')) {
         return { ok: true, data: { items: [{ relItemId: '1', title: '商品1' }], shown: 1, total: 3 } };
-      }
-      if (url.startsWith('/api/catalog/search')) {
-        searches.push(JSON.parse(init.body || '{}'));
-        return { ok: true, data: { items: [{ relItemId: '7', title: '商品7' }], hasMore: false, nextCursor: 9 } };
       }
       if (url.startsWith('/api/catalog?account=')) return { ok: true, data: { fixed: [], local: [] } };
       return { ok: true, data: {} };
@@ -206,21 +201,18 @@ await testAsync('P2-12 精调后：清空列表、游标归零、hasMore 复位�
   env.probe.catalog.results = [{ relItemId: '9', title: '旧结果' }];
   env.probe.catalog.picked.add('9');
   env.probe.catalog.cursor = 5;
-  env.probe.catalog.hasMore = false;
-  env.el('btn-cat-more').disabled = true;
+  env.probe.catalog.hasMore = true;
+  env.probe.catalog.params = { keyword: '旧词' };
+  env.el('btn-cat-more').disabled = false;
   env.el('cat-keyword').value = '口红';
 
   env.fire('btn-cat-refine', 'click');
   await flush(24);
-  equal(env.probe.catalog.results.length, 0, '精调后当前列表必须清空');
+  equal(env.probe.catalog.results.length, 1, '精调后应保留筛选结果');
   equal(env.probe.catalog.cursor, 0, '游标必须归零（旧游标已失效）');
-  equal(env.probe.catalog.hasMore, true, 'hasMore 必须置真，允许重新取第一页');
-  equal(env.el('btn-cat-more').disabled, false, '「加载更多」按钮必须恢复可用');
-
-  env.fire('btn-cat-more', 'click');
-  await flush(40);
-  equal(searches.length, 1, '应发起一次「加载更多」');
-  equal(searches[0].pcursor, 0, '「加载更多」不得携带旧 pcursor');
+  equal(env.probe.catalog.hasMore, false, '本地筛选后禁用翻旧游标');
+  equal(env.probe.catalog.params, null, '旧搜索条件必须清空');
+  equal(env.el('btn-cat-more').disabled, true, '「加载更多」按钮必须禁用');
 });
 
 summary();
