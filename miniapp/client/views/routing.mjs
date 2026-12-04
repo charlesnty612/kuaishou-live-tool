@@ -19,6 +19,7 @@ function render(data) {
   renderCollection(data);
   renderCatalogAccounts(data);
   buildCatalogControls();
+  syncStatusBar(data);
 }
 
 async function loadState() {
@@ -196,11 +197,13 @@ function handleEventMessage(ev) {
         }));
     }
     renderRunning(state.data || { running: [] });
+    syncStatusBar(state.data || {});
   }
   if (msg.type === 'jobs' && Array.isArray(msg.payload)) {
     // 长驻任务台账变了：只重画任务区，不整页重拉（会把输入框刷掉）。
     if (state.data) state.data.jobs = msg.payload;
     renderJobs(state.data || { jobs: msg.payload });
+    syncStatusBar(state.data || {});
   }
   if (msg.type === 'accounts') void loadState();
 }

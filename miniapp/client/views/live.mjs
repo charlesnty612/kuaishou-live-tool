@@ -49,6 +49,7 @@ function renderLiveAccounts(data) {
   const keep = accounts.some((a) => a.id === prev) ? prev : (accounts[0] ? accounts[0].id : '');
   sel.value = keep;
   live.account = keep;
+  syncCrossPageUi();
 }
 
 function renderLive(data) {
@@ -71,6 +72,7 @@ function renderLive(data) {
   } else {
     $('live-note').classList.add('hidden');
   }
+  syncCrossPageUi();
 }
 
 function renderShelfRows() {

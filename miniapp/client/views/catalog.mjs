@@ -4,20 +4,27 @@
 
 function renderCatalogAccounts(data) {
   const sel = $('cat-account');
+  const localSel = $('local-account');
   const accounts = data.accounts || [];
   const prev = catalog.account || sel.value || '';
   if (!accounts.length) {
-    sel.innerHTML = '<option value="">（先扫码添加账号）</option>';
+    const emptyOpt = '<option value="">（先扫码添加账号）</option>';
+    sel.innerHTML = emptyOpt;
     sel.value = '';
+    if (localSel) { localSel.innerHTML = emptyOpt; localSel.value = ''; }
     catalog.account = '';
+    syncCrossPageUi();
     return;
   }
-  sel.innerHTML = accounts.map((a) => '<option value="' + escapeHtml(a.id) + '">'
+  const opts = accounts.map((a) => '<option value="' + escapeHtml(a.id) + '">'
     + escapeHtml(a.nickname || a.label) + (a.status === 'online' ? '' : '（' + escapeHtml(STATUS_TEXT[a.status] || a.status) + '）')
     + '</option>').join('');
+  sel.innerHTML = opts;
   const pick = accounts.some((a) => a.id === prev) ? prev : accounts[0].id;
   sel.value = pick;
+  if (localSel) { localSel.innerHTML = opts; localSel.value = pick; }
   catalog.account = pick;
+  syncCrossPageUi();
 }
 
 const shelfOf = (row) => (Number(row.authBlocked) > 0 ? 'auth' : (Number(row.shelvedAt) > 0 ? 'on' : 'pending'));
@@ -160,6 +167,25 @@ function syncRetryButton() {
     ? '把选中的 ' + authCount + ' 个「待手动授权」商品放回待上架队列（不会上架）'
     : '先勾选「待手动授权」的商品行';
   $('btn-local-del').disabled = picked.length === 0;
+  syncCrossPageUi();
+}
+
+function switchCatalogAccount(nextAccount) {
+  catalog.account = nextAccount;
+  if ($('cat-account')) $('cat-account').value = nextAccount;
+  if ($('local-account')) $('local-account').value = nextAccount;
+  catalog.picked.clear();
+  catalog.localPicked.clear();
+  catalog.fixedPicked.clear();
+  catalog.params = null;
+  catalog.results = [];
+  catalog.searchedKeyword = '';
+  $('cat-status').textContent = '';
+  $('cat-keyword').value = '';
+  $('cat-tip').textContent = '';
+  resetCatalogSwitch();
+  syncCrossPageUi();
+  void loadCatalog();
 }
 
 function renderCatalog() {

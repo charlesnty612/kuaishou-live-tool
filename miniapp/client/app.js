@@ -33,20 +33,8 @@ function bind() {
   });
 
   // 选品
-  $('cat-account').addEventListener('change', () => {
-    catalog.account = $('cat-account').value;
-    catalog.picked.clear();
-    catalog.localPicked.clear();
-    catalog.fixedPicked.clear();
-    catalog.params = null;
-    catalog.results = [];
-    catalog.searchedKeyword = '';
-    $('cat-status').textContent = '';
-    $('cat-keyword').value = '';
-    $('cat-tip').textContent = '';
-    resetCatalogSwitch();
-    void loadCatalog();
-  });
+  $('cat-account').addEventListener('change', () => { switchCatalogAccount($('cat-account').value); });
+  $('local-account').addEventListener('change', () => { switchCatalogAccount($('local-account').value); });
   $('btn-cat-search').addEventListener('click', () => { void doSearch({}); });
   $('btn-cat-more').addEventListener('click', () => { void doSearch({ more: true }); });
   $('btn-cat-refine').addEventListener('click', () => { void doRefine(); });
@@ -147,6 +135,7 @@ function bind() {
   });
 
   bindFollow();
+  bindNav();
 
   window.addEventListener('pagehide', suspendJobsOnLeave);
   window.addEventListener('pageshow', () => { suspendSent = false; });
