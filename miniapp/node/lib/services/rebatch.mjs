@@ -7,6 +7,7 @@ import { detectLiveStreamId } from '../cart-service.mjs';
 import { maskLiveStreamId } from '../cart.mjs';
 import { JOB_STATUS, JOB_PAUSE_REASON, JOB_KINDS } from '../jobs.mjs';
 import { planRebatchResume, RESUME_ACTION } from '../job-reconcile.mjs';
+import { pauseRelease, releaseInFinally } from '../shared/job-release.mjs';
 
 export function createRebatchService(deps) {
   const { requireAccount, cookiesFor, ensureLiveId, log, emit, clientFactory, jobView, now, rebatchEntry, rebatches, catalog, jobs, jobsRuntime, logger, explainSleep, rebatchBatchIntervalMs, rebatchBatchSize, rebatchMaxCount } = deps;
@@ -163,6 +164,8 @@ export function createRebatchService(deps) {
       emit('rebatch', { accountId: id, view: svc_rebatchView(id) });
       return ok(svc_rebatchView(id));
     } catch (e) {
+      jobsRuntime.clear(rebatchEntry(id));
+      rebatches.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('REBATCH_ERROR', '发起整批换车失败：' + String(e?.message || e)));
     }
@@ -184,10 +187,7 @@ export function createRebatchService(deps) {
     entry.paused = true;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: '已暂停' });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: '已暂停' });
     await jobsRuntime.sync(JOB_KINDS.rebatch.kind, id, {
       status: JOB_STATUS.PAUSED, pauseReason: reasonCode, message: String(reason),
       cursor: entry.cursor,
@@ -315,6 +315,8 @@ export function createRebatchService(deps) {
       emit('rebatch', { accountId: id, view: svc_rebatchView(id) });
       return ok(svc_rebatchView(id));
     } catch (e) {
+      jobsRuntime.clear(rebatchEntry(id));
+      if (entry) rebatches.set(id, entry); else rebatches.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('REBATCH_ERROR', '恢复换车失败：' + String(e?.message || e)));
     }
@@ -339,10 +341,7 @@ export function createRebatchService(deps) {
     entry.stopRequested = true;
     entry.message = String(reason);
     jobsRuntime.clear(entry);
-    if (!entry.released) {
-      jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(reason) });
-      entry.released = true;
-    }
+    pauseRelease(entry, { jobsRuntime, id, error: String(reason) });
     const progress = rebatchProgress(entry.cursor);
     await jobs.stop(JOB_KINDS.rebatch.kind, id, {
       message: String(reason) + '（' + progress.text + '）',
@@ -362,6 +361,7 @@ export function createRebatchService(deps) {
     if (!entry) return { action: 'idle', stop: false, waitMs: 0 };
     if (entry.busy) return { action: 'busy', stop: false, waitMs: 0 };
     entry.busy = true;
+    const isCurrent = () => rebatchEntry(id) === entry;
     try {
       if (entry.done || entry.paused) return { action: 'idle', stop: false, waitMs: 0 };
       const out = await runRebatchStep({
@@ -389,8 +389,8 @@ export function createRebatchService(deps) {
         }
       }
 
-      if (entry.paused) {
-        // 暂停指令已经落台账：这一拍只把游标补上，不改状态（否则会把「已暂停」覆盖成「运行中」）。
+      if (!isCurrent()) return { action: 'stale', stop: false, waitMs: 0, message: out.message };
+      if (entry.paused || entry.done) {
         await jobsRuntime.syncCursor(JOB_KINDS.rebatch.kind, id, entry.cursor, { message: entry.message });
         return { action: out.action, stop: false, waitMs: 0, message: out.message };
       }
@@ -429,11 +429,14 @@ export function createRebatchService(deps) {
         entry.released = true;
       }
       entry.cursor = { ...entry.cursor, phase: 'stopped', stopReason: 'error', stopText: message };
-      await jobs.stop(JOB_KINDS.rebatch.kind, id, { message, cursor: entry.cursor });
-      emit('rebatch', { accountId: id, view: svc_rebatchView(id) });
+      if (isCurrent()) {
+        await jobs.stop(JOB_KINDS.rebatch.kind, id, { message, cursor: entry.cursor });
+        emit('rebatch', { accountId: id, view: svc_rebatchView(id) });
+      }
       return { action: 'stopped', stop: true, waitMs: 0, stopReason: 'error', message };
     } finally {
       entry.busy = false;
+      releaseInFinally({ entry, current: rebatchEntry(id), jobsRuntime });
     }
   }
 
