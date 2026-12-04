@@ -17,7 +17,11 @@ export function buildAccountsSnapshot({
     version: 1,
     accounts: state.accounts.map((a) => toAccountView(a, stats.snapshot(a.id))),
     running: locks.snapshot().map((r) => ({ ...r, account: maskAccountLabel(r.accountId) })),
-    tasks: state.tasks.slice(-12).reverse(),
+    tasks: (() => {
+      const active = state.tasks.filter((t) => t && t.status === 'running');
+      const rest = state.tasks.filter((t) => !t || t.status !== 'running').slice(-Math.max(0, 12 - active.length));
+      return [...rest, ...active].reverse();
+    })(),
     auth: authorizer.status(),
     sessionInvalid: sessionInvalidList(),
     totals: aggregateStats(),

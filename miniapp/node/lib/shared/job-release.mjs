@@ -6,13 +6,14 @@ import { shouldDefer, releaseInFinally } from './defer-release.mjs';
 export { releaseInFinally };
 
 /** 释放或延后释放账号锁；返回 true 表示已立即释放。 */
-export function pauseRelease(entry, { jobsRuntime, id, error }) {
+export function pauseRelease(entry, { jobsRuntime, id, status = 'done', error }) {
   if (!entry || entry.released) return false;
+  const spec = { accountId: id, status, error: String(error || '') };
   if (shouldDefer(entry)) {
-    entry.deferRelease = { status: 'done', error: String(error || '') };
+    entry.deferRelease = spec;
     return false;
   }
-  jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { accountId: id, status: 'done', error: String(error || '') });
+  jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, spec);
   entry.released = true;
   return true;
 }
