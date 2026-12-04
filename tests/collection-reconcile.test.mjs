@@ -71,8 +71,16 @@ test('D2 对账：既没有游标也没有关键词 -> 明确拒绝（不能假�
   assert(/先添加关键词/.test(plan.message), plan.message);
 });
 
-test('D2 对账：有游标但关键词库空了 -> 用游标里的计划继续（不凭空停摆）', () => {
+test('D2 对账：有游标但关键词库已清空 -> 停止（不再沿用旧游标搜索已删关键词）', () => {
   const plan = planCollectionResume({ cursor: cursorOf(), platform: { ok: true }, plan: [] });
+  equal(plan.verdict, RESUME_VERDICT.EMPTY);
+  equal(plan.action, RESUME_ACTION.STOP);
+  equal(plan.plan.length, 0);
+  assert(/关键词库已清空/.test(plan.message), plan.message);
+});
+
+test('D2 对账：未传入新计划（plan=null）-> 沿用游标里的计划继续', () => {
+  const plan = planCollectionResume({ cursor: cursorOf(), platform: { ok: true }, plan: null });
   equal(plan.action, RESUME_ACTION.CONTINUE);
   equal(plan.plan.length, 1);
   equal(plan.plan[0].keyword, '保温杯');

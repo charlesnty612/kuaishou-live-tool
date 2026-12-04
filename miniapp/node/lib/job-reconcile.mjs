@@ -216,6 +216,17 @@ export function planCollectionResume({ cursor = {}, platform = {}, plan = null }
       groupIdx: null,
     };
   }
+  if (Array.isArray(plan) && !next.length) {
+    return {
+      verdict: RESUME_VERDICT.EMPTY,
+      action: RESUME_ACTION.STOP,
+      note: '',
+      message: '恢复前对账：当前关键词库已清空，自动采集已停止（不再沿用旧游标搜索已删关键词）',
+      plan: [],
+      planIdx: 0,
+      groupIdx: 0,
+    };
+  }
   const usable = next.length ? next : saved;
   const savedIdx = Number.isSafeInteger(Number(cursor.planIdx)) ? Math.max(0, Number(cursor.planIdx)) : 0;
   const savedKeyword = saved.length ? String(saved[Math.min(savedIdx, saved.length - 1)].keyword || '') : '';
