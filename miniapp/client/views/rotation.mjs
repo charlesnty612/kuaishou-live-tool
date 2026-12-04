@@ -145,7 +145,7 @@ function renderJobs(data) {
     const hint = job.resumeHint || job.cursorSummary || (job.status === 'running' ? '按队列继续推进' : '—');
     for (const node of jobLine('恢复后从哪继续', hint)) li.appendChild(node);
     for (const node of jobLine('随窗口暂停', job.windowBound ? '是（窗口关闭时暂停）' : '否')) li.appendChild(node);
-    if (!resumedFrom && job.resumeHint) resumedFrom = job.resumeHint;
+    if (job.status === 'paused' && !resumedFrom && job.resumeHint) resumedFrom = job.resumeHint;
     list.appendChild(li);
   }
 
@@ -186,13 +186,14 @@ async function rotationAction(path, okText, confirmText) {
   if (confirmText && !window.confirm(confirmText)) return;
   state.busy = true;
   renderRotation();
+  const reqAccount = liveAccount();
   try {
     const data = await livePost(path);
     if (state.data) {
       state.data.rotation = state.data.rotation || {};
-      state.data.rotation[liveAccount()] = data;
+      state.data.rotation[reqAccount] = data;
     }
-    renderRotation();
+    if (reqAccount === liveAccount()) renderRotation();
     toast(okText, 'ok');
     await loadLogs();
     void loadState(); // SSE 不可用时的兜底：任务卡片也能追平
@@ -224,4 +225,3 @@ function resumeRotation() {
 function stopRotation() {
   return rotationAction('/api/rotation/stop', '轮换已停止');
 }
-

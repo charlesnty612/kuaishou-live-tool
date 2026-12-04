@@ -201,13 +201,14 @@ function addReply() {
 // 原来 Promise.all 并发发 N 条、每条 followAction 都 await loadState()（2N 次 /api/state），
 // 且单条失败被 catch 吞成 null，末尾照样弹「已删除」——全失败也报成功。
 async function runReplyBatch(path, bodies, okText, failText, buttonIds) {
+  const accountId = followAccount();
   return withBusy(() => withButtonsDisabled(buttonIds, async () => {
     let ok = 0;
     let fail = 0;
     let firstErr = '';
     for (const body of bodies) {
       try {
-        await api(path, { method: 'POST', body: Object.assign({ accountId: followAccount() }, body) });
+        await api(path, { method: 'POST', body: Object.assign({ accountId }, body) });
         ok += 1;
       } catch (e) {
         fail += 1;
@@ -374,4 +375,3 @@ function bindFollow() {
   $('btn-field-resume').addEventListener('click', () => { void fieldResume(); });
   $('btn-field-stop').addEventListener('click', () => { void fieldStop(); });
 }
-

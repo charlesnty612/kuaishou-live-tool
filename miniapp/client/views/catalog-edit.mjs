@@ -1,4 +1,5 @@
 async function addSelectedToLocal() {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const ids = [...catalog.picked];
   if (!ids.length) { toast('请先勾选要加入本地库的商品', 'bad'); return; }
@@ -42,6 +43,7 @@ function renderImportResult(data) {
 }
 
 async function importText(target) {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   if (!catalog.account) { toast('请先扫码添加并选择一个账号', 'bad'); return; }
   const text = $('import-text').value.trim();
@@ -59,8 +61,7 @@ async function importText(target) {
     if (data.stopped) { $('import-status').textContent = data.message || '已停止'; return; }
     $('import-status').textContent = data.summary;
     renderImportResult(data);
-    catalog.view = data.catalog;
-    renderCatalog();
+    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
     if (target === 'fixed' && data.full && data.full.length) {
       toast('固定区已满：' + data.full.length + ' 个未能写入，请先删除一些再导入', 'bad');
     }
@@ -75,6 +76,7 @@ async function importText(target) {
 }
 
 async function addFixedOne() {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const rid = $('fixed-id').value.trim();
   if (!rid) { toast('请输入商品 ID', 'bad'); return; }
@@ -89,8 +91,7 @@ async function addFixedOne() {
     $('fixed-id').value = '';
     toast(data.message, data.added ? 'ok' : '');
     // 任何 ok 但缺 catalog 的形态都不许把现有视图抹成 undefined。
-    if (data.catalog) catalog.view = data.catalog;
-    renderCatalog();
+    if (reqAccount === catalog.account) { if (data.catalog) catalog.view = data.catalog; renderCatalog(); }
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -101,6 +102,7 @@ async function addFixedOne() {
 }
 
 async function deleteFixedSelected() {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const ids = [...catalog.fixedPicked];
   if (!ids.length) { toast('请先勾选要删除的固定商品', 'bad'); return; }
@@ -110,8 +112,7 @@ async function deleteFixedSelected() {
     const data = await api('/api/catalog/fixed/delete', { method: 'POST', body: { accountId: catalog.account, ids } });
     toast('已从固定区删除 ' + data.removed + ' 个');
     catalog.fixedPicked.clear();
-    catalog.view = data.catalog;
-    renderCatalog();
+    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -120,6 +121,7 @@ async function deleteFixedSelected() {
 }
 
 async function deleteLocalSelected() {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const rows = selectedLocalRows();
   if (!rows.length) { toast('请先勾选要删除的商品', 'bad'); return; }
@@ -133,8 +135,7 @@ async function deleteLocalSelected() {
     });
     toast('已删除 ' + data.removed + ' 件');
     catalog.localPicked.clear();
-    catalog.view = data.catalog;
-    renderCatalog();
+    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
   } catch (e) {
     toast(e.message, 'bad');
   } finally {
@@ -143,6 +144,7 @@ async function deleteLocalSelected() {
 }
 
 async function clearLocal() {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const total = (catalog.view && catalog.view.counts && catalog.view.counts.local) || 0;
   if (!total) { toast('本地库已为空'); return; }
@@ -156,8 +158,7 @@ async function clearLocal() {
     });
     toast('已清空本地库 ' + data.removed + ' 件', 'ok');
     catalog.localPicked.clear();
-    catalog.view = data.catalog;
-    renderCatalog();
+    if (reqAccount === catalog.account) { catalog.view = data.catalog; renderCatalog(); }
     await loadCatalog();
   } catch (e) {
     toast(e.message, 'bad');
@@ -167,6 +168,7 @@ async function clearLocal() {
 }
 
 async function retryAuth() {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const picked = selectedLocalRows().filter((it) => shelfOf(it) === 'auth');
   if (!picked.length) { toast('请先勾选「待手动授权」的商品行', 'bad'); return; }
@@ -189,6 +191,7 @@ async function retryAuth() {
 }
 
 async function markAuth() {
+  const reqAccount = catalog.account;
   if (state.busy) { toast('上一个操作还没结束，请稍候'); return; }
   const picked = selectedLocalRows();
   if (!picked.length) { toast('请先勾选商品', 'bad'); return; }
@@ -231,5 +234,3 @@ function buildCatalogControls() {
   box.dataset.filled = '1';
   $('cat-sold-min').value = String(meta.minSold || 1);
 }
-
-
