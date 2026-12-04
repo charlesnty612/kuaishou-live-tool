@@ -58,8 +58,11 @@ export async function paginateSearch({
     if (!items.length) {
       // 只记第一次返空的诊断，后面的空页不再覆盖它（第一页最能说明问题）。
       if (!emptyKind) {
-        emptyKind = classifyResponse(resp);
-        emptyNote = summarizeResponse(resp);
+        const k = classifyResponse(resp);
+        if (fetchedPages === 0 || k !== 'empty') {
+          emptyKind = k;
+          emptyNote = summarizeResponse(resp);
+        }
       }
       break;
     }
@@ -178,9 +181,9 @@ export async function importByVerification({
               failures.push({ id: rid, reason: '月销量小于 ' + Math.max(1, Math.trunc(minSold)) + '，已跳过' });
             } else if (out && out.reason === 'exists') {
               skipped.push(rid);
-            } else if (out && out.added === false && out.reason && out.reason !== 'unavailable') {
+            } else if (!out || out.added === false || out.ok === false) {
               invalid.push(rid);
-              failures.push({ id: rid, reason: '写入本地库失败：' + out.reason });
+              failures.push({ id: rid, reason: '写入本地库失败：' + String(out?.reason || 'unknown') });
             } else {
               existing.add(rid);
               success.push(rid);
