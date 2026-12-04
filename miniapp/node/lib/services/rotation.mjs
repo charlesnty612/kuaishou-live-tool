@@ -98,6 +98,8 @@ export function createRotationService(deps) {
       emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return ok(svc_rotationView(id));
     } catch (e) {
+      jobsRuntime.clear(rotationEntry(id));
+      rotations.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('ROTATION_ERROR', '开始轮换失败：' + String(e?.message || e)));
     }
@@ -216,10 +218,7 @@ export function createRotationService(deps) {
       if (entry) {
         entry.rotation.stop(STOP_REASON.EMPTY_CART, plan.message);
         jobsRuntime.clear(entry);
-        if (!entry.released) {
-          jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: plan.message });
-          entry.released = true;
-        }
+        if (shouldDefer(entry)) entry.deferRelease = { status: 'failed', error: plan.message }; else if (!entry.released) { jobsRuntime.release({ taskId: entry.taskId, record: entry.record }, { status: 'failed', error: plan.message }); entry.released = true; }
       }
       await jobs.stop(JOB_KINDS.rotation.kind, id, { message: plan.message });
       await log(id, 'warn', 'rotation_resume_stopped', plan.message, { verdict: plan.verdict });
@@ -262,6 +261,8 @@ export function createRotationService(deps) {
       emit('rotation', { accountId: id, view: svc_rotationView(id) });
       return ok(svc_rotationView(id));
     } catch (e) {
+      jobsRuntime.clear(rotationEntry(id));
+      if (entry) rotations.set(id, entry); else rotations.delete(id);
       jobsRuntime.release(claim, { accountId: id, status: 'failed', error: String(e?.message || e) });
       return fail(new AppError('ROTATION_ERROR', '恢复轮换失败：' + String(e?.message || e)));
     }
@@ -365,8 +366,10 @@ export function createRotationService(deps) {
       }
       // P1-9：异常分支必须写台账终态，否则磁盘一直残留 running，
       // 重启后界面显示「还在跑」却没有任何定时器。与 haltAccountJobs 共用收口助手。
-      await haltStopLedger(jobs, null, JOB_KINDS.rotation.kind, id, message, entry.rotation.cursor());
-      if (isCurrent()) emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      if (isCurrent()) {
+        await haltStopLedger(jobs, null, JOB_KINDS.rotation.kind, id, message, entry.rotation.cursor());
+        emit('rotation', { accountId: id, view: svc_rotationView(id) });
+      }
       return { action: 'stopped', stop: true, waitMs: 0, stopKind: STOP_REASON.ERROR, message };
     } finally {
       entry.busy = false;
