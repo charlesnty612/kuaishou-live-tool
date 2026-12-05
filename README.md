@@ -39,7 +39,7 @@ Upstream development repository: https://github.com/charlesnty612/kuaishou-live-
 
 ### Files
 
-All durable data lives in the plugin data directory the Host hands to the Node entry (`context.dataDir`), whose location is owned by the Host.
+All durable data lives in the plugin data directory the Host hands to the Node entry (`context.dataDir`), whose location is owned by the Host (falling back to `<pluginRoot>/.local-data` only when started standalone). No environment variable can redirect the data directory outside it.
 
 | Path | Content | Written |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ All durable data lives in the plugin data directory the Host hands to the Node e
 
 ### Processes
 
-The Node entry launches the installed Chrome or Edge with a persistent profile and passes arguments as an array; no shell is involved. It starts nothing else.
+The Node entry launches the installed Chrome or Edge via the vendored `playwright-core` with a persistent profile and passes arguments as an array (`['--disable-blink-features=AutomationControlled']`); no shell is involved, and Chromium's standard sandbox remains enabled (`--no-sandbox` is not passed). It starts nothing else.
 
 ### Network
 

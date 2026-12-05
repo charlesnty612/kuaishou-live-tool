@@ -39,7 +39,7 @@
 
 ### 文件
 
-所有持久数据都在宿主交给 Node 入口的插件数据目录（`context.dataDir`）里，该目录的位置由宿主掌管。
+所有持久数据都在宿主交给 Node 入口的插件数据目录（`context.dataDir`）里，该目录的位置由宿主掌管（仅独立启动时回退到 `<pluginRoot>/.local-data`）。不支持任何环境变量把数据目录重定向到其外部。
 
 | 路径 | 内容 | 何时写 |
 | --- | --- | --- |
@@ -60,7 +60,7 @@
 
 ### 进程
 
-Node 入口启动本机已安装的 Chrome 或 Edge，参数以数组传入，不经过 shell；除此之外不启动其他进程。
+Node 入口通过随包 `playwright-core` 以持久化 profile 启动本机已安装的 Chrome 或 Edge，参数以数组传入（`['--disable-blink-features=AutomationControlled']`），不经过 shell，且保持 Chromium 原生沙箱开启（不传 `--no-sandbox`）；除此之外不启动其他进程。
 
 ### 网络
 
