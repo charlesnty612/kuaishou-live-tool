@@ -60,7 +60,7 @@ All durable data lives in the plugin data directory the Host hands to the Node e
 
 ### Processes
 
-The Node entry launches the installed Chrome or Edge via the vendored `playwright-core` with a persistent profile and passes arguments as an array (`['--disable-blink-features=AutomationControlled']`); no shell is involved, and Chromium's standard sandbox remains enabled (`--no-sandbox` is not passed). It starts nothing else.
+The Node entry launches the installed Chrome or Edge via the vendored `playwright-core` (`chromium.launchPersistentContext`) with a persistent profile (`--user-data-dir`), `chromiumSandbox: true`, and first-party extra arguments `['--disable-blink-features=AutomationControlled']` (merged with `playwright-core`'s standard Chromium launch flags, plus `--headless` when headless). Arguments are passed directly as an argv array without a shell; with `chromiumSandbox: true`, `--no-sandbox` is not appended to the spawned browser argv and Chromium's standard sandbox remains enabled. It starts nothing else.
 
 ### Network
 

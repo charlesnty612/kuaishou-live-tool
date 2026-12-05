@@ -60,7 +60,7 @@
 
 ### 进程
 
-Node 入口通过随包 `playwright-core` 以持久化 profile 启动本机已安装的 Chrome 或 Edge，参数以数组传入（`['--disable-blink-features=AutomationControlled']`），不经过 shell，且保持 Chromium 原生沙箱开启（不传 `--no-sandbox`）；除此之外不启动其他进程。
+Node 入口通过随包 `playwright-core`（`chromium.launchPersistentContext`）以持久化 profile（`--user-data-dir`）启动本机已安装的 Chrome 或 Edge，显式传入 `chromiumSandbox: true` 与一方附加参数 `['--disable-blink-features=AutomationControlled']`（会与 `playwright-core` 内置的标准 Chromium 启动参数合并，无头模式另附 `--headless`）。参数直接以数组传入进程、不经过 shell；因已显式开启 `chromiumSandbox: true`，实际生成的浏览器进程参数中不会附加 `--no-sandbox`，保持 Chromium 原生沙箱开启。除此之外不启动其他进程。
 
 ### 网络
 
