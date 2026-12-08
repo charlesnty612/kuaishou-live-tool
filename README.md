@@ -13,6 +13,7 @@ A live-room operations assistant for Kuaishou, running as a Mini App inside Mini
 | Product selection | Search products by keyword, import by link, browse the local library and maintain a fixed shelf |
 | Local logs & stats | Record operations locally and view basic statistics |
 | Follow-along | Barrage listening, keyword auto-reply, manual `@` replies, scheduled room control, self-message filtering, keyword library and manual ID validation |
+| AI auto-reply | Optional. For barrage that no keyword matches, generate a reply with the Host's built-in model and send it (auto-send) or queue it for confirmation. Off by default; see "Host Agent turns" for what is sent |
 
 ## Requirements
 
@@ -43,7 +44,7 @@ All durable data lives in the plugin data directory the Host hands to the Node e
 
 | Path | Content | Written |
 | --- | --- | --- |
-| `state.json` | Account list, status, task and follow-along settings | On every change, atomically |
+| `state.json` | Account list, status, task and follow-along settings, and AI auto-reply settings (prompt, keywords, rate, model choice, auto-send) | On every change, atomically |
 | `stats.json` | Local operation statistics | On change |
 | `catalog.json` | Local product library and fixed shelf, separated by account | On change |
 | `collection.json` | Keyword library and collection counters | On change |
@@ -55,7 +56,7 @@ All durable data lives in the plugin data directory the Host hands to the Node e
 | `backend-profiles/` | Per-account browser profile used to open the Kuaishou console, holding a copy of that account's login state | Created on first console open; delete the folder to clear it |
 
 - Read: the package's own files under `miniapp/` and the files above in the data directory.
-- Not read: workspace files, Host files, conversation history, or the system credential store.
+- Not read: workspace files, Host files, your existing Host conversations, or the system credential store. (AI auto-reply, when on, runs its own separate Agent session; see "Host Agent turns".)
 - Cookie values never appear in exports, logs or statistics.
 
 ### Processes
@@ -72,7 +73,7 @@ The Mini App only contacts Kuaishou pages, and only through the browser it drive
 | `cps.kwaixiaodian.com` | Promoter selection center and live control console |
 | `zs.kwaixiaodian.com` | Shop live-assistant console |
 
-- The Node process makes no outbound request of its own. There is no self-hosted server, no telemetry, no update check and no analytics.
+- The Node process contacts no server of its own: there is no self-hosted backend, no telemetry, no update check and no analytics. When AI auto-reply is enabled it calls the Host's in-process Agent API (see "Host Agent turns"); that is a Host capability, not a request this package issues to the network.
 - The loaded Kuaishou pages bring their own scripts and assets from Kuaishou's domains, as in any browser.
 
 ### Sign-in
@@ -81,7 +82,14 @@ Sign-in is by QR code: the app opens the Kuaishou sign-in page in a visible brow
 
 ### Host Agent turns
 
-No Agent turn is run at runtime, no conversation is read and no MCP or Connector tool is called. The page talks to its own Node entry over the Host's loopback port only.
+AI auto-reply is off until you turn it on, and it is the only feature that runs a Host Agent turn. When enabled, for each barrage comment that no keyword reply matches, the package calls the Host's built-in Agent (`context.agent.run`, declared as `permissions.agent = ["run"]`) to generate a reply.
+
+- What is sent to the model: the comment text and the viewer's nickname, plus your configured prompt (or the built-in default) and a fixed instruction not to use tools. Nothing else from your machine is included.
+- The model used is the Host's current subscription model, or one you pick from the model list the Host exposes. No external API key is required or used.
+- No conversation history is read by this package, and no MCP or Connector tool is called by it. The prompt asks the model not to call tools; the Host still governs tool approval.
+- AI auto-reply can be set to send automatically or to queue candidates for your confirmation. A send whose result is unknown is never retried automatically.
+
+With AI auto-reply off, no Agent turn is run and the page talks to its own Node entry over the Host's loopback port only.
 
 ### Other access
 
