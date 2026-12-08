@@ -33,7 +33,9 @@ export function buildPrompt(userPrompt, comment, extra) {
   const parts = [base, '', `观众评论：${comment}`];
   if (extra && extra.nickName) parts.push(`观众昵称：${extra.nickName}`);
   if (extra && extra.recent && extra.recent.length) parts.push(`最近的对话：${extra.recent.join(' / ')}`);
-  parts.push('', '只输出这一条回复文本。');
+  // 固定追加（自定义提示词同样生效）：Node 侧不传 onEvent，工具审批会被宿主直接拒绝，
+  // 与其让模型试探工具再拿失败回合，不如在提示词里直接禁掉。
+  parts.push('', '不要调用任何工具、不要读写文件或执行命令。', '只输出这一条回复文本。');
   return parts.join('\n');
 }
 
@@ -151,6 +153,7 @@ export class AIReplyEngine {
     this.budgetMs = AI_GENERATE_BUDGET_MS;
     this.controller = null;
     this.generation = 0;
+    this.lastError = null;
   }
 
   start(bind = null) {
@@ -203,7 +206,7 @@ export class AIReplyEngine {
     if (Array.isArray(saved.excludeKeywords)) patch.excludeKeywords = saved.excludeKeywords.filter((k) => typeof k === 'string');
     if (typeof saved.autoSend === 'boolean') patch.autoSend = saved.autoSend;
     if (Number.isFinite(saved.perMinute) && saved.perMinute > 0) patch.perMinute = Math.min(30, Math.max(1, Math.floor(saved.perMinute)));
-    if (Number.isFinite(saved.maxConcurrent) && saved.maxConcurrent > 0) patch.maxConcurrent = Math.min(5, Math.max(1, Math.floor(saved.maxConcurrent)));
+    // maxConcurrent 不再回灌：Agent 会话同一时间只允许一个回合，持久化里的旧值一律忽略。
     if ('model' in saved) {
       const checked = normalizeModelSelection(saved.model);
       if (checked.ok) patch.model = checked.value;
@@ -231,10 +234,10 @@ export class AIReplyEngine {
       if (!Number.isFinite(n) || n < 1 || n > 30) throw new AppError('BAD_AI_CONFIG', '每分钟上限需在 1–30 之间');
       next.perMinute = Math.floor(n);
     }
-    if (patch.maxConcurrent !== undefined) {
-      const n = Number(patch.maxConcurrent);
-      if (!Number.isFinite(n) || n < 1 || n > 5) throw new AppError('BAD_AI_CONFIG', '最大并发需在 1–5 之间');
-      next.maxConcurrent = Math.floor(n);
+    if (patch.maxConcurrent !== undefined && Number(patch.maxConcurrent) !== 1) {
+      // 复用同一 sessionId 时并发只会互相 BUSY 拒绝（未传 whenBusy），且首次并发会各建新会话导致上下文分裂，
+      // 故固定单并发：传 1 视为幂等，其它值显式拒绝而不是静默改写。
+      throw new AppError('BAD_AI_CONFIG', 'AI 回复固定单并发（Agent 会话同一时间只允许一个回合），不接受 maxConcurrent 配置');
     }
     if ('model' in patch) {
       const checked = normalizeModelSelection(patch.model);
@@ -259,6 +262,7 @@ export class AIReplyEngine {
       perMinute: this.config.perMinute,
       maxConcurrent: this.config.maxConcurrent,
       generation: this.generation,
+      lastError: this.lastError ? { ...this.lastError } : null,
       stats: { ...this.stats },
       pending: this.pending.slice(0, 20),
     };
@@ -295,6 +299,23 @@ export class AIReplyEngine {
       }
       if (result && result.error) throw result.error;
       const r = result?.value || {};
+      // 回合停在问卷上：契约要求先渲染问卷再 agent.answer 续跑，此时的 text 不是完整回复，
+      // 绝不能当成功候选（自动发送会把它直接发进直播间）。
+      if (r.pendingQuestion) {
+        return fail(new AppError('AI_PENDING_QUESTION', 'AI 回合停在问卷上，未拿到完整回复：本条已放弃，不会发送'));
+      }
+      // status 是契约的一等公民（finished | error | aborted | steered），而 text「不保证存在」：
+      // 失败回合仍可能带文本，只认 finished 才不会把半截内容发出去。
+      const status = String(r.status || '');
+      if (status !== 'finished') {
+        if (status === 'aborted' && (this.stopped || outer?.aborted)) {
+          return fail(Object.assign(new Error('AI 生成已中止'), { name: 'AbortError', code: 'ABORTED' }));
+        }
+        if (status === 'aborted') {
+          return fail(new AppError('AI_TURN_ABORTED', 'AI 回合被宿主中止、未取得回复：若未手动停止，请到「插件详情 → 权限」确认 agent:run 开关仍开启'));
+        }
+        return fail(new AppError('AI_TURN_NOT_FINISHED', `AI 回合未成功（status=${status || '缺失'}）：本条已放弃，不会发送`));
+      }
       const text = String(r.text || '').trim();
       if (!text) return fail(new AppError('AI_EMPTY', `AI 未返回可用文本（status=${r.status}）`));
       if (r.sessionId && (generation === undefined || generation === this.generation)) {
@@ -302,8 +323,15 @@ export class AIReplyEngine {
       }
       return ok(text);
     } catch (e) {
-      if (isAbortLike(e)) return fail(Object.assign(new Error(e?.message || 'AI 生成已中止'), { name: 'AbortError', code: 'ABORTED' }));
       const code = e && typeof e === 'object' && 'code' in e ? String(e.code) : 'AGENT_CALL_FAILED';
+      // 权限类拒绝必须先于 abort 正则判定：这些 message 由宿主生成，
+      // 一旦含「取消/中止」就会被误当成我方中止，记成「跳过」而看不出是权限问题。
+      if (code === 'NOT_PERMITTED' || code === 'PERMISSION_DENIED') {
+        return fail(new AppError(code, code === 'NOT_PERMITTED'
+          ? '未声明 agent:run 权限：请在 miniapp.json 声明 permissions.agent=["run"] 并重新发布'
+          : 'AI 回复权限已关闭：请到「插件详情 → 权限」重新开启 agent:run 后再试'));
+      }
+      if (isAbortLike(e)) return fail(Object.assign(new Error(e?.message || 'AI 生成已中止'), { name: 'AbortError', code: 'ABORTED' }));
       return fail(new AppError(code, `AI 调用失败[${code}]：${e?.message || String(e)}`));
     } finally {
       outer?.removeEventListener?.('abort', relay);
@@ -396,16 +424,27 @@ export class AIReplyEngine {
         return;
       }
       if (!isOk(gen)) {
-        if (isAbortLike(gen.error)) {
+        // 只有「我方主动中止」才记跳过；宿主侧中止（权限开关被关、回合被取消）必须记失败，
+        // 否则界面只看得到「跳过 +1」，查不出是权限问题——abort 正则会误伤 message 里的「中止」字样。
+        const genCode = String(gen.error?.code || '');
+        if (genCode === 'ABORTED' || (genCode !== 'AI_TURN_ABORTED' && isAbortLike(gen.error))) {
           this.stats.skipped += 1;
           this.emit?.('ai', { phase: 'discarded', reason: 'aborted' });
           return;
         }
         this.stats.failed += 1;
-        this.emit?.('ai', { phase: 'failed', error: gen.error?.message || 'AI 生成失败' });
+        // 失败原因留痕到快照：权限被拒、超时、回合未完成这类「用户需要知道」的错误，
+        // 不能只体现在统计数字里（否则界面上只看到「失败 +1」，不知道该去开权限）。
+        this.lastError = {
+          code: String(gen.error?.code || 'AI_FAILED'),
+          message: gen.error?.message || 'AI 生成失败',
+          at: this.now(),
+        };
+        this.emit?.('ai', { phase: 'failed', error: this.lastError.message, code: this.lastError.code });
         return;
       }
       this.stats.generated += 1;
+      this.lastError = null;
       const candidate = {
         id: `${this.now()}-${this.stats.generated}`,
         commentId: readCommentId(comment),
@@ -427,6 +466,10 @@ export class AIReplyEngine {
     const idx = this.pending.findIndex((p) => p.id === id);
     if (idx < 0) return fail(new AppError('AI_CANDIDATE_NOT_FOUND', '候选回复不存在或已处理'));
     if (this.stopped) return fail(new AppError('AI_STOPPED', 'AI 回复已停止，请先重新启用再发送'));
+    // 结果未知的候选绝不重发：项目铁律是「未知只做只读回查、不重放」，重发会在直播间刷出两条。
+    if (this.pending[idx].unconfirmed) {
+      return fail(new AppError('AI_CANDIDATE_UNCONFIRMED', '该候选上次发送结果未知、可能已发出：按不重发纪律只能忽略，或人工到直播间核查'));
+    }
     const [item] = this.pending.splice(idx, 1);
     const sender = this.senderFor(item.bind || null);
     if (!sender) {

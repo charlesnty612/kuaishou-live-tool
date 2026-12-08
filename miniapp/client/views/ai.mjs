@@ -20,7 +20,16 @@ function aiSelectedModel() {
   const v = String((sel && sel.value) || '');
   const idx = v.indexOf('::');
   if (idx <= 0) return null;
-  return { providerId: v.slice(0, idx), modelId: v.slice(idx + 2) };
+  const next = { providerId: v.slice(0, idx), modelId: v.slice(idx + 2) };
+  // 下拉只编码 providerId::modelId，但 Host 的 model 选择还带 variant / thinking.effort
+  // （variant:'' 表示明确关闭思考，不能当未指定丢弃）。保存时必须把当前生效档位一起带上，
+  // 否则点一次「保存配置」就会静默把思考档位清掉。
+  const cur = (state && state.data && state.data.ai && state.data.ai.model) || null;
+  if (cur && cur.providerId === next.providerId && cur.modelId === next.modelId) {
+    if (typeof cur.variant === 'string') next.variant = cur.variant;
+    if (cur.thinking && typeof cur.thinking.effort === 'string') next.thinking = { effort: cur.thinking.effort };
+  }
+  return next;
 }
 
 function ensureAiModelOption(model, { apply = true } = {}) {
@@ -104,6 +113,9 @@ function renderAI(data) {
       : '未绑定账号：先选择账号并开启弹幕监听（或探测直播间），再点「开启 AI 回复」';
   }
   if ($('ai-model-state')) $('ai-model-state').textContent = '当前生效模型：' + aiModelLabel(snap.model);
+  // 失败原因（权限被拒 / 超时 / 回合未完成）要让人看见：只在非编辑态覆盖提示，
+  // 免得冲掉用户刚点保存时留下的反馈。
+  if (snap.lastError && !aiUi.dirty) setAiNote(snap.lastError.message, true);
 
   const st = snap.stats || {};
   const list = Array.isArray(snap.pending) ? snap.pending : [];

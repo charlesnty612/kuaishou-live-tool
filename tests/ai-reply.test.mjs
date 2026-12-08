@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test, testAsync, assert, equal, tempDir, summary } from './_harness.mjs';
+import { test, testAsync, assert, equal, throws, tempDir, summary } from './_harness.mjs';
 import { clientSource } from './_client-source.mjs';
 import {
   AIReplyEngine, normalizeModelSelection, shouldReply, buildPrompt,
@@ -48,7 +48,7 @@ test('shouldReply：排除词优先于触发词，兼容快手弹幕字段', () 
 await testAsync('AIReplyEngine：默认不传 model、选模型传对象、复用 sessionId、空文本失败', async () => {
   const calls = [];
   const fakeAgent = {
-    run: async (input) => { calls.push(input); return { sessionId: 'sess-1', status: 'done', text: '拍一号链接哦' }; },
+    run: async (input) => { calls.push(input); return { sessionId: 'sess-1', status: 'finished', text: '拍一号链接哦' }; },
   };
   const e = new AIReplyEngine({ agent: fakeAgent, send: async () => ok(true) });
   const r1 = await e.generate({ commentContent: '怎么拍', fromUserName: '小王' });
@@ -66,7 +66,7 @@ await testAsync('AIReplyEngine：默认不传 model、选模型传对象、复�
   try { e.setConfig({ model: 'minimax/M3' }); } catch (err) { threw = err.message; }
   assert(threw.includes('不接受字符串'));
 
-  const eEmpty = new AIReplyEngine({ agent: { run: async () => ({ status: 'done', text: '  ' }) } });
+  const eEmpty = new AIReplyEngine({ agent: { run: async () => ({ status: 'finished', text: '  ' }) } });
   const rEmpty = await eEmpty.generate({ commentContent: 'hi' });
   equal(rEmpty.ok, false);
   assert(/未返回可用文本/.test(rEmpty.error.message));
@@ -94,7 +94,7 @@ await testAsync('AIReplyEngine：停止中止在途生成且不发送、不入�
   e.stop();
   equal(abortedFlag, true);
   // 即使不听话的 Agent 在 stop 后仍 resolve，代次检查也必须挡住发送
-  pendingResolvers.forEach((fn) => fn({ sessionId: 's', status: 'done', text: '十九块九' }));
+  pendingResolvers.forEach((fn) => fn({ sessionId: 's', status: 'finished', text: '十九块九' }));
   await p;
   equal(sends.length, 0);
   equal(e.snapshot().pending.length, 0);
@@ -104,7 +104,7 @@ await testAsync('AIReplyEngine：停止中止在途生成且不发送、不入�
   e.start({ accountId: 'acc1' });
   const p2 = e.onComment({ commentId: 'c2', commentContent: '发什么快递', fromUserName: '小张' }, { accountId: 'acc1' });
   await flush();
-  pendingResolvers[pendingResolvers.length - 1]({ sessionId: 's2', status: 'done', text: '默认中通快递' });
+  pendingResolvers[pendingResolvers.length - 1]({ sessionId: 's2', status: 'finished', text: '默认中通快递' });
   await p2;
   equal(e.snapshot().pending.length, 1);
   const candId = e.snapshot().pending[0].id;
@@ -118,7 +118,7 @@ await testAsync('AIReplyEngine：停止中止在途生成且不发送、不入�
 
 await testAsync('AIReplyEngine：SEND_UNCONFIRMED 标记待核查不自动重试', async () => {
   const e = new AIReplyEngine({
-    agent: { run: async () => ({ sessionId: 's1', status: 'done', text: '有现货' }) },
+    agent: { run: async () => ({ sessionId: 's1', status: 'finished', text: '有现货' }) },
     send: async () => fail(new AppError('SEND_UNCONFIRMED', '结果未知，未重发')),
   });
   e.setConfig({ autoSend: true, perMinute: 30 });
@@ -138,7 +138,7 @@ await testAsync('Domain + 弹幕联动：关键词优先短路 AI，未命中走
     const sentComments = [];
     const fakeAgent = {
       models: async () => ({ default: { providerId: 'minimax', modelId: 'MiniMax-M3' }, models: [{ providerId: 'minimax', modelId: 'MiniMax-M3', displayName: 'MiniMax M3' }] }),
-      run: async (input) => { aiCalls.push(input); return { sessionId: 's-live', status: 'done', text: '亲这是纯棉的哦' }; },
+      run: async (input) => { aiCalls.push(input); return { sessionId: 's-live', status: 'finished', text: '亲这是纯棉的哦' }; },
     };
     let polledOnce = false;
     const clientFactory = () => ({
@@ -211,7 +211,7 @@ await testAsync('HTTP 路由：/api/ai/* 全链路可用', async () => {
   const t = tempDir('ks-ai-http-');
   const fakeAgent = {
     models: async () => ({ default: { providerId: 'minimax', modelId: 'M3' }, models: [{ providerId: 'minimax', modelId: 'M3', displayName: 'M3' }] }),
-    run: async () => ({ sessionId: 's1', status: 'done', text: '欢迎光临' }),
+    run: async () => ({ sessionId: 's1', status: 'finished', text: '欢迎光临' }),
   };
   const srv = await start({
     listen: { host: '127.0.0.1', port: 0 },
@@ -250,6 +250,117 @@ await testAsync('HTTP 路由：/api/ai/* 全链路可用', async () => {
   }
 });
 
+await testAsync('AIReplyEngine：回合未 finished / 停在问卷上时绝不发送（status 与 pendingQuestion 守卫）', async () => {
+  const sent = [];
+  const cases = [
+    ['error 带文本', { sessionId: 's', status: 'error', text: '半截失败回复', error: { code: 'X' } }],
+    ['aborted 非我方中止', { sessionId: 's', status: 'aborted', text: '半截中止回复' }],
+    ['停在问卷上', { sessionId: 's', status: 'finished', text: '未完成的半截回答', pendingQuestion: { requestId: 'q1', request: { steps: [] } } }],
+  ];
+  for (const [label, result] of cases) {
+    const e = new AIReplyEngine({
+      agent: { run: async () => result },
+      send: async (c) => { sent.push(c.reply); return ok(true); },
+    });
+    e.setConfig({ autoSend: true, perMinute: 30 });
+    e.start({ accountId: 'acc1' });
+    await e.onComment({ commentId: 'c-' + label, commentContent: '多少钱', fromUserName: 'A' }, { accountId: 'acc1' });
+    const snap = e.snapshot();
+    equal(sent.length, 0, label + '：不应发送');
+    equal(snap.stats.sent, 0, label + '：sent 必须为 0');
+    equal(snap.stats.generated, 0, label + '：generated 必须为 0');
+    equal(snap.stats.failed, 1, label + '：应记一次失败');
+    equal(snap.pending.length, 0, label + '：不应进待确认');
+    assert(snap.lastError && snap.lastError.message, label + '：必须留痕失败原因');
+  }
+});
+
+await testAsync('AIReplyEngine：权限被拒优先于 abort 判定并留痕（不能记成跳过）', async () => {
+  const e = new AIReplyEngine({
+    agent: { run: async () => { throw { code: 'PERMISSION_DENIED', message: '回合已中止' }; } },
+    send: async () => ok(true),
+  });
+  e.setConfig({ autoSend: true, perMinute: 30 });
+  e.start({ accountId: 'acc1' });
+  await e.onComment({ commentId: 'p1', commentContent: '多少钱', fromUserName: 'A' }, { accountId: 'acc1' });
+  const snap = e.snapshot();
+  equal(snap.stats.failed, 1, '权限被拒必须记失败');
+  equal(snap.stats.skipped, 0, '不能被 abort 正则误判成跳过');
+  equal(snap.lastError.code, 'PERMISSION_DENIED');
+  assert(/agent:run/.test(snap.lastError.message), '必须提示去插件详情开 agent:run');
+});
+
+await testAsync('AIReplyEngine：unconfirmed 候选 confirm 拒绝且不重发', async () => {
+  const sent = [];
+  const e = new AIReplyEngine({
+    agent: { run: async () => ({ sessionId: 's', status: 'finished', text: '有现货' }) },
+    send: async (c) => {
+      sent.push(c.reply);
+      return sent.length === 1 ? fail(new AppError('SEND_UNCONFIRMED', '结果未知')) : ok(true);
+    },
+  });
+  e.setConfig({ autoSend: true, perMinute: 30 });
+  e.start({ accountId: 'acc1' });
+  await e.onComment({ commentId: 'u1', commentContent: '有现货吗', fromUserName: 'C' }, { accountId: 'acc1' });
+  const pend = e.snapshot().pending;
+  equal(pend.length, 1);
+  equal(pend[0].unconfirmed, true);
+  const r = await e.confirm(pend[0].id);
+  equal(r.ok, false, '未确认候选必须拒绝确认');
+  equal(r.error.code, 'AI_CANDIDATE_UNCONFIRMED');
+  equal(sent.length, 1, '绝不能重发第二次');
+  equal(e.snapshot().pending.length, 1, '候选必须留在列表里供人工核查');
+});
+
+test('AIReplyEngine：maxConcurrent 固定单并发，回灌忽略持久化旧值', () => {
+  const e = new AIReplyEngine({ agent: { run: async () => ({ status: 'finished', text: 'x' }) } });
+  equal(e.snapshot().maxConcurrent, 1);
+  e.setConfig({ maxConcurrent: 1 });
+  equal(e.snapshot().maxConcurrent, 1, '传 1 视为幂等');
+  throws(() => e.setConfig({ maxConcurrent: 2 }), '单并发');
+  throws(() => e.setConfig({ maxConcurrent: 5 }), '单并发');
+  e.applyPersisted({ prompt: 'p', maxConcurrent: 5 });
+  equal(e.snapshot().maxConcurrent, 1, '持久化旧值不得抬高并发');
+  equal(e.snapshot().prompt, 'p');
+});
+
+test('buildPrompt：无论是否自定义提示词都固定禁工具', () => {
+  const a = buildPrompt('', '多少钱', { nickName: '小王' });
+  const b = buildPrompt('只回答价格', '多少钱', { nickName: '小王' });
+  assert(a.includes('不要调用任何工具') && b.includes('不要调用任何工具'), '两种提示词都必须禁工具');
+  assert(b.includes('只回答价格'));
+});
+
+await testAsync('HTTP 路由：/api/ai/start、/confirm、/reject 写路由存在且语义正确', async () => {
+  const t = tempDir('ks-ai-http2-');
+  const fakeAgent = {
+    models: async () => ({ default: { providerId: 'minimax', modelId: 'M3' }, models: [{ providerId: 'minimax', modelId: 'M3' }] }),
+    run: async () => ({ sessionId: 's1', status: 'finished', text: '欢迎光临' }),
+  };
+  const srv = await start({ listen: { host: '127.0.0.1', port: 0 }, dataDir: t.dir, pluginRoot: ROOT, agent: fakeAgent });
+  try {
+    const base = 'http://127.0.0.1:' + srv.port;
+    const post = async (p, body) => {
+      const r = await fetch(base + p, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-miniapp-request': '1' },
+        body: JSON.stringify(body || {}),
+      });
+      return { status: r.status, json: await r.json() };
+    };
+    const st = await post('/api/ai/start', { accountId: 'no-such-account' });
+    equal(st.json.ok, false, '未知账号必须拒绝启动');
+    assert(st.status >= 400 && st.status < 500, '应是 4xx 业务拒绝而不是 404/500：' + st.status);
+    const cf = await post('/api/ai/confirm', { id: 'nope' });
+    equal(cf.json.ok, false, '不存在的候选必须拒绝确认');
+    const rj = await post('/api/ai/reject', { id: 'nope' });
+    equal(rj.status, 200);
+    equal(rj.json.ok, true, '忽略不存在的候选是幂等成功');
+  } finally {
+    await srv.dispose();
+    t.cleanup();
+  }
+});
 test('前端 UI 契约：AI 自动回复 Tab 与核心控件完整、无内联事件', () => {
   const html = readFileSync(path.join(ROOT, 'miniapp/client/index.html'), 'utf8');
   const js = clientSource();
