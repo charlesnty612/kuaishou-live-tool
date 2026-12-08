@@ -9,7 +9,7 @@ export function createLifecycleService(deps) {
     backendOpener, authorizer, jobsRuntime, jobs, logger,
     rotations, collections, backlogs, rebatches, stocks,
     danmakuPollers, fieldControls, commentSenders, aborts,
-    unregisterNotifier, getPersistQueue,
+    unregisterNotifier, getPersistQueue, disposeAi,
   } = deps;
 
   /**
@@ -30,6 +30,7 @@ export function createLifecycleService(deps) {
   }
 
   async function dispose() {
+    try { disposeAi?.(); } catch {}
     try { await backendOpener.dispose(); } catch {}
     try { authorizer.cancel(); } catch {}
     // 定时器必须在退出前摘掉：否则进程被 dispose 之后还会有一拍在后台发讲解请求。
@@ -154,8 +155,7 @@ export function createLifecycleService(deps) {
     fieldControls.clear();
     commentSenders.clear();
 
-    // 兜底：台账里任何仍是 running 的记录（例如没有内存对象的种类）都收口成暂停，
-    // 保证进程退出后不存在「幽灵运行态」。
+    // 兜底：台账里任何仍是 running 的记录都收口成暂停。
     for (const rec of jobs.list()) {
       if (rec.status !== JOB_STATUS.RUNNING) continue;
       await pauseOnExit(rec.kind, rec.accountId, true, {

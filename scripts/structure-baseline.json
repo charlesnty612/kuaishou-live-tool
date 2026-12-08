@@ -48,6 +48,7 @@
     "stock-service.mjs": 349,
     "services/accounts.mjs": 535,
     "services/lifecycle.mjs": 172,
-    "services/jobs.mjs": 39
+    "services/jobs.mjs": 39,
+    "services/ai.mjs": 143
   }
 }

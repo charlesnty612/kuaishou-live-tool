@@ -10,7 +10,7 @@ export function createDanmakuService(deps) {
   const {
     requireAccount, cookiesFor, clientFactory, ensureLiveId, selfProfile,
     commentSenderFor, followSleep, danmakuPollers, replyStore, emit, log,
-    jobView, jobs, jobsRuntime, followSchedule, now,
+    jobView, jobs, jobsRuntime, followSchedule, now, onUnmatchedComment = null,
   } = deps;
 
   function svc_danmakuView(accountId) {
@@ -50,6 +50,7 @@ export function createDanmakuService(deps) {
         liveId: live.id, accountId: id, profile, entry, replyStore, emit,
         log: (level, kind, message) => log(id, level, kind, message),
         sender, warmup, initialSeen, now: now, sleep: followSleep || undefined,
+        onUnmatchedComment: onUnmatchedComment ? (c) => onUnmatchedComment(id, c) : null,
       });
       entry.poller = poller;
       await jobs.upsert({
@@ -65,8 +66,7 @@ export function createDanmakuService(deps) {
           id, entry, poller, client: entry.client, liveId: live.id, jobsRuntime,
           isStale: () => entry.generation !== gen,
           log: (level, kind, message) => log(id, level, kind, message),
-          // P1-27：poller 只记原因，停线在这里做——此时游标已经落盘。
-          onShouldStop: (msg) => svc_pauseDanmaku({
+              onShouldStop: (msg) => svc_pauseDanmaku({
             accountId: id, reason: msg || '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE,
           }),
         });
