@@ -8,6 +8,12 @@ import { ok, fail, isOk, AppError } from './result.mjs';
 export const AI_GENERATE_BUDGET_MS = 15000;
 export const DEDUPE_DEFAULT_MAX = 800;
 export const DEDUPE_DEFAULT_TTL_MS = 10 * 60 * 1000;
+// 待确认候选队列硬上限：满队列时拒绝新候选（不丢已有候选、不静默），
+// 并通过事件 + 统计 + 快照让界面可见；绝不因为满了就悄悄把候选抹掉。
+export const PENDING_MAX = 20;
+// 同一 Agent 会话最多复用这么多回合：会话上下文随回合累积，超出后主动弃用 sessionId，
+// 让下一条弹幕开新会话，既控住 token 增长又保持「单会话单并发」。
+export const AI_SESSION_MAX_TURNS = 20;
 
 export const DEFAULT_PROMPT =
   '你是一名快手直播间主播助理。根据观众评论生成一条简短、自然、口语化的中文回复，' +
@@ -31,8 +37,8 @@ export const isSendUnconfirmed = (err) => Boolean(err && typeof err === 'object'
 export function buildPrompt(userPrompt, comment, extra) {
   const base = userPrompt && userPrompt.trim() ? userPrompt.trim() : DEFAULT_PROMPT;
   const parts = [base, '', `观众评论：${comment}`];
+  // 只带昵称：多轮上下文由复用的 Agent 会话承载，这里不再重复拼接历史（避免无界增长）。
   if (extra && extra.nickName) parts.push(`观众昵称：${extra.nickName}`);
-  if (extra && extra.recent && extra.recent.length) parts.push(`最近的对话：${extra.recent.join(' / ')}`);
   // 固定追加（自定义提示词同样生效）：Node 侧不传 onEvent，工具审批会被宿主直接拒绝，
   // 与其让模型试探工具再拿失败回合，不如在提示词里直接禁掉。
   parts.push('', '不要调用任何工具、不要读写文件或执行命令。', '只输出这一条回复文本。');
@@ -142,12 +148,13 @@ export class AIReplyEngine {
       triggerKeywords: [], excludeKeywords: [], perMinute: 6, maxConcurrent: 1,
     };
     this.sessionId = undefined;
+    this.sessionTurns = 0;
     this.deduper = makeDeduper({ now });
     this.limiter = makeRateLimiter(6, now);
     // 在途请求用 token 集合计：inflight 恒等于集合大小，stop() 不手动清零避免变负数。
     this.active = new Set();
     this.inflight = 0;
-    this.stats = { generated: 0, sent: 0, failed: 0, skipped: 0, pendingConfirm: 0 };
+    this.stats = { generated: 0, sent: 0, failed: 0, skipped: 0, pendingConfirm: 0, pendingOverflow: 0 };
     this.pending = [];
     this.stopped = true;
     this.budgetMs = AI_GENERATE_BUDGET_MS;
@@ -181,6 +188,7 @@ export class AIReplyEngine {
     this.config = { ...this.config, enabled: false };
     // 会话按账号/场次隔离：停止即失效，下次必须新建会话，避免串上下文。
     this.sessionId = undefined;
+    this.sessionTurns = 0;
     this.emit?.('ai', { phase: 'stopped', generation: this.generation, bind: this.bind });
     return { stopped: true };
   }
@@ -264,7 +272,10 @@ export class AIReplyEngine {
       generation: this.generation,
       lastError: this.lastError ? { ...this.lastError } : null,
       stats: { ...this.stats },
-      pending: this.pending.slice(0, 20),
+      // 队列由 enqueuePending 保证 ≤PENDING_MAX，这里整份下发，
+      // 界面不会因为「只取一端」而漏看候选。
+      pending: this.pending.slice(),
+      pendingCapacity: PENDING_MAX,
     };
   }
 
@@ -321,6 +332,15 @@ export class AIReplyEngine {
       if (r.sessionId && (generation === undefined || generation === this.generation)) {
         this.sessionId = r.sessionId;
       }
+      // 会话回合计数：每成功一条就 +1；到达上限就弃用 sessionId，下一条开新会话，
+      // 避免同一场直播里同一会话无界累积上下文/token。仍保持单会话单并发（并发由 maxConcurrent=1 守住）。
+      if (this.sessionId) {
+        this.sessionTurns += 1;
+        if (this.sessionTurns >= AI_SESSION_MAX_TURNS) {
+          this.sessionId = undefined;
+          this.sessionTurns = 0;
+        }
+      }
       return ok(text);
     } catch (e) {
       const code = e && typeof e === 'object' && 'code' in e ? String(e.code) : 'AGENT_CALL_FAILED';
@@ -341,10 +361,11 @@ export class AIReplyEngine {
 
   async deliver(candidate, origin = candidate.bind || null, generation) {
     if (!this.config.autoSend) {
-      this.pending.push(candidate);
-      if (this.pending.length > 20) this.pending = this.pending.slice(-20);
-      this.stats.pendingConfirm += 1;
-      this.emit?.('ai', { phase: 'pending-confirm', candidate });
+      // 关闭自动发送：候选只入待确认队列。满队列由 enqueuePending 统一拒绝并留痕，不静默丢。
+      if (this.enqueuePending(candidate)) {
+        this.stats.pendingConfirm += 1;
+        this.emit?.('ai', { phase: 'pending-confirm', candidate });
+      }
       return;
     }
     const sender = this.senderFor(origin);
@@ -360,13 +381,15 @@ export class AIReplyEngine {
       return;
     }
     if (isSendUnconfirmed(sent.error)) {
+      // 发送结果未知：记一次失败（发送未确认），并把候选标成「待核查」留在队列里。
+      // 即使此刻已停止/代际已变，也必须留痕——unconfirmed 候选永远不会被重发，
+      // 留着只是供人工核查，不能因为停止就把它连同「可能已发出」的事实一起抹掉。
       this.stats.failed += 1;
-      if (this.stopped || (generation !== undefined && generation !== this.generation)) return;
       const item = { ...candidate, unconfirmed: true, message: sent.error.message };
-      this.pending.push(item);
-      if (this.pending.length > 20) this.pending = this.pending.slice(-20);
-      this.stats.pendingConfirm += 1;
-      this.emit?.('ai', { phase: 'unconfirmed', candidate: item });
+      if (this.enqueuePending(item)) {
+        this.stats.pendingConfirm += 1;
+        this.emit?.('ai', { phase: 'unconfirmed', candidate: item });
+      }
       return;
     }
     if (isAbortLike(sent.error)) {
@@ -473,7 +496,9 @@ export class AIReplyEngine {
     const [item] = this.pending.splice(idx, 1);
     const sender = this.senderFor(item.bind || null);
     if (!sender) {
+      // 账号/直播间没就绪：候选没发出去，必须回插队列，不能无声消失。
       this.stats.failed += 1;
+      this.enqueuePending(item);
       return fail(new AppError('NO_LIVE_STREAM', '候选回复所属账号未就绪或直播间已断开，无法发送'));
     }
     const sent = await sender(item, { signal: this.controller?.signal });
@@ -485,12 +510,44 @@ export class AIReplyEngine {
     if (isSendUnconfirmed(sent.error)) {
       this.stats.failed += 1;
       const back = { ...item, unconfirmed: true, message: sent.error.message };
-      this.pending.push(back);
+      this.enqueuePending(back);
       this.emit?.('ai', { phase: 'unconfirmed', candidate: back });
       return fail(sent.error);
     }
+    // 明确失败或中止：这条确实没发出去，回插队列并带原因，用户可改词/重连后再手动发。
+    // 明确失败不等于结果未知，所以回插的是普通候选（仍可再次手动确认），不会造成重复发送。
     this.stats.failed += 1;
+    const backFail = { ...item, message: sent.error?.message || '发送失败' };
+    this.enqueuePending(backFail);
+    this.emit?.('ai', { phase: 'failed', error: backFail.message, candidate: backFail });
     return fail(sent.error);
+  }
+
+  // 统一的入队收口：deliver / unconfirmed 回插 / confirm 回插全部走这里，
+  // 容量与顺序语义只有一份实现。满队列时拒绝「新」候选而非丢弃已有候选，
+  // 并留下事件 + 统计 + 快照，界面据此提示；绝不静默丢失。
+  enqueuePending(item) {
+    if (this.pending.length >= PENDING_MAX) {
+      this.stats.pendingOverflow += 1;
+      this.emit?.('ai', { phase: 'pending-overflow', capacity: PENDING_MAX, candidate: item });
+      return false;
+    }
+    this.pending.push(item);
+    return true;
+  }
+
+  // fire-and-forget 调用（弹幕回调）的异常收口：留痕 + 计数 + 事件，绝不重试。
+  // 失败原因写进 snapshot.lastError，界面才看得到；这里只收口，不吞错成静默。
+  reportInternalError(e) {
+    const code = String((e && typeof e === 'object' && 'code' in e) ? e.code : 'AI_INTERNAL');
+    this.stats.failed += 1;
+    this.lastError = {
+      code,
+      message: (e && e.message) || String(e) || 'AI 回复内部异常',
+      at: this.now(),
+    };
+    this.emit?.('ai', { phase: 'failed', error: this.lastError.message, code: this.lastError.code });
+    return this.lastError;
   }
 
   reject(id) {

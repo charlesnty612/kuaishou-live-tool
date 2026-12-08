@@ -122,11 +122,18 @@ export class LiveAssistantDomain {
     this.explainSleep = typeof explainSleep === 'function' ? explainSleep : null;
     this.importThrottleMs = Math.max(0, Number(importThrottleMs) || 0);
     this.notifier = notifier || new SessionInvalidNotifier({ now });
+    // 讲解节流与快照过期计数都是「每账号一份」的跨调用状态：
+    // 节流必须共享（否则两个入口各自算出 wait≈0，间隔看起来配了实际没生效）；
+    // 快照计数必须跨轮累积（阈值 3 轮，单次请求看不到它）。
     this.explainThrottles = new Map();
     this.snapshotTrackers = new Map();
+    // 本阶段没有常驻任务：直播间 ID 由用户点「探测直播间」取回后存在这里，
+    // 不落盘——它属于「这一场直播」的现场值，跨场复用会把货挂到上一场去。
     this.liveSessions = new Map();
 
-    // 讲解轮换：每账号最多一份。
+    // 讲解轮换：每个账号最多一份，状态机 + 这一拍的客户端 + 定时器句柄。
+    // 定时器与「拍」分离，是为了让轮换在测试里能被逐拍驱动，不必真等 15 秒；
+    // 也为了停止时能确切地摘掉那一个定时器（不是「看起来停了」）。
     this.rotations = new Map();
     this.explainHoldMs = Math.max(EXPLAIN_MIN_INTERVAL_MS, Number(explainHoldMs) || EXPLAIN_HOLD_MS);
     this.explainBackoffMaxMs = Math.max(this.explainHoldMs, Number(explainBackoffMaxMs) || EXPLAIN_BACKOFF_MAX_MS);
@@ -414,7 +421,9 @@ export class LiveAssistantDomain {
       logs: this.#logsService, jobs: this.#jobsService, lifecycle: this.#lifecycleService,
     };
 
-    // 门面兼容层：按 FACADE 动态挂到实例上。
+    // 门面兼容层：测试与少量遗留调用仍走 domain.<method>()。这里用统一映射
+    // 动态挂到实例上，不逐个写方法（省行数）；转发目标就是上面注册的那批服务
+    // 实例，与 server 直调的是同一份，不复制状态。
     for (const [svc, names] of Object.entries(FACADE)) {
       for (const name of names.split(' ')) {
         this[name] = (...args) => this.services[svc][name](...args);
@@ -422,6 +431,7 @@ export class LiveAssistantDomain {
     }
     // init 原门面返回 this（domain 实例），保持这个细节。
     this.init = async () => { await this.services.accounts.init(); return this; };
+
   }
 
   #log(accountId, level, kind, message, fields) {

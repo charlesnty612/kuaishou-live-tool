@@ -66,7 +66,8 @@ export function createDanmakuService(deps) {
           id, entry, poller, client: entry.client, liveId: live.id, jobsRuntime,
           isStale: () => entry.generation !== gen,
           log: (level, kind, message) => log(id, level, kind, message),
-              onShouldStop: (msg) => svc_pauseDanmaku({
+          // P1-27：poller 只记原因，停线在这里做——此时游标已经落盘。
+          onShouldStop: (msg) => svc_pauseDanmaku({
             accountId: id, reason: msg || '直播间持续无弹幕或接口异常，可能已下播', reasonCode: JOB_PAUSE_REASON.RECONCILE,
           }),
         });

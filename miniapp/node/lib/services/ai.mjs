@@ -130,7 +130,12 @@ export function createAiService(deps) {
   return {
     service: { aiSnapshot, aiSetConfig, aiStart, aiStop, aiConfirm, aiReject, aiModels },
     engine,
-    onComment: (accountId, comment) => { void engine.onComment(comment, { accountId: String(accountId || '') }); },
+    // 弹幕回调是 fire-and-forget（调用方不等也不 catch）：必须自己收口异常，
+    // 否则未处理拒绝会按 Node 默认行为终止进程。收口只留痕、不重试，避免重复回复。
+    onComment: (accountId, comment) => {
+      void Promise.resolve(engine.onComment(comment, { accountId: String(accountId || '') }))
+        .catch((e) => { engine.reportInternalError(e); });
+    },
     applyPersisted: (saved) => engine.applyPersisted(saved),
     stopForAccount: (accountId, reason = '账号停线') => {
       if (engine.bind && engine.bind.accountId === String(accountId || '')) {

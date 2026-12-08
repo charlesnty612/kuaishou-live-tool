@@ -43,9 +43,13 @@ export function createAccountsService(deps) {
     // snapshot 的视图来源：直接指向各服务的实现，不经 domain 门面。
     rotationView, collectionView, backlogView, rebatchView, stockView,
     danmakuView, fieldControlView, shelfOwnerView,
-    collectionMeta, backlogMeta, rebatchMeta, stockMeta, jobViews, aiView, onInitAi, stopAiForAccount,
+    collectionMeta, backlogMeta, rebatchMeta, stockMeta, jobViews, aiView, onInitAi,
+    // 登录失效停线的收口助手（回调，实现留在 domain）
+    stopAiForAccount,
     rotationEntry, jobsRuntime, stopCollectionOffline, stopBacklogOffline,
-    stopRebatchOffline, stopStockOffline, maxTasks,
+    stopRebatchOffline, stopStockOffline,
+    // 配置
+    maxTasks,
   } = deps;
 
   // 账号停线收口：登录态失效与手动停止共用同一族动作，只差 markExpired。
@@ -338,7 +342,10 @@ export function createAccountsService(deps) {
     const got = locks.acquire(id, { label: '删除账号', taskId: 'del-' + now() });
     if (!isOk(got)) return got;
     try {
-    // 清理范围严格按账号主键分桶，释放内存占用并逐一删除按账号落盘的数据。
+    // 清理范围严格按账号主键分桶，绝不清整个文件或其它账号的分桶。
+    // 桌面版删的是 data/<safe>.db + .lock + wal/shm；Mini App 没有文件锁
+    // （见 lock.mjs：内存单例 + 进程退出即消失），对应的是这里释放内存占用，
+    // 以及把下面这些按账号落盘的运行库分桶逐一键删掉。
     const cleaned = [];
     const clean = async (name, fn) => {
       try { await fn(); cleaned.push(name); } catch (e) {

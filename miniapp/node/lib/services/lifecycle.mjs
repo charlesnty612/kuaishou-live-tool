@@ -155,7 +155,8 @@ export function createLifecycleService(deps) {
     fieldControls.clear();
     commentSenders.clear();
 
-    // 兜底：台账里任何仍是 running 的记录都收口成暂停。
+    // 兜底：台账里任何仍是 running 的记录（例如没有内存对象的种类）都收口成暂停，
+    // 保证进程退出后不存在「幽灵运行态」。
     for (const rec of jobs.list()) {
       if (rec.status !== JOB_STATUS.RUNNING) continue;
       await pauseOnExit(rec.kind, rec.accountId, true, {

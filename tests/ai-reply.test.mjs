@@ -4,10 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, testAsync, assert, equal, throws, tempDir, summary } from './_harness.mjs';
 import { clientSource } from './_client-source.mjs';
+import { createClientEnv } from './_client-vm.mjs';
 import {
-  AIReplyEngine, normalizeModelSelection, shouldReply, buildPrompt,
+  AIReplyEngine, normalizeModelSelection, shouldReply, buildPrompt, AI_SESSION_MAX_TURNS,
 } from '../miniapp/node/lib/ai-reply.mjs';
 import { LiveAssistantDomain } from '../miniapp/node/lib/domain.mjs';
+import { createAiService } from '../miniapp/node/lib/services/ai.mjs';
 import { start } from '../miniapp/node/server.mjs';
 import { ok, fail, AppError } from '../miniapp/node/lib/result.mjs';
 
@@ -369,6 +371,199 @@ test('前端 UI 契约：AI 自动回复 Tab 与核心控件完整、无内联�
   }
   assert(html.includes('data-tab="ai"'), '缺少 AI Tab 按钮');
   assert(js.includes('/api/ai/config') && js.includes('/api/ai/start') && js.includes('/api/ai/models'));
+});
+
+test('前端 UI 契约：开启 AI 处就近披露「弹幕与昵称会发给宿主模型」', () => {
+  const html = readFileSync(path.join(ROOT, 'miniapp/client/index.html'), 'utf8');
+  // 披露必须与「开启 AI 回复」按钮同处一个 Tab 面板，不能只藏在仓库文档里。
+  const panelStart = html.indexOf('id="follow-tab-ai"');
+  const btnAt = html.indexOf('id="btn-ai-start"');
+  assert(panelStart >= 0 && btnAt > panelStart, 'AI 面板与开启按钮必须存在且按钮在面板内');
+  const between = html.slice(panelStart, btnAt);
+  assert(/弹幕/.test(between) && /昵称/.test(between) && /发送/.test(between),
+    '开启按钮之前必须就近说明弹幕文本与观众昵称会发送给宿主模型');
+});
+
+test('前端 aiSelectedModel：同模型保留 variant/thinking，换模型不串用，variant:"" 不当未指定丢弃', () => {
+  const env = createClientEnv();
+  const sel = env.el('ai-model');
+  const probe = env.probe;
+  assert(typeof probe.aiSelectedModel === 'function', 'aiSelectedModel 必须可被测试探针取到');
+  const pick = (curModel, optionValue) => {
+    sel.value = optionValue;
+    probe.state.data = { ai: { model: curModel } };
+    return probe.aiSelectedModel();
+  };
+  // 无当前模型：只带 providerId/modelId，不得凭空造档位。
+  const bare = pick(null, 'minimax::M3');
+  equal(bare.providerId, 'minimax');
+  equal(bare.modelId, 'M3');
+  equal('variant' in bare, false, '无当前模型不应凭空造 variant');
+  equal('thinking' in bare, false, '无当前模型不应凭空造 thinking');
+  // 同模型 + 非空 variant + thinking：两者都必须保留（否则点一次保存就静默清掉思考档位）。
+  const keep = pick({ providerId: 'minimax', modelId: 'M3', variant: 'thinking', thinking: { effort: 'high' } }, 'minimax::M3');
+  equal(keep.variant, 'thinking', '同模型必须保留 variant');
+  equal(keep.thinking.effort, 'high', '同模型必须保留 thinking.effort');
+  // 同模型 + variant:''（明确关闭思考）：不能当「未指定」丢弃。
+  const emptyVariant = pick({ providerId: 'minimax', modelId: 'M3', variant: '' }, 'minimax::M3');
+  equal(emptyVariant.variant, '', 'variant:"" 表示明确关闭思考，必须保留');
+  // 换模型：不得沿用旧模型的档位（串用会把 A 模型的思考档位带到 B 模型）。
+  const switched = pick({ providerId: 'minimax', modelId: 'M3', variant: 'thinking', thinking: { effort: 'high' } }, 'minimax::M4');
+  equal(switched.modelId, 'M4');
+  equal('variant' in switched, false, '换模型不得沿用旧 variant');
+  equal('thinking' in switched, false, '换模型不得沿用旧 thinking');
+  // 同模型但当前没有 thinking：只保留 variant，不新增 thinking。
+  const noThinking = pick({ providerId: 'minimax', modelId: 'M3', variant: 'thinking' }, 'minimax::M3');
+  equal(noThinking.variant, 'thinking');
+  equal('thinking' in noThinking, false, '当前无 thinking 时不应新增 thinking');
+  // 下拉为空（Host 默认）：返回 null，不带任何档位。
+  sel.value = '';
+  probe.state.data = { ai: { model: { providerId: 'minimax', modelId: 'M3' } } };
+  equal(probe.aiSelectedModel(), null, '下拉为空应返回 null（Host 默认）');
+});
+
+await testAsync('AIReplyEngine：待确认队列满 20 条时拒绝新候选并留痕，绝不静默丢弃已有候选', async () => {
+  const events = [];
+  const e = new AIReplyEngine({
+    agent: { run: async () => ({ sessionId: 's', status: 'finished', text: '回复' }) },
+    emit: (type, payload) => { if (type === 'ai') events.push(payload); },
+    send: async () => ok(true),
+  });
+  e.setConfig({ autoSend: false, perMinute: 30 });
+  e.start({ accountId: 'acc1' });
+  for (let i = 0; i < 20; i += 1) {
+    await e.onComment({ commentId: 'c' + i, commentContent: '问' + i, fromUserName: 'U' }, { accountId: 'acc1' });
+  }
+  equal(e.snapshot().pending.length, 20, '应填满到容量上限');
+  equal(e.snapshot().stats.pendingOverflow, 0, '未超容量前不应有溢出计数');
+  // 第 21 条：必须被拒绝并留痕，且不得挤掉已有候选。
+  await e.onComment({ commentId: 'c20', commentContent: '问20', fromUserName: 'U' }, { accountId: 'acc1' });
+  const snap = e.snapshot();
+  equal(snap.pending.length, 20, '队列仍为容量上限，不得丢已有候选');
+  equal(snap.stats.pendingOverflow, 1, '溢出必须计数');
+  equal(snap.pending[0].comment, '问0', '最旧候选必须仍在（不被静默挤出）');
+  equal(events.some((ev) => ev.phase === 'pending-overflow'), true, '必须发出 pending-overflow 事件');
+  equal(snap.pendingCapacity, 20, '快照必须给出容量，供界面提示');
+  // 快照必须整份下发：界面不能因「只取一端」而漏看候选。
+  equal(snap.pending.length, e.pending.length, '快照必须与内部队列等长');
+});
+
+await testAsync('AIReplyEngine：confirm 明确失败时候选回插队列不消失，二次确认可成功', async () => {
+  const events = [];
+  let attempt = 0;
+  const e = new AIReplyEngine({
+    agent: { run: async () => ({ sessionId: 's', status: 'finished', text: '回复' }) },
+    emit: (type, payload) => { if (type === 'ai') events.push(payload); },
+    send: async () => {
+      attempt += 1;
+      if (attempt === 1) return fail(new AppError('SEND_FAILED', '平台拒绝'));
+      return ok(true);
+    },
+  });
+  e.setConfig({ autoSend: false, perMinute: 30 });
+  e.start({ accountId: 'acc1' });
+  await e.onComment({ commentId: 'f1', commentContent: '有货吗', fromUserName: 'A' }, { accountId: 'acc1' });
+  const candId = e.snapshot().pending[0].id;
+  const r = await e.confirm(candId);
+  equal(r.ok, false, '发送失败必须返回失败');
+  const after = e.snapshot();
+  equal(after.pending.length, 1, '候选必须回插队列，不得无声消失');
+  equal(after.pending[0].id, candId, '回插的是同一条候选');
+  equal('unconfirmed' in after.pending[0], false, '明确失败不是结果未知，不标 unconfirmed');
+  assert(/平台拒绝/.test(after.pending[0].message || ''), '回插候选要带失败原因');
+  equal(after.stats.failed, 1, '明确失败只记一次失败');
+  // 明确失败后仍可再次手动确认（不会造成重复发送，因为第一次确实没发出去）。
+  const r2 = await e.confirm(candId);
+  equal(r2.ok, true, '明确失败后可再次手动确认');
+  equal(e.snapshot().pending.length, 0, '成功后候选出队');
+  equal(e.snapshot().stats.sent, 1, '成功只记一次已发');
+});
+
+await testAsync('AIReplyEngine：unconfirmed 且已停止时候选仍留痕在队列（不只加统计后静默 return）', async () => {
+  const events = [];
+  const e = new AIReplyEngine({
+    agent: { run: async () => ({ sessionId: 's', status: 'finished', text: '回复' }) },
+    emit: (type, payload) => { if (type === 'ai') events.push(payload); },
+    send: async () => fail(new AppError('SEND_UNCONFIRMED', '结果未知')),
+  });
+  e.setConfig({ autoSend: true, perMinute: 30 });
+  e.start({ accountId: 'acc1' });
+  // 让发送在「已停止」状态下返回未知：模拟发送途中被 stop。
+  const origSend = e.send;
+  e.send = async (cand, opts) => { e.stop(); return origSend(cand, opts); };
+  await e.onComment({ commentId: 'u1', commentContent: '有现货吗', fromUserName: 'C' }, { accountId: 'acc1' });
+  const snap = e.snapshot();
+  equal(snap.pending.length, 1, '已停止时的未知结果候选必须留在队列供人工核查');
+  equal(snap.pending[0].unconfirmed, true, '必须标成待核查');
+  equal(snap.stats.failed, 1, '未知结果记一次失败');
+  equal(snap.stats.pendingConfirm, 1, '入队只记一次待确认，不重复计数');
+  equal(events.some((ev) => ev.phase === 'unconfirmed'), true, '必须发出 unconfirmed 事件');
+});
+
+await testAsync('ai 服务：onComment 的 fire-and-forget 调用必须收口异常，不产生未处理拒绝', async () => {
+  const rejections = [];
+  const onRejection = (e) => { rejections.push(e); };
+  process.on('unhandledRejection', onRejection);
+  const ctrl = createAiService({
+    agent: { run: async () => ({ status: 'finished', text: 'x' }) },
+    emit: () => {}, now: () => 1, getState: () => ({}), persist: async () => {},
+    log: async () => {}, requireAccount: () => ({ id: 'acc1' }), cookiesFor: async () => ({}),
+    clientFactory: () => ({}), ensureLiveId: async () => ({ id: 'L' }),
+    commentSenderFor: () => ({ send: async () => ({ state: 'sent' }) }),
+    liveSessions: new Map(), danmakuPollers: new Map(),
+  });
+  try {
+    // 让引擎的 onComment 直接 reject：模拟弹幕回调里的未预期异常。
+    ctrl.engine.onComment = async () => { throw Object.assign(new Error('弹幕回调炸了'), { code: 'BOOM' }); };
+    ctrl.onComment('acc1', { commentContent: 'x', fromUserName: 'U' });
+    await flush(10);
+    equal(rejections.length, 0, '不得产生未处理拒绝');
+    equal(ctrl.engine.snapshot().stats.failed, 1, '异常必须被收口并记一次失败');
+    equal(ctrl.engine.snapshot().lastError.code, 'BOOM', '异常原因必须留痕到快照');
+  } finally {
+    process.off('unhandledRejection', onRejection);
+  }
+});
+
+test('AIReplyEngine：reportInternalError 留痕并计数，绝不重试', () => {
+  const events = [];
+  const e = new AIReplyEngine({ emit: (type, payload) => { if (type === 'ai') events.push(payload); } });
+  e.reportInternalError(Object.assign(new Error('内部炸了'), { code: 'BOOM' }));
+  const snap = e.snapshot();
+  equal(snap.stats.failed, 1, '内部异常必须记一次失败');
+  equal(snap.lastError.code, 'BOOM', '必须留痕错误码');
+  assert(/内部炸了/.test(snap.lastError.message), '必须留痕错误信息');
+  equal(events.some((ev) => ev.phase === 'failed'), true, '必须发失败事件');
+  // 无 code 时兜底为 AI_INTERNAL，不吞成空错误码。
+  e.reportInternalError(new Error('无码'));
+  equal(e.snapshot().lastError.code, 'AI_INTERNAL', '无 code 时兜底为 AI_INTERNAL');
+});
+
+await testAsync('AIReplyEngine：同会话回合数达上限后弃用 sessionId，下一条开新会话（控 token 增长）', async () => {
+  const calls = [];
+  let n = 0;
+  const e = new AIReplyEngine({
+    agent: { run: async (input) => { calls.push(input); n += 1; return { sessionId: 'sess', status: 'finished', text: '回复' + n }; } },
+    send: async () => ok(true),
+  });
+  e.setConfig({ autoSend: true, perMinute: 30 });
+  e.start({ accountId: 'acc1' });
+  // 首条：不带 sessionId。
+  await e.onComment({ commentId: 's1', commentContent: 'a', fromUserName: 'U' }, { accountId: 'acc1' });
+  equal(calls[0].sessionId, undefined, '首条不带 sessionId');
+  // 再灌到达到上限的那一条为止。
+  for (let i = 2; i <= AI_SESSION_MAX_TURNS; i += 1) {
+    await e.onComment({ commentId: 's' + i, commentContent: 'q' + i, fromUserName: 'U' }, { accountId: 'acc1' });
+  }
+  equal(calls[calls.length - 1].sessionId, 'sess', '达到上限前一条仍复用会话');
+  // 达上限后：下一条必须开新会话（不带 sessionId），避免无界累积上下文。
+  await e.onComment({ commentId: 'sx', commentContent: 'after', fromUserName: 'U' }, { accountId: 'acc1' });
+  equal(calls[calls.length - 1].sessionId, undefined, '达上限后下一条必须开新会话');
+  // 停止会清空会话与回合计数。
+  e.stop();
+  await e.start({ accountId: 'acc1' });
+  await e.onComment({ commentId: 'sy', commentContent: 'again', fromUserName: 'U' }, { accountId: 'acc1' });
+  equal(calls[calls.length - 1].sessionId, undefined, '停止后必须新建会话');
 });
 
 summary();
